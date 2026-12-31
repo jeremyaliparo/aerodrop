@@ -5,7 +5,8 @@ pub mod protocol;
 pub mod tls;
 pub mod transfer;
 
+pub use protocol::{BlockLayout, Entry, Message, PROTOCOL_VERSION};
 pub use transfer::{
-    connect_and_send, receive_stream, send_stream, serve_one, ProgressFn, ReceiveOutcome,
-    SendOutcome, BLOCK_SIZE,
+    connect_and_send, serve_transfer, ProgressFn, ReceiveOpts, ReceiveOutcome, SendOutcome,
+    BLOCK_SIZE, DEFAULT_BLOCK_SIZE, DEFAULT_STREAMS,
 };

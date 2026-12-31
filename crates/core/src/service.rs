@@ -32,7 +32,6 @@ pub struct TrustedInfo {
     pub device_id: String,
     pub name: String,
     pub server_fp: [u8; 32],
-    pub auth: [u8; 32],
     pub last_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
 }
@@ -43,7 +42,6 @@ impl From<&TrustedDevice> for TrustedInfo {
             device_id: d.device_id.clone(),
             name: d.name.clone(),
             server_fp: d.server_fp,
-            auth: d.auth,
             last_addr: d.last_addr,
             added_at_secs: d.added_at_secs,
         }
@@ -191,12 +189,12 @@ impl Shared {
         }
     }
     fn rotate_pair_token(&self) {
-        let cur = *self.pair_token.lock().unwrap();
+        let mut guard = self.pair_token.lock().unwrap();
         let mut next: [u8; 32] = rand_bytes();
-        if next == cur {
+        if next == *guard {
             next = rand_bytes();
         }
-        *self.pair_token.lock().unwrap() = next;
+        *guard = next;
     }
 }
 
@@ -237,8 +235,12 @@ impl ServiceHandle {
         });
     }
     pub fn remove_trusted(&self, device_id: &str) {
-        let _ = self.shared.store.remove(device_id);
-        self.shared.emit_trusted();
+        match self.shared.store.remove(device_id) {
+            Ok(_) => self.shared.emit_trusted(),
+            Err(e) => self
+                .shared
+                .emit(Event::Error(format!("remove trusted failed: {e:#}"))),
+        }
     }
     pub fn trusted(&self) -> Vec<TrustedInfo> {
         self.shared
@@ -324,7 +326,8 @@ impl Service {
             cmd_tx,
         };
 
-        let accept_task = tokio::spawn(accept_loop(listener, shared.clone()));
+        let tls_cfg = crate::tls::server_config(&shared.identity)?;
+        let accept_task = tokio::spawn(accept_loop(listener, shared.clone(), tls_cfg));
         shared
             .abort_handles
             .lock()
@@ -365,8 +368,7 @@ impl Service {
     }
 }
 
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
-    let cfg = crate::tls::server_config(&shared.identity).expect("server config");
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, cfg: Arc<rustls::ServerConfig>) {
     let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
     while !shared.shutdown.load(Ordering::SeqCst) {
         match listener.accept().await {
@@ -471,14 +473,49 @@ async fn handle_hello<S>(
             .await;
             return;
         };
-        let cur = *shared.pair_token.lock().unwrap();
-        let mut new_auth: [u8; 32] = rand_bytes();
-        while new_auth == cur {
-            new_auth = rand_bytes();
-        }
+        // Check + rotate under one lock so a second concurrent Hello with the
+        // same token cannot also pair.
+        let new_auth = {
+            let mut guard = shared.pair_token.lock().unwrap();
+            if auth != Some(*guard) {
+                None
+            } else {
+                let cur = *guard;
+                let mut auth_new: [u8; 32] = rand_bytes();
+                while auth_new == cur {
+                    auth_new = rand_bytes();
+                }
+                let mut rotated: [u8; 32] = rand_bytes();
+                while rotated == cur || rotated == auth_new {
+                    rotated = rand_bytes();
+                }
+                *guard = rotated;
+                Some(auth_new)
+            }
+        };
+        let Some(new_auth) = new_auth else {
+            let _ = write_message(
+                &mut stream,
+                &Message::Done {
+                    ok: false,
+                    message: Some("unauthorized".into()),
+                },
+            )
+            .await;
+            return;
+        };
         let last = peer_ip.map(|ip| SocketAddr::new(ip, listen_port));
         let device = TrustedDevice::new(device_id.clone(), name.clone(), server_fp, new_auth, last);
-        if shared.store.upsert(device.clone()).is_err() {
+        if let Err(e) = shared.store.upsert(device.clone()) {
+            shared.emit(Event::Error(format!("pairing store failed: {e:#}")));
+            let _ = write_message(
+                &mut stream,
+                &Message::Done {
+                    ok: false,
+                    message: Some("internal".into()),
+                },
+            )
+            .await;
             return;
         }
         let info = TrustedInfo::from(&device);
@@ -491,7 +528,6 @@ async fn handle_hello<S>(
             },
         )
         .await;
-        shared.rotate_pair_token();
         shared.emit_trusted();
         shared.emit(Event::PairingQr(shared.qr_info()));
         shared.emit(Event::Paired(info));
@@ -516,7 +552,9 @@ async fn handle_hello<S>(
     if listen_port > 0 {
         if let Some(ip) = peer_ip {
             dev.last_addr = Some(SocketAddr::new(ip, listen_port));
-            let _ = shared.store.upsert(dev.clone());
+            if let Err(e) = shared.store.upsert(dev.clone()) {
+                shared.emit(Event::Error(format!("trusted store failed: {e:#}")));
+            }
             shared.emit_trusted();
         }
     }
@@ -594,6 +632,8 @@ where
         .ok()
         .and_then(|r| r.ok())
         .unwrap_or(false);
+    // Drop the pending entry on timeout (respond_offer removes it on response).
+    shared.offers.lock().unwrap().remove(&transfer_id);
     if !accept {
         let _ = write_message(
             &mut stream,
@@ -689,9 +729,10 @@ fn expand_paths(paths: &[PathBuf]) -> Result<Expanded> {
                 size: 0,
             });
             sources.push(None);
-            let mut children: Vec<PathBuf> = std::fs::read_dir(root)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .collect();
+            let mut children: Vec<PathBuf> = Vec::new();
+            for entry in std::fs::read_dir(root)? {
+                children.push(entry?.path());
+            }
             children.sort();
             for child in children {
                 let name = child
@@ -832,6 +873,18 @@ fn mdns_task(shared: Arc<Shared>) -> Result<tokio::task::JoinHandle<()>> {
     Ok(tokio::spawn(async move {
         let _guard = daemon2;
         while let Ok(ev) = receiver.recv_async().await {
+            if let ServiceEvent::ServiceRemoved(_, fullname) = &ev {
+                // fullname starts with the instance name (first 8 hex chars of device_id).
+                let instance = fullname.split('.').next().unwrap_or("");
+                let mut peers = shared.peers.lock().unwrap();
+                let before = peers.len();
+                peers.retain(|p| !p.device_id.starts_with(instance) || instance.is_empty());
+                if peers.len() != before {
+                    drop(peers);
+                    shared.emit(Event::Peers(shared.peers.lock().unwrap().clone()));
+                }
+                continue;
+            }
             if let ServiceEvent::ServiceResolved(info) = ev {
                 let id = info.get_property_val_str("id").unwrap_or("").to_string();
                 if id.is_empty() || id == shared.device_id {
@@ -1046,7 +1099,6 @@ mod tests {
                 .find(|t| t.device_id == a.handle.device_id())
                 .unwrap();
             assert_eq!(a_in_b.server_fp, a.handle.fingerprint());
-            assert_ne!(a_in_b.auth, [0u8; 32]);
             // token rotated
             assert_ne!(a.handle.pairing_qr().token, qr_old.token);
             // stale token rejected
@@ -1125,7 +1177,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn untrusted_sender_error_no_offer() {
+    async fn unknown_target_send_fails_locally_no_offer() {
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut a = start_node("Alice", false).await;
             let mut c = start_node("Carol", false).await;
@@ -1184,11 +1236,10 @@ mod tests {
             b.handle.send_files(a.handle.device_id(), vec![src]);
             let (tid, _from, _name) = wait_offer(&mut a.rx).await;
             // Carol (trusted) tries now -> busy
-            let auth = c
-                .handle
-                .trusted()
-                .into_iter()
-                .find(|t| t.device_id == a.handle.device_id())
+            // auth is internal-only now; read it from Carol's on-disk store.
+            let auth = crate::trust::TrustStore::load_or_empty(c.dir.path())
+                .unwrap()
+                .find_by_id(&a.handle.device_id())
                 .unwrap()
                 .auth;
             let hello = HelloParams {

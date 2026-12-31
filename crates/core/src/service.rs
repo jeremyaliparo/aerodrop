@@ -108,6 +108,15 @@ pub struct ServiceConfig {
     pub discard: bool,
     pub downloads_dir: Option<PathBuf>,
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub receive_target: Option<Arc<dyn crate::target::ReceiveTarget>>,
+}
+
+/// One file to send, with an explicit relative path (validated before sending).
+#[derive(Clone)]
+pub struct SendItem {
+    pub rel_path: String,
+    pub size: u64,
+    pub source: Arc<dyn BlockSource>,
 }
 
 impl ServiceConfig {
@@ -123,12 +132,20 @@ impl ServiceConfig {
             discard: false,
             downloads_dir: None,
             on_accepted: None,
+            receive_target: None,
         }
     }
 }
 
 enum Command {
-    Send { target: String, paths: Vec<PathBuf> },
+    Send {
+        target: String,
+        paths: Vec<PathBuf>,
+    },
+    SendItems {
+        target: String,
+        items: Vec<SendItem>,
+    },
 }
 
 struct Shared {
@@ -228,6 +245,27 @@ impl ServiceHandle {
         if let Some(tx) = self.shared.offers.lock().unwrap().remove(&transfer_id) {
             let _ = tx.send(accept);
         }
+    }
+    pub fn send_items(&self, target_device_id: String, items: Vec<SendItem>) {
+        for item in &items {
+            if let Err(e) = sanitize_rel_path(&item.rel_path) {
+                let transfer_id = self.shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+                let msg = format!("invalid path {:?}: {e:#}", item.rel_path);
+                self.shared.emit(Event::Error(msg.clone()));
+                self.shared.emit(Event::Finished {
+                    transfer_id,
+                    direction: Direction::Outgoing,
+                    target: target_device_id.clone(),
+                    ok: false,
+                    message: msg,
+                });
+                return;
+            }
+        }
+        let _ = self.cmd_tx.send(Command::SendItems {
+            target: target_device_id,
+            items,
+        });
     }
     pub fn send_files(&self, target_device_id: String, paths: Vec<PathBuf>) {
         let _ = self.cmd_tx.send(Command::Send {
@@ -350,6 +388,12 @@ impl Service {
                             let sh = shared.clone();
                             tokio::spawn(async move {
                                 outbound(sh, target, paths).await;
+                            });
+                        }
+                        Command::SendItems { target, items } => {
+                            let sh = shared.clone();
+                            tokio::spawn(async move {
+                                outbound_items(sh, target, items).await;
                             });
                         }
                     }
@@ -680,6 +724,7 @@ where
             discard: shared.config.discard,
             progress: Some(progress),
             on_accepted: shared.config.on_accepted.clone(),
+            target: shared.config.receive_target.clone(),
         },
     )
     .await;
@@ -765,7 +810,42 @@ fn expand_paths(paths: &[PathBuf]) -> Result<Expanded> {
     Ok((entries, sources))
 }
 
+async fn outbound_items(shared: Arc<Shared>, target_id: String, items: Vec<SendItem>) {
+    let mut entries = Vec::with_capacity(items.len());
+    let mut sources: Vec<Option<Arc<dyn BlockSource>>> = Vec::with_capacity(items.len());
+    for item in items {
+        entries.push(Entry {
+            rel_path: item.rel_path,
+            is_dir: false,
+            size: item.size,
+        });
+        sources.push(Some(item.source));
+    }
+    outbound_entries(shared, target_id, entries, sources).await;
+}
+
 async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
+    match expand_paths(&paths) {
+        Ok((entries, sources)) => outbound_entries(shared, target_id, entries, sources).await,
+        Err(e) => {
+            let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+            shared.emit(Event::Finished {
+                transfer_id,
+                direction: Direction::Outgoing,
+                target: target_id,
+                ok: false,
+                message: format!("expand failed: {e:#}"),
+            });
+        }
+    }
+}
+
+async fn outbound_entries(
+    shared: Arc<Shared>,
+    target_id: String,
+    entries: Vec<Entry>,
+    sources: Vec<Option<Arc<dyn BlockSource>>>,
+) {
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
     let finish = |ok: bool, message: String| Event::Finished {
         transfer_id,
@@ -791,13 +871,6 @@ async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
     let Some(addr) = addr else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
-    };
-    let (entries, sources) = match expand_paths(&paths) {
-        Ok(v) => v,
-        Err(e) => {
-            shared.emit(finish(false, format!("expand failed: {e:#}")));
-            return;
-        }
     };
     let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
     let hello = HelloParams {
@@ -953,6 +1026,18 @@ mod tests {
     }
 
     async fn start_node(name: &str, discard: bool) -> Node {
+        start_node_inner(name, discard, None).await
+    }
+
+    async fn start_node_recording(name: &str, calls: Arc<Mutex<Vec<String>>>) -> Node {
+        start_node_inner(name, false, Some(calls)).await
+    }
+
+    async fn start_node_inner(
+        name: &str,
+        discard: bool,
+        recording: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
         let (ftx, frx) = mpsc::unbounded_channel::<Event>();
@@ -962,6 +1047,12 @@ mod tests {
         cfg.advertise_ip = Some(IpAddr::from([127, 0, 0, 1]));
         cfg.enable_mdns = false;
         cfg.discard = discard;
+        if let Some(calls) = recording {
+            cfg.receive_target = Some(Arc::new(RecordingTarget {
+                inner: crate::target::DirTarget::new(dir.path().join("downloads")),
+                calls,
+            }));
+        }
         let handle = Service::start(cfg, etx).await.unwrap();
         let accept = Arc::new(std::sync::atomic::AtomicU8::new(1));
         {
@@ -1506,6 +1597,124 @@ mod tests {
             )
             .await;
             assert!(err.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    struct RecordingTarget {
+        inner: crate::target::DirTarget,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl crate::target::ReceiveTarget for RecordingTarget {
+        fn open(
+            &self,
+            rel_path: &str,
+            size: u64,
+        ) -> std::result::Result<Arc<dyn crate::io::BlockSink>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("open:{rel_path}:{size}"));
+            self.inner.open(rel_path, size)
+        }
+        fn commit(&self, rel_path: &str) -> std::result::Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("commit:{rel_path}"));
+            self.inner.commit(rel_path)
+        }
+        fn abort(&self, rel_path: &str) {
+            self.calls.lock().unwrap().push(format!("abort:{rel_path}"));
+            self.inner.abort(rel_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_target_success_records_open_commit() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let a = start_node_recording("Alice", calls.clone()).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let src = b.dir.path().join("hello.txt");
+            fs::write(&src, b"hello target").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(a.downloads().join("hello.txt")).unwrap(),
+                b"hello target"
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![
+                    "open:hello.txt:12".to_string(),
+                    "commit:hello.txt".to_string()
+                ]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_target_failure_records_abort() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let a = start_node_recording("Alice", calls.clone()).await;
+            // Missing second block -> Done{false}; target must abort, never commit.
+            raw_corrupt_or_missing(&a, false, false).await;
+            let calls = calls.lock().unwrap().clone();
+            assert!(calls.contains(&"open:f.bin:8".to_string()), "{calls:?}");
+            assert!(calls.contains(&"abort:f.bin".to_string()), "{calls:?}");
+            assert!(!calls.iter().any(|c| c.starts_with("commit:")), "{calls:?}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_items_arbitrary_name_and_invalid_path() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let src = b.dir.path().join("original.bin");
+            let data = patterned(100_000, 4);
+            fs::write(&src, &data).unwrap();
+            let source: Arc<dyn BlockSource> = Arc::new(FileSource::open(&src).unwrap());
+            b.handle.send_items(
+                a.handle.device_id(),
+                vec![SendItem {
+                    rel_path: "renamed.txt".into(),
+                    size: data.len() as u64,
+                    source,
+                }],
+            );
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(fs::read(a.downloads().join("renamed.txt")).unwrap(), data);
+            // Drain the successful transfer's Offer from A's queue.
+            let _ = wait_offer(&mut a.rx).await;
+
+            // Invalid rel_path rejected early: Finished{ok:false} + no Offer on A.
+            let bad_source: Arc<dyn BlockSource> = Arc::new(MemorySource::new(4));
+            b.handle.send_items(
+                a.handle.device_id(),
+                vec![SendItem {
+                    rel_path: "../evil".into(),
+                    size: 4,
+                    source: bad_source,
+                }],
+            );
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(!ok);
+            assert!(msg.contains("invalid path"), "{msg}");
+            assert!(!a.dir.path().join("evil").exists());
+            assert_no_offer(&mut a.rx, Duration::from_millis(300)).await;
         })
         .await
         .unwrap();

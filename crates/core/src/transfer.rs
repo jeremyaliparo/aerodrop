@@ -1,5 +1,4 @@
-use crate::io::{BlockSink, BlockSource, FileSink, NullSink};
-use crate::paths::unique_path;
+use crate::io::{BlockSink, BlockSource, NullSink};
 use crate::protocol::{
     read_message, write_data_block, write_message, BlockLayout, Entry, Message, PROTOCOL_VERSION,
     TAG_DATA,
@@ -7,7 +6,7 @@ use crate::protocol::{
 use anyhow::{bail, Result};
 use ring::rand::SecureRandom as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -280,18 +279,6 @@ fn rel_pathbuf(rel: &str) -> PathBuf {
     p
 }
 
-fn part_path(final_path: &Path) -> PathBuf {
-    let mut s = final_path.as_os_str().to_os_string();
-    s.push(".aerodrop-part");
-    PathBuf::from(s)
-}
-
-fn cleanup_parts(parts: &[PathBuf]) {
-    for p in parts {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
 async fn data_reader_task<S>(
     mut stream: S,
     layout: Arc<BlockLayout>,
@@ -368,6 +355,15 @@ pub struct DataPhaseOpts {
     pub discard: bool,
     pub progress: Option<ProgressFn>,
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub target: Option<Arc<dyn crate::target::ReceiveTarget>>,
+}
+
+fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: &[String]) {
+    if let Some(t) = target {
+        for rel in opened {
+            t.abort(rel);
+        }
+    }
 }
 
 pub async fn receive_data_phase<S>(
@@ -389,38 +385,44 @@ where
 
     // Prepare files (before Accept so a prepare failure can still report Done).
     let mut control = control;
-    let mut final_paths: Vec<Option<PathBuf>> = Vec::with_capacity(entries.len());
-    let mut part_paths: Vec<PathBuf> = Vec::new();
+    let target: Option<Arc<dyn crate::target::ReceiveTarget>> = if discard {
+        None
+    } else {
+        Some(
+            opts.target
+                .clone()
+                .unwrap_or_else(|| Arc::new(crate::target::DirTarget::new(dest_root.clone()))),
+        )
+    };
+    let using_dir_target = opts.target.is_none();
+    let mut opened: Vec<String> = Vec::new();
     let mut sinks: Vec<Option<Arc<dyn BlockSink>>> = Vec::with_capacity(entries.len());
     let prepare = (|| -> Result<()> {
-        if !discard {
+        if !discard && using_dir_target {
             std::fs::create_dir_all(dest_root)?;
         }
         for (e, rel) in entries.iter().zip(sanitized) {
             if e.is_dir {
-                if !discard {
+                if !discard && using_dir_target {
                     std::fs::create_dir_all(dest_root.join(rel_pathbuf(rel)))?;
                 }
-                final_paths.push(None);
                 sinks.push(None);
             } else if discard {
-                final_paths.push(None);
                 sinks.push(Some(Arc::new(NullSink)));
             } else {
-                let fin = unique_path(dest_root, rel);
-                if let Some(parent) = fin.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let part = part_path(&fin);
-                sinks.push(Some(Arc::new(FileSink::create(&part, e.size)?)));
-                part_paths.push(part);
-                final_paths.push(Some(fin));
+                let t = target.as_ref().expect("target present when not discarding");
+                let sink = t
+                    .open(rel, e.size)
+                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
+                opened.push(rel.clone());
+                sink.set_len(e.size)?;
+                sinks.push(Some(sink));
             }
         }
         Ok(())
     })();
     if let Err(e) = prepare {
-        cleanup_parts(&part_paths);
+        abort_opened(&target, &opened);
         let _ = write_message(
             &mut control,
             &Message::Done {
@@ -504,7 +506,7 @@ where
     }
 
     if let Some(msg) = loop_err {
-        cleanup_parts(&part_paths);
+        abort_opened(&target, &opened);
         let _ = write_message(
             &mut wr,
             &Message::Done {
@@ -530,7 +532,7 @@ where
             "hash/coverage mismatch: complete={} blocks, total={total_blocks}",
             block_hashes.len()
         );
-        cleanup_parts(&part_paths);
+        abort_opened(&target, &opened);
         let _ = write_message(
             &mut wr,
             &Message::Done {
@@ -543,10 +545,11 @@ where
     }
 
     if !discard {
-        for (part, fin) in part_paths.iter().zip(final_paths.iter().flatten()) {
-            if let Err(e) = std::fs::rename(part, fin) {
-                let msg = format!("rename {part:?} -> {fin:?} failed: {e}");
-                cleanup_parts(&part_paths);
+        let t = target.as_ref().expect("target present when not discarding");
+        for (i, rel) in opened.iter().enumerate() {
+            if let Err(e) = t.commit(rel) {
+                let msg = format!("commit {rel} failed: {e}");
+                abort_opened(&target, &opened[i..]);
                 let _ = write_message(
                     &mut wr,
                     &Message::Done {

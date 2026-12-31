@@ -12,6 +12,7 @@ pub trait BlockSource: Send + Sync {
 
 pub trait BlockSink: Send + Sync {
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()>;
+    fn set_len(&self, size: u64) -> io::Result<()>;
 }
 
 pub struct FileSource {
@@ -67,6 +68,9 @@ impl FileSink {
 }
 
 impl BlockSink for FileSink {
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.file.set_len(size)
+    }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         #[cfg(windows)]
         {
@@ -137,5 +141,124 @@ pub struct NullSink;
 impl BlockSink for NullSink {
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
         Ok(())
+    }
+    fn set_len(&self, _size: u64) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A `BlockSource` backed by an owned file (e.g. an fd handed over by the host app).
+pub struct FdSource {
+    inner: FileSource,
+}
+
+impl FdSource {
+    pub fn from_file(file: File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self {
+            inner: FileSource { file, len },
+        })
+    }
+
+    /// # Safety
+    /// `fd` must be a valid, owned file descriptor for reading; ownership is
+    /// taken (the fd is closed when the source is dropped).
+    #[cfg(unix)]
+    pub unsafe fn from_raw_fd(fd: std::os::unix::io::RawFd, len: u64) -> Self {
+        use std::os::unix::io::FromRawFd;
+        Self {
+            inner: FileSource {
+                file: unsafe { File::from_raw_fd(fd) },
+                len,
+            },
+        }
+    }
+}
+
+impl BlockSource for FdSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+/// A `BlockSink` backed by an owned file (e.g. an fd handed over by the host app).
+pub struct FdSink {
+    inner: FileSink,
+}
+
+impl FdSink {
+    pub fn from_file(file: File) -> Self {
+        Self {
+            inner: FileSink { file },
+        }
+    }
+
+    /// # Safety
+    /// `fd` must be a valid, owned file descriptor for writing; ownership is
+    /// taken (the fd is closed when the sink is dropped).
+    #[cfg(unix)]
+    pub unsafe fn from_raw_fd(fd: std::os::unix::io::RawFd) -> Self {
+        use std::os::unix::io::FromRawFd;
+        Self {
+            inner: FileSink {
+                file: unsafe { File::from_raw_fd(fd) },
+            },
+        }
+    }
+}
+
+impl BlockSink for FdSink {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.inner.set_len(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn fd_source_sink_roundtrip() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("f.bin");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&[1, 2, 3, 4, 5]).unwrap();
+        }
+        let src = FdSource::from_file(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(src.len(), 5);
+        let mut buf = [0u8; 5];
+        assert_eq!(src.read_at(0, &mut buf).unwrap(), 5);
+        assert_eq!(buf, [1, 2, 3, 4, 5]);
+
+        let out = td.path().join("out.bin");
+        let sink = FdSink::from_file(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&out)
+                .unwrap(),
+        );
+        sink.set_len(5).unwrap();
+        sink.write_at(1, &[9, 9, 9]).unwrap();
+        drop(sink);
+        drop(src);
+        let data = std::fs::read(&out).unwrap();
+        assert_eq!(data, vec![0, 9, 9, 9, 0]);
+    }
+
+    #[test]
+    fn null_sink_set_len_is_noop() {
+        let s = NullSink;
+        s.set_len(123).unwrap();
+        s.write_at(0, b"x").unwrap();
     }
 }

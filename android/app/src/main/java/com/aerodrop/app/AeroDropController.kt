@@ -68,18 +68,52 @@ data class UiState(
     val toastAt: Long = 0L,
 )
 
+private val WINDOWS_RESERVED = setOf(
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+)
+
+/**
+ * Defense-in-depth receive-path validation (core already sanitizes).
+ * Returns the validated components; throws [IllegalArgumentException] on any
+ * unsafe input: empty, backslash/NUL/control, absolute, `.`/`..` components,
+ * trailing dot/space, `<>:"|?*`, Windows reserved names, overlong component.
+ */
+fun sanitizeRelPath(relPath: String): List<String> {
+    require(relPath.isNotEmpty()) { "empty path" }
+    require(!relPath.contains('\\')) { "backslash in path" }
+    require(relPath.none { it.code < 32 || it.code == 127 }) { "control char in path" }
+    require(!relPath.startsWith('/')) { "absolute path" }
+    val parts = relPath.split('/').filter { it.isNotEmpty() }
+    require(parts.isNotEmpty()) { "empty path" }
+    for (part in parts) {
+        require(part != "." && part != "..") { "dot component: $part" }
+        require(!part.endsWith('.') && !part.endsWith(' ')) { "trailing dot/space: $part" }
+        require(part.none { it in "<>:\"|?*" }) { "invalid char in component: $part" }
+        require(part.length <= 255) { "component too long: $part" }
+        val base = part.substringBefore('.').uppercase()
+        require(base !in WINDOWS_RESERVED) { "reserved name: $part" }
+    }
+    return parts
+}
+
 class AeroDropController(private val appContext: Context) : FfiEventListener, FfiReceiveTarget {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     @Volatile
     private var service: FfiService? = null
+
+    @Volatile
+    private var startRequested = false
     private val startLock = Any()
     private val openUris = ConcurrentHashMap<ULong, Uri>()
 
     fun ensureStarted() {
         synchronized(startLock) {
-            if (service != null) return
+            if (service != null || startRequested) return
+            startRequested = true
             Thread {
                 try {
                     val cfg = FfiServiceConfig(
@@ -94,6 +128,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                     service = svc
                     _state.update { it.copy(qr = runCatching { svc.pairingQr() }.getOrNull()) }
                 } catch (e: Exception) {
+                    synchronized(startLock) { startRequested = false }
                     toast("Failed to start AeroDrop service: ${e.message}")
                 }
             }.start()
@@ -104,7 +139,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
     fun deviceId(): String? = service?.let { runCatching { it.deviceId() }.getOrNull() }
 
     fun pairWithUri(uri: String) {
-        val svc = service ?: run { toast("Service not ready yet"); return }
+        val svc = service ?: run { toast("Starting…"); return }
         try {
             svc.pairWithUri(uri)
         } catch (e: FfiException.Msg) {
@@ -116,17 +151,19 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
 
     fun respondOffer(transferId: ULong, accept: Boolean) {
         _state.update { it.copy(offer = null) }
+        val svc = service ?: run { toast("Starting…"); return }
         try {
-            service?.respondOffer(transferId, accept)
+            svc.respondOffer(transferId, accept)
         } catch (e: Exception) {
             toast("Failed to respond: ${e.message}")
         }
     }
 
     fun sendUris(deviceId: String, uris: List<Uri>) {
-        val svc = service ?: run { toast("Service not ready yet"); return }
+        val svc = service ?: run { toast("Starting…"); return }
         val items = mutableListOf<FfiSendItem>()
         val detached = mutableListOf<Int>()
+        var handedOff = false
         try {
             val resolver = appContext.contentResolver
             for (uri in uris) {
@@ -149,13 +186,17 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                 detached.add(fd)
                 items.add(FfiSendItem(name = displayName, size = size.toULong(), fd = fd))
             }
+            handedOff = true
             svc.sendItems(deviceId, items)
         } catch (e: Exception) {
-            // Close fds we detached but whose ownership did not transfer on success.
-            detached.forEach { fd ->
-                try {
-                    ParcelFileDescriptor.adoptFd(fd).close()
-                } catch (_: Exception) {
+            // Only close fds if sendItems was never invoked: once invoked,
+            // Rust owns all fds and closes them on its error paths.
+            if (!handedOff) {
+                detached.forEach { fd ->
+                    try {
+                        ParcelFileDescriptor.adoptFd(fd).close()
+                    } catch (_: Exception) {
+                    }
                 }
             }
             toast("Send failed: ${e.message}")
@@ -227,8 +268,12 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
 
     // ---- FfiReceiveTarget (MediaStore-backed) ----
     override fun open(fileId: ULong, relPath: String, size: ULong): Int {
-        val parts = relPath.split('/').filter { it.isNotEmpty() }
-        val filename = parts.lastOrNull() ?: throw FfiException.Msg("empty path")
+        val parts = try {
+            sanitizeRelPath(relPath)
+        } catch (e: IllegalArgumentException) {
+            throw FfiException.Msg("invalid receive path: ${e.message}")
+        }
+        val filename = parts.last()
         val subdirs = parts.dropLast(1)
         val relativePath = buildString {
             append("Download/AeroDrop/")
@@ -246,22 +291,35 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
             put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
-        val uri = appContext.contentResolver
-            .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        val resolver = appContext.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw FfiException.Msg("MediaStore insert failed for $relPath")
+        val fd = try {
+            val pfd = resolver.openFileDescriptor(uri, "rw")
+                ?: throw FfiException.Msg("cannot open created file $relPath")
+            pfd.detachFd()
+        } catch (e: Exception) {
+            // Clean up the pending MediaStore entry we just created.
+            runCatching { resolver.delete(uri, null, null) }
+            openUris.remove(fileId)
+            throw e
+        }
         openUris[fileId] = uri
-        val pfd = appContext.contentResolver.openFileDescriptor(uri, "rw")
-            ?: throw FfiException.Msg("cannot open created file $relPath")
-        return pfd.detachFd()
+        return fd
     }
 
     override fun commit(fileId: ULong) {
-        val uri = openUris.remove(fileId)
+        val uri = openUris[fileId]
             ?: throw FfiException.Msg("unknown fileId $fileId")
         val values = ContentValues().apply {
             put(MediaStore.Downloads.IS_PENDING, 0)
         }
-        appContext.contentResolver.update(uri, values, null, null)
+        val updated = appContext.contentResolver.update(uri, values, null, null)
+        if (updated <= 0) {
+            // Leave the entry in the map so core's abort(fileId) deletes it.
+            throw FfiException.Msg("MediaStore commit failed for $fileId")
+        }
+        openUris.remove(fileId)
     }
 
     override fun abort(fileId: ULong) {

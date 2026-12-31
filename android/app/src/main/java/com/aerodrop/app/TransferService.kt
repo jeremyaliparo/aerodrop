@@ -35,6 +35,16 @@ class TransferService : Service() {
         return START_STICKY
     }
 
+    // Android 15 dataSync FGS has a ~6h limit; stop cleanly when it fires.
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
     companion object {
         const val CHANNEL_ID = "aerodrop"
 

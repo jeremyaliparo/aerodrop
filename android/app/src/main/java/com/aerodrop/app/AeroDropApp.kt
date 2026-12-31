@@ -11,6 +11,7 @@ class AeroDropApp : Application() {
         super.onCreate()
         instance = this
         controller = AeroDropController(applicationContext)
+        controller.ensureStarted()
         try {
             val wifi = getSystemService(WIFI_SERVICE) as WifiManager
             @Suppress("DEPRECATION")

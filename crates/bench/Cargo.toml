@@ -1,0 +1,15 @@
+[package]
+name = "aerodrop-bench"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "aero-bench"
+path = "src/main.rs"
+
+[dependencies]
+aerodrop-core = { path = "../core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+hex = "0.4"

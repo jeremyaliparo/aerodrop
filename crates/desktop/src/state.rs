@@ -195,17 +195,20 @@ impl AppState {
                 bytes,
                 total,
             } => {
-                let row = match self
+                let idx = match self
                     .transfers
-                    .iter_mut()
-                    .find(|t| t.id == transfer_id && t.direction == direction)
+                    .iter()
+                    .position(|t| t.id == transfer_id && t.direction == direction)
                 {
-                    Some(r) => r,
+                    Some(i) => i,
                     None => {
                         self.transfers
                             .push(TransferRow::new(transfer_id, direction, target));
-                        self.transfers.last_mut().expect("just pushed")
+                        self.transfers.len() - 1
                     }
+                };
+                let Some(row) = self.transfers.get_mut(idx) else {
+                    return;
                 };
                 row.bytes = bytes;
                 row.total = total;
@@ -228,17 +231,20 @@ impl AppState {
                 ok,
                 message,
             } => {
-                let row = match self
+                let idx = match self
                     .transfers
-                    .iter_mut()
-                    .find(|t| t.id == transfer_id && t.direction == direction)
+                    .iter()
+                    .position(|t| t.id == transfer_id && t.direction == direction)
                 {
-                    Some(r) => r,
+                    Some(i) => i,
                     None => {
                         self.transfers
                             .push(TransferRow::new(transfer_id, direction, target));
-                        self.transfers.last_mut().expect("just pushed")
+                        self.transfers.len() - 1
                     }
+                };
+                let Some(row) = self.transfers.get_mut(idx) else {
+                    return;
                 };
                 if ok && row.total > 0 {
                     row.bytes = row.total;

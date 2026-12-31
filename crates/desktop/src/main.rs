@@ -21,6 +21,9 @@ struct Opts {
     /// After ~1.2s, save a screenshot PNG to this path and exit.
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// Pre-fill the send queue with this existing path (screenshot staging).
+    #[arg(long = "demo-queue", hide = true)]
+    demo_queue: Vec<PathBuf>,
 }
 
 fn default_config_dir() -> PathBuf {
@@ -93,11 +96,12 @@ fn main() -> Result<()> {
     }
 
     let screenshot = opts.screenshot.clone();
+    let demo_queue = opts.demo_queue.clone();
     let app_name = name.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 660.0])
-            .with_min_inner_size([760.0, 560.0])
+            .with_inner_size([920.0, 640.0])
+            .with_min_inner_size([780.0, 560.0])
             .with_title("AeroDrop"),
         ..Default::default()
     };
@@ -107,7 +111,7 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
             Ok(Box::new(app::AeroApp::new(
-                handle, events_rx, app_name, downloads, screenshot,
+                handle, events_rx, app_name, downloads, screenshot, demo_queue,
             )))
         }),
     )

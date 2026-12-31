@@ -1,14 +1,14 @@
 use crate::state::{AppState, OfferInfo};
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
 use egui::{
-    Align, Color32, ColorImage, Frame, Layout, Margin, RichText, ScrollArea, Stroke, TextureHandle,
+    Color32, ColorImage, Frame, Margin, RichText, ScrollArea, Stroke, TextureHandle,
     TextureOptions, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const MUTED: Color32 = Color32::from_rgb(82, 82, 98);
+const MUTED: Color32 = Color32::from_rgb(68, 68, 84);
 const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
 
 pub fn fmt_bytes(n: u64) -> String {
@@ -27,12 +27,37 @@ pub fn fmt_bytes(n: u64) -> String {
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
-            .fill(ACCENT)
+    if enabled {
+        ui.add(
+            egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
+                .fill(ACCENT)
+                .corner_radius(8)
+                .min_size(Vec2::new(0.0, 30.0)),
+        )
+    } else {
+        // Disabled: neutral outlined button with readable dark text.
+        ui.add_enabled(
+            false,
+            egui::Button::new(
+                RichText::new(text)
+                    .strong()
+                    .color(Color32::from_rgb(95, 95, 110)),
+            )
+            .fill(Color32::from_rgb(238, 238, 243))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(175, 175, 190)))
             .corner_radius(8)
             .min_size(Vec2::new(0.0, 30.0)),
+        )
+    }
+}
+
+fn small_secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).small())
+            .fill(Color32::from_rgb(240, 240, 245))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 185)))
+            .corner_radius(6)
+            .min_size(Vec2::new(0.0, 22.0)),
     )
 }
 
@@ -348,6 +373,9 @@ impl AeroApp {
                 let total = state.queue_total();
                 if !state.queue.is_empty() {
                     ui.label(format!("{} · {}", state.queue.len(), fmt_bytes(total)));
+                    if secondary_button(ui, "Clear").clicked() {
+                        state.clear_queue();
+                    }
                 }
             });
             if !state.queue.is_empty() {
@@ -357,16 +385,13 @@ impl AeroApp {
                     ui.horizontal(|ui| {
                         ui.label(&item.name);
                         ui.label(RichText::new(fmt_bytes(item.size)).color(MUTED));
-                        if ui.small_button("×").clicked() {
+                        if small_secondary_button(ui, "Remove").clicked() {
                             remove_idx = Some(i);
                         }
                     });
                 }
                 if let Some(i) = remove_idx {
                     state.remove_queue(i);
-                }
-                if secondary_button(ui, "Clear").clicked() {
-                    state.clear_queue();
                 }
             }
         });
@@ -457,38 +482,45 @@ impl AeroApp {
             }
             for dev in &trusted {
                 let online = self.state.is_online(&dev.device_id);
-                ui.horizontal(|ui| {
+                let hint: Option<&str> = if !queue_nonempty {
+                    Some("Add files first")
+                } else if !online {
+                    Some("Will try last known address")
+                } else {
+                    None
+                };
+                ui.horizontal_top(|ui| {
                     status_dot(ui, online);
-                    let name_label = ui.label(RichText::new(&dev.name).strong());
-                    if let Some(addr) = dev.last_addr {
-                        name_label.on_hover_text(addr.to_string());
-                    }
-                    ui.label(if online { "Online" } else { "Offline" });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if secondary_button(ui, "Forget").clicked() {
-                            forget = Some(dev.device_id.clone());
-                        }
-                        let resp = primary_button(ui, "Send", queue_nonempty);
-                        if resp.clicked() {
-                            send_to = Some(dev.device_id.clone());
-                        }
-                        if queue_nonempty {
-                            if online {
-                                resp.on_hover_text("Send queued files to this device");
-                            } else {
-                                resp.on_hover_text(
-                                    "Device appears offline — will try its last known address",
-                                );
-                                ui.label(
-                                    RichText::new("Offline — will try last known address")
-                                        .small()
-                                        .color(MUTED),
-                                );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let name_label = ui.label(RichText::new(&dev.name).strong());
+                            if let Some(addr) = dev.last_addr {
+                                name_label.on_hover_text(addr.to_string());
                             }
-                        } else {
-                            ui.label(RichText::new("Add files first").small().color(MUTED));
+                            ui.label(if online { "Online" } else { "Offline" });
+                        });
+                        if let Some(hint) = hint {
+                            ui.label(RichText::new(hint).size(12.5).color(MUTED));
                         }
                     });
+                    // Push buttons to the right edge without a right-to-left
+                    // layout (which would claim the column's full height).
+                    let spacer = (ui.available_width() - 150.0).max(0.0);
+                    ui.add_space(spacer);
+                    let resp = primary_button(ui, "Send", queue_nonempty);
+                    if resp.clicked() {
+                        send_to = Some(dev.device_id.clone());
+                    }
+                    if queue_nonempty && !online {
+                        resp.on_hover_text(
+                            "Device appears offline — will try its last known address",
+                        );
+                    } else if queue_nonempty {
+                        resp.on_hover_text("Send queued files to this device");
+                    }
+                    if secondary_button(ui, "Forget").clicked() {
+                        forget = Some(dev.device_id.clone());
+                    }
                 });
                 ui.add_space(4.0);
             }
@@ -520,6 +552,9 @@ impl AeroApp {
         self.ensure_qr_texture(ui.ctx());
         let qr = self.state.qr.clone();
         card(ui, "Pair a device", true, |ui| {
+            // Vertically centre the QR block (approx. 310 px tall) in the remaining height.
+            let pad = ((ui.available_height() - 310.0) / 2.0).max(0.0);
+            ui.add_space(pad);
             ui.vertical_centered(|ui| {
                 if let (Some(tex), Some(_qr)) = (&self.qr_texture, &qr) {
                     ui.add(
@@ -532,7 +567,11 @@ impl AeroApp {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Scan with AeroDrop on your phone").color(MUTED));
                 if let Some(q) = &qr {
-                    ui.label(RichText::new(q.addr.to_string()).small().color(MUTED));
+                    ui.label(
+                        RichText::new(format!("LAN address: {}", q.addr))
+                            .size(13.0)
+                            .color(MUTED),
+                    );
                 }
                 ui.add_space(4.0);
                 if secondary_button(ui, "New code").clicked() {

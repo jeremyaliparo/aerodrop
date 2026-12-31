@@ -40,6 +40,19 @@ fn default_config_dir() -> PathBuf {
     PathBuf::from("aerodrop")
 }
 
+/// Default receive folder: Windows Downloads\aerodrop, with fallbacks.
+fn resolve_downloads_dir(config_dir: &std::path::Path) -> PathBuf {
+    if let Some(dl) = dirs::download_dir() {
+        return dl.join("aerodrop");
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join("Downloads").join("aerodrop");
+        }
+    }
+    config_dir.join("downloads")
+}
+
 fn device_name() -> String {
     std::env::var("COMPUTERNAME")
         .ok()
@@ -51,12 +64,13 @@ fn main() -> Result<()> {
     let opts = Opts::parse();
     let config_dir = opts.config_dir.clone().unwrap_or_else(default_config_dir);
     let name = device_name();
-    let downloads = config_dir.join("downloads");
+    let downloads = resolve_downloads_dir(&config_dir);
 
     let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
     let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel::<ServiceHandle>(1);
     let thread_name = name.clone();
     let thread_config_dir = config_dir.clone();
+    let thread_downloads = downloads.clone();
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Runtime::new() {
             Ok(r) => r,
@@ -66,6 +80,7 @@ fn main() -> Result<()> {
         cfg.port = 47820;
         cfg.bind = IpAddr::from([0, 0, 0, 0]);
         cfg.enable_mdns = true;
+        cfg.downloads_dir = Some(thread_downloads);
         // Advertise the primary LAN address in the pairing QR (not 127.0.0.1).
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect("8.8.8.8:80").is_ok() {

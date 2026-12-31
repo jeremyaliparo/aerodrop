@@ -146,6 +146,7 @@ struct Shared {
     peers: Mutex<Vec<PeerInfo>>,
     shutdown: AtomicBool,
     abort_handles: Mutex<Vec<AbortHandle>>,
+    mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
 }
 
 impl Shared {
@@ -255,6 +256,10 @@ impl ServiceHandle {
     }
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        // Stop the mDNS daemon thread so it doesn't outlive the service.
+        if let Some(daemon) = self.shared.mdns.lock().unwrap().take() {
+            let _ = daemon.shutdown();
+        }
         for h in self.shared.abort_handles.lock().unwrap().drain(..) {
             h.abort();
         }
@@ -319,6 +324,7 @@ impl Service {
             peers: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
             abort_handles: Mutex::new(Vec::new()),
+            mdns: Mutex::new(None),
         });
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
         let handle = ServiceHandle {
@@ -354,7 +360,8 @@ impl Service {
 
         if shared.config.enable_mdns {
             match mdns_task(shared.clone()) {
-                Ok(task) => {
+                Ok((task, daemon)) => {
+                    *shared.mdns.lock().unwrap() = Some(daemon);
                     shared
                         .abort_handles
                         .lock()
@@ -835,7 +842,7 @@ async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
 
 // ---------------- mDNS (thin) ----------------
 
-fn mdns_task(shared: Arc<Shared>) -> Result<tokio::task::JoinHandle<()>> {
+fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_sd::ServiceDaemon)> {
     use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
     let daemon = ServiceDaemon::new().context("mdns daemon")?;
     let advertise = shared
@@ -871,7 +878,7 @@ fn mdns_task(shared: Arc<Shared>) -> Result<tokio::task::JoinHandle<()>> {
     daemon.register(info).context("mdns register")?;
     let receiver = daemon.browse(MDNS_TYPE).context("mdns browse")?;
     let daemon2 = daemon.clone();
-    Ok(tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _guard = daemon2;
         while let Ok(ev) = receiver.recv_async().await {
             if let ServiceEvent::ServiceRemoved(_, fullname) = &ev {
@@ -919,7 +926,8 @@ fn mdns_task(shared: Arc<Shared>) -> Result<tokio::task::JoinHandle<()>> {
                 shared.emit(Event::Peers(shared.peers.lock().unwrap().clone()));
             }
         }
-    }))
+    });
+    Ok((task, daemon))
 }
 
 #[cfg(test)]

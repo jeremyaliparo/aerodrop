@@ -36,16 +36,17 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Respons
         )
     } else {
         // Disabled: neutral outlined button with readable dark text.
-        ui.add_enabled(
-            false,
+        // Hover-only sense avoids egui's disabled fading washing out the label.
+        ui.add(
             egui::Button::new(
                 RichText::new(text)
                     .strong()
-                    .color(Color32::from_rgb(95, 95, 110)),
+                    .color(Color32::from_rgb(68, 68, 84)),
             )
-            .fill(Color32::from_rgb(238, 238, 243))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(175, 175, 190)))
+            .fill(Color32::from_rgb(232, 232, 238))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 162)))
             .corner_radius(8)
+            .sense(egui::Sense::hover())
             .min_size(Vec2::new(0.0, 30.0)),
         )
     }

@@ -40,8 +40,10 @@ cargo test --workspace
 cargo run --release -p aerodrop-desktop
 ```
 
-State lives in `%APPDATA%\aerodrop` (identity, `trusted.json`, `downloads/`);
-override with `--config-dir <dir>`. Listening on `0.0.0.0:47820` — allow
+State lives in `%APPDATA%\aerodrop` (identity, `trusted.json`); received
+files go to your Downloads folder: `%USERPROFILE%\Downloads\aerodrop`.
+Override the config location with `--config-dir <dir>`. Listening on
+`0.0.0.0:47820` — allow
 AeroDrop through the Windows Firewall prompt on first run (private network).
 Pair by scanning the QR code shown in the app. Hidden flags:
 `--print-pairing-uri` (print `pairing_uri=<uri>` to stdout, keep running) and

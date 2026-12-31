@@ -25,12 +25,29 @@ pub enum Message {
         server_fp: Option<[u8; 32]>,
         listen_port: u16,
     },
-    Paired { device_id: String, name: String, auth: [u8; 32] },
-    Offer { entries: Vec<Entry>, block_size: u32 },
-    Accept { accept: bool, token: [u8; 16] },
-    Attach { token: [u8; 16] },
-    Complete { block_hashes: Vec<[u8; 32]> },
-    Done { ok: bool, message: Option<String> },
+    Paired {
+        device_id: String,
+        name: String,
+        auth: [u8; 32],
+    },
+    Offer {
+        entries: Vec<Entry>,
+        block_size: u32,
+    },
+    Accept {
+        accept: bool,
+        token: [u8; 16],
+    },
+    Attach {
+        token: [u8; 16],
+    },
+    Complete {
+        block_hashes: Vec<[u8; 32]>,
+    },
+    Done {
+        ok: bool,
+        message: Option<String>,
+    },
 }
 
 /// Maps a global block index to (file_index, offset, len) given the offer.
@@ -174,10 +191,18 @@ mod tests {
     use tokio::io::duplex;
 
     fn entry(size: u64) -> Entry {
-        Entry { rel_path: "f".into(), is_dir: false, size }
+        Entry {
+            rel_path: "f".into(),
+            is_dir: false,
+            size,
+        }
     }
     fn dir() -> Entry {
-        Entry { rel_path: "d".into(), is_dir: true, size: 0 }
+        Entry {
+            rel_path: "d".into(),
+            is_dir: true,
+            size: 0,
+        }
     }
 
     #[test]
@@ -223,7 +248,11 @@ mod tests {
     async fn control_roundtrip() {
         let (mut a, mut b) = duplex(65536);
         let msg = Message::Offer {
-            entries: vec![Entry { rel_path: "x/y.txt".into(), is_dir: false, size: 42 }],
+            entries: vec![Entry {
+                rel_path: "x/y.txt".into(),
+                is_dir: false,
+                size: 42,
+            }],
             block_size: 1024 * 1024,
         };
         let m2 = msg.clone();

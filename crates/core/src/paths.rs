@@ -6,9 +6,28 @@ fn is_reserved(component: &str) -> bool {
     let base = base.to_ascii_uppercase();
     matches!(
         base.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     )
 }
 
@@ -17,7 +36,10 @@ pub fn sanitize_rel_path(rel: &str) -> Result<String> {
     if rel.is_empty() {
         bail!("empty path");
     }
-    if rel.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c)) {
+    if rel
+        .chars()
+        .any(|c| c.is_control() || "<>:\"|?*".contains(c))
+    {
         bail!("invalid character in path: {rel:?}");
     }
     if rel.starts_with(['/', '\\']) {
@@ -54,7 +76,10 @@ pub fn sanitize_rel_path(rel: &str) -> Result<String> {
 
 fn with_suffix(path: &Path, n: u64) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (&name[..], ""),
@@ -118,10 +143,39 @@ mod tests {
     #[test]
     fn sanitize_rejects() {
         for bad in [
-            "", "../evil", "a/../b", "./a", "a/./b", "/abs", r"\abs", r"\\server\share",
-            "C:/evil", "C:evil", "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b",
-            "CON", "con.txt", "PRN", "AUX", "NUL.txt", "COM1", "lpt9.dat", "dir/CON.txt",
-            "trailing.", "trailing ", "dir./x", "dir /x", "a\0b", "a\x01b", ".", "..",
+            "",
+            "../evil",
+            "a/../b",
+            "./a",
+            "a/./b",
+            "/abs",
+            r"\abs",
+            r"\\server\share",
+            "C:/evil",
+            "C:evil",
+            "a:b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "CON",
+            "con.txt",
+            "PRN",
+            "AUX",
+            "NUL.txt",
+            "COM1",
+            "lpt9.dat",
+            "dir/CON.txt",
+            "trailing.",
+            "trailing ",
+            "dir./x",
+            "dir /x",
+            "a\0b",
+            "a\x01b",
+            ".",
+            "..",
         ] {
             assert!(sanitize_rel_path(bad).is_err(), "should reject {bad:?}");
         }
@@ -141,6 +195,9 @@ mod tests {
         assert_eq!(unique_path(root, "a (1).txt"), root.join("a (2).txt"));
         fs::write(root.join("notes"), b"x").unwrap();
         assert_eq!(unique_path(root, "notes"), root.join("notes (1)"));
-        assert_eq!(unique_path(root, "new/deep.txt"), root.join("new").join("deep.txt"));
+        assert_eq!(
+            unique_path(root, "new/deep.txt"),
+            root.join("new").join("deep.txt")
+        );
     }
 }

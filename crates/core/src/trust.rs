@@ -46,7 +46,14 @@ impl TrustedDevice {
         auth: [u8; 32],
         last_addr: Option<SocketAddr>,
     ) -> Self {
-        Self { device_id, name, server_fp, auth, last_addr, added_at_secs: now_secs() }
+        Self {
+            device_id,
+            name,
+            server_fp,
+            auth,
+            last_addr,
+            added_at_secs: now_secs(),
+        }
     }
     fn to_stored(&self) -> StoredDevice {
         StoredDevice {
@@ -54,7 +61,10 @@ impl TrustedDevice {
             name: self.name.clone(),
             server_fp: hex::encode(self.server_fp),
             auth: hex::encode(self.auth),
-            last_addr: self.last_addr.map(|a| StoredAddr { ip: a.ip().to_string(), port: a.port() }),
+            last_addr: self.last_addr.map(|a| StoredAddr {
+                ip: a.ip().to_string(),
+                port: a.port(),
+            }),
             added_at_secs: self.added_at_secs,
         }
     }
@@ -66,7 +76,9 @@ impl TrustedDevice {
             name: s.name,
             server_fp: fp.try_into().ok()?,
             auth: auth.try_into().ok()?,
-            last_addr: s.last_addr.and_then(|a| format!("{}:{}", a.ip, a.port).parse().ok()),
+            last_addr: s
+                .last_addr
+                .and_then(|a| format!("{}:{}", a.ip, a.port).parse().ok()),
             added_at_secs: s.added_at_secs,
         })
     }
@@ -87,12 +99,18 @@ impl TrustStore {
                 Vec::new()
             } else {
                 let stored: Vec<StoredDevice> = serde_json::from_str(&text).unwrap_or_default();
-                stored.into_iter().filter_map(Self::from_stored_helper).collect()
+                stored
+                    .into_iter()
+                    .filter_map(Self::from_stored_helper)
+                    .collect()
             }
         } else {
             Vec::new()
         };
-        Ok(Self { path, devices: Mutex::new(devices) })
+        Ok(Self {
+            path,
+            devices: Mutex::new(devices),
+        })
     }
 
     fn from_stored_helper(s: StoredDevice) -> Option<TrustedDevice> {
@@ -139,11 +157,21 @@ impl TrustStore {
     }
 
     pub fn find_by_auth(&self, auth: &[u8; 32]) -> Option<TrustedDevice> {
-        self.devices.lock().unwrap().iter().find(|d| &d.auth == auth).cloned()
+        self.devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| &d.auth == auth)
+            .cloned()
     }
 
     pub fn find_by_id(&self, device_id: &str) -> Option<TrustedDevice> {
-        self.devices.lock().unwrap().iter().find(|d| d.device_id == device_id).cloned()
+        self.devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .cloned()
     }
 
     pub fn list(&self) -> Vec<TrustedDevice> {

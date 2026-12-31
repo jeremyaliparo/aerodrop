@@ -46,7 +46,8 @@ fn percent_decode(s: &str) -> Result<String> {
 
 fn hex32(s: &str, field: &str) -> Result<[u8; 32]> {
     let v = hex::decode(s).with_context(|| format!("bad hex in {field}"))?;
-    v.try_into().map_err(|_| anyhow::anyhow!("{field} must be 32 bytes"))
+    v.try_into()
+        .map_err(|_| anyhow::anyhow!("{field} must be 32 bytes"))
 }
 
 impl PairingQr {
@@ -63,9 +64,13 @@ impl PairingQr {
     }
 
     pub fn parse(s: &str) -> Result<Self> {
-        let rest = s.strip_prefix("aerodrop://").context("bad scheme (expected aerodrop://)")?;
+        let rest = s
+            .strip_prefix("aerodrop://")
+            .context("bad scheme (expected aerodrop://)")?;
         let (authority, query) = rest.split_once('?').context("missing query string")?;
-        let addr: SocketAddr = authority.parse().context("bad authority (expected ip:port)")?;
+        let addr: SocketAddr = authority
+            .parse()
+            .context("bad authority (expected ip:port)")?;
         let mut fp = None;
         let mut t = None;
         let mut id = None;
@@ -114,7 +119,10 @@ mod tests {
             name: "Jérémy PC 😀 & sons".into(),
         };
         let uri = q.uri();
-        assert!(uri.starts_with("aerodrop://192.168.1.20:47820?fp="), "{uri}");
+        assert!(
+            uri.starts_with("aerodrop://192.168.1.20:47820?fp="),
+            "{uri}"
+        );
         assert_eq!(PairingQr::parse(&uri).unwrap(), q);
     }
 

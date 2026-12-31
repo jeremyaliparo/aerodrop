@@ -2,6 +2,7 @@ use aerodrop_core::identity::Identity;
 use aerodrop_core::io::{BlockSource, FileSource, MemorySource};
 use aerodrop_core::protocol::Entry;
 use aerodrop_core::service::{Direction, Event, Service, ServiceConfig};
+use aerodrop_core::transfer::SendOpts;
 use aerodrop_core::transfer::DEFAULT_STREAMS;
 use aerodrop_core::{connect_and_send, pair, HelloParams};
 use anyhow::{bail, Context, Result};
@@ -141,11 +142,26 @@ async fn selftest_once(bytes: u64, streams: usize, block_size: u32) -> Result<(u
     let paired = pair(qr.addr, qr.fp, qr.token, &hello_base).await?;
     let mut hello = hello_base.clone();
     hello.auth = Some(paired.auth);
-    let entries = vec![Entry { rel_path: "bench.bin".into(), is_dir: false, size: bytes }];
-    let sources: Vec<Option<Arc<dyn BlockSource>>> =
-        vec![Some(Arc::new(MemorySource::new(bytes)))];
+    let entries = vec![Entry {
+        rel_path: "bench.bin".into(),
+        is_dir: false,
+        size: bytes,
+    }];
+    let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(Arc::new(MemorySource::new(bytes)))];
     let t0 = Instant::now();
-    let sent = connect_and_send(qr.addr, qr.fp, &hello, entries, sources, None, streams, block_size).await?;
+    let sent = connect_and_send(
+        qr.addr,
+        qr.fp,
+        &hello,
+        entries,
+        sources,
+        SendOpts {
+            progress: None,
+            streams,
+            block_size,
+        },
+    )
+    .await?;
     let secs = t0.elapsed().as_secs_f64();
     handle.shutdown();
     match sent {
@@ -212,7 +228,11 @@ async fn serve(
     while let Some(ev) = erx.recv().await {
         match ev {
             Event::Offer { transfer_id, .. } => handle.respond_offer(transfer_id, true),
-            Event::Progress { bytes, direction: Direction::Incoming, .. } => {
+            Event::Progress {
+                bytes,
+                direction: Direction::Incoming,
+                ..
+            } => {
                 received_bytes = bytes;
             }
             Event::Finished { ok, message, .. } => {
@@ -239,7 +259,7 @@ async fn serve(
     }
 }
 
-async fn send(
+struct SendArgs {
     addr_s: String,
     fp_s: String,
     token_s: Option<String>,
@@ -249,8 +269,23 @@ async fn send(
     file: Option<PathBuf>,
     streams: u64,
     block_kib: u32,
-) -> Result<()> {
-    let addr: SocketAddr = addr_s.parse().context("invalid --addr (expected ip:port)")?;
+}
+
+async fn send(args: SendArgs) -> Result<()> {
+    let SendArgs {
+        addr_s,
+        fp_s,
+        token_s,
+        identity_dir,
+        name,
+        bytes,
+        file,
+        streams,
+        block_kib,
+    } = args;
+    let addr: SocketAddr = addr_s
+        .parse()
+        .context("invalid --addr (expected ip:port)")?;
     let fp = parse_fp(&fp_s)?;
     let block_size = block_bytes(block_kib)?;
     let identity = match &identity_dir {
@@ -269,7 +304,8 @@ async fn send(
         let paired = pair(addr, fp, parse_token(tok)?, &hello).await?;
         hello.auth = Some(paired.auth);
     }
-    let (entry_name, size, source): (String, u64, Arc<dyn BlockSource>) = if let Some(path) = &file {
+    let (entry_name, size, source): (String, u64, Arc<dyn BlockSource>) = if let Some(path) = &file
+    {
         let fname = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -285,11 +321,26 @@ async fn send(
             Arc::new(MemorySource::new(n)),
         )
     };
-    let entries = vec![Entry { rel_path: entry_name.clone(), is_dir: false, size }];
+    let entries = vec![Entry {
+        rel_path: entry_name.clone(),
+        is_dir: false,
+        size,
+    }];
     let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(source)];
     let t0 = Instant::now();
-    let outcome =
-        connect_and_send(addr, fp, &hello, entries, sources, None, streams as usize, block_size).await?;
+    let outcome = connect_and_send(
+        addr,
+        fp,
+        &hello,
+        entries,
+        sources,
+        SendOpts {
+            progress: None,
+            streams: streams as usize,
+            block_size,
+        },
+    )
+    .await?;
     let secs = t0.elapsed().as_secs_f64();
     match outcome {
         aerodrop_core::SendOutcome::Sent { bytes: n } => {
@@ -304,7 +355,12 @@ async fn send(
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Selftest { bytes, streams, block_kib, sweep } => {
+        Cmd::Selftest {
+            bytes,
+            streams,
+            block_kib,
+            sweep,
+        } => {
             let block_size = block_bytes(block_kib)?;
             if sweep {
                 let n = bytes.unwrap_or(268_435_456);
@@ -317,11 +373,17 @@ async fn main() -> Result<()> {
                 let best = rows
                     .iter()
                     .enumerate()
-                    .max_by(|a, b| a.1.3.partial_cmp(&b.1.3).unwrap_or(std::cmp::Ordering::Equal))
+                    .max_by(|a, b| {
+                        a.1 .3
+                            .partial_cmp(&b.1 .3)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .map(|(i, _)| i);
                 for (i, (k, n, secs, mb, mib)) in rows.iter().enumerate() {
                     let mark = if Some(i) == best { "  best" } else { "" };
-                    println!("K={k}  bytes={n}  time={secs:.3}s  {mb:.2} MB/s ({mib:.2} MiB/s){mark}");
+                    println!(
+                        "K={k}  bytes={n}  time={secs:.3}s  {mb:.2} MB/s ({mib:.2} MiB/s){mark}"
+                    );
                 }
                 Ok(())
             } else {
@@ -332,11 +394,36 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Serve { identity_dir, dest, bind, port, discard } => {
-            serve(identity_dir, dest, bind, port, discard).await
-        }
-        Cmd::Send { addr, fp, token, identity_dir, name, bytes, file, streams, block_kib } => {
-            send(addr, fp, token, identity_dir, name, bytes, file, streams, block_kib).await
+        Cmd::Serve {
+            identity_dir,
+            dest,
+            bind,
+            port,
+            discard,
+        } => serve(identity_dir, dest, bind, port, discard).await,
+        Cmd::Send {
+            addr,
+            fp,
+            token,
+            identity_dir,
+            name,
+            bytes,
+            file,
+            streams,
+            block_kib,
+        } => {
+            send(SendArgs {
+                addr_s: addr,
+                fp_s: fp,
+                token_s: token,
+                identity_dir,
+                name,
+                bytes,
+                file,
+                streams,
+                block_kib,
+            })
+            .await
         }
     }
 }

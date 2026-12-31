@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 pub trait BlockSource: Send + Sync {
     fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 }
 
@@ -101,7 +104,10 @@ impl MemorySource {
         for (i, x) in b.iter_mut().enumerate() {
             *x = (i % 251) as u8;
         }
-        Self { len, buf: Arc::new(b) }
+        Self {
+            len,
+            buf: Arc::new(b),
+        }
     }
 }
 

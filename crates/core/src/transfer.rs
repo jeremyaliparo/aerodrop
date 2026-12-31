@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream};
-use tokio::sync::{oneshot, mpsc};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 pub const BLOCK_SIZE: usize = 1024 * 1024;
@@ -96,7 +96,15 @@ pub async fn pair(
     let mut control = tls_client(addr, pinned_fp).await?;
     write_message(&mut control, &hello.message(Some(pair_token))).await?;
     match read_message(&mut control).await? {
-        Message::Paired { device_id, name, auth } => Ok(PairedInfo { device_id, name, auth }),
+        Message::Paired {
+            device_id,
+            name,
+            auth,
+        } => Ok(PairedInfo {
+            device_id,
+            name,
+            auth,
+        }),
         Message::Done { ok: false, message } => {
             bail!("{}", message.unwrap_or_else(|| "pairing rejected".into()))
         }
@@ -110,11 +118,21 @@ fn read_fully(src: Arc<dyn BlockSource>, offset: u64, len: u32) -> std::io::Resu
     while done < buf.len() {
         let n = src.read_at(offset + done as u64, &mut buf[done..])?;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read",
+            ));
         }
         done += n;
     }
     Ok(buf)
+}
+
+#[derive(Default)]
+pub struct SendOpts {
+    pub progress: Option<ProgressFn>,
+    pub streams: usize,
+    pub block_size: u32,
 }
 
 pub async fn connect_and_send(
@@ -123,17 +141,27 @@ pub async fn connect_and_send(
     hello: &HelloParams,
     entries: Vec<Entry>,
     sources: Vec<Option<Arc<dyn BlockSource>>>,
-    progress: Option<ProgressFn>,
-    streams: usize,
-    block_size: u32,
+    opts: SendOpts,
 ) -> Result<SendOutcome> {
-    let streams = streams.max(1);
+    let streams = opts.streams.max(1);
+    let block_size = opts.block_size;
+    let progress = opts.progress;
     let mut control = tls_client(addr, pinned_fp).await?;
     write_message(&mut control, &hello.message(hello.auth)).await?;
-    write_message(&mut control, &Message::Offer { entries: entries.clone(), block_size }).await?;
+    write_message(
+        &mut control,
+        &Message::Offer {
+            entries: entries.clone(),
+            block_size,
+        },
+    )
+    .await?;
 
     let token = match read_message(&mut control).await? {
-        Message::Accept { accept: true, token } => token,
+        Message::Accept {
+            accept: true,
+            token,
+        } => token,
         Message::Accept { accept: false, .. } => return Ok(SendOutcome::Rejected),
         Message::Done { ok: false, message } => {
             bail!("{}", message.unwrap_or_else(|| "rejected".into()))
@@ -335,21 +363,27 @@ where
 /// Runs the data phase of an approved transfer: prepares `.part` files, sends
 /// `Accept{true, token}`, collects attached data streams from `attach_rx`,
 /// verifies BLAKE3 coverage on `Complete`, renames parts, sends `Done`.
+pub struct DataPhaseOpts {
+    pub dest_root: PathBuf,
+    pub discard: bool,
+    pub progress: Option<ProgressFn>,
+    pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 pub async fn receive_data_phase<S>(
     control: S,
     entries: &[Entry],
     sanitized: &[String],
     block_size: u32,
-    dest_root: &Path,
-    discard: bool,
     token: [u8; 16],
     mut attach_rx: mpsc::UnboundedReceiver<ServerStream>,
-    progress: Option<ProgressFn>,
-    on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
+    opts: DataPhaseOpts,
 ) -> Result<u64>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let dest_root = &opts.dest_root;
+    let discard = opts.discard;
     let layout = Arc::new(BlockLayout::new(entries.to_vec(), block_size)?);
     let total_blocks = layout.total_blocks();
 
@@ -389,14 +423,24 @@ where
         cleanup_parts(&part_paths);
         let _ = write_message(
             &mut control,
-            &Message::Done { ok: false, message: Some(format!("prepare failed: {e:#}")) },
+            &Message::Done {
+                ok: false,
+                message: Some(format!("prepare failed: {e:#}")),
+            },
         )
         .await;
         return Err(e);
     }
 
-    write_message(&mut control, &Message::Accept { accept: true, token }).await?;
-    if let Some(cb) = &on_accepted {
+    write_message(
+        &mut control,
+        &Message::Accept {
+            accept: true,
+            token,
+        },
+    )
+    .await?;
+    if let Some(cb) = &opts.on_accepted {
         cb();
     }
 
@@ -437,7 +481,7 @@ where
                             sinks.clone(),
                             hashes.clone(),
                             received.clone(),
-                            progress.clone(),
+                            opts.progress.clone(),
                         ));
                     }
                     None => {
@@ -461,7 +505,14 @@ where
 
     if let Some(msg) = loop_err {
         cleanup_parts(&part_paths);
-        let _ = write_message(&mut wr, &Message::Done { ok: false, message: Some(msg.clone()) }).await;
+        let _ = write_message(
+            &mut wr,
+            &Message::Done {
+                ok: false,
+                message: Some(msg.clone()),
+            },
+        )
+        .await;
         bail!("{msg}");
     }
 
@@ -469,7 +520,10 @@ where
     let valid = {
         let guard = hashes.lock().unwrap();
         block_hashes.len() == total_blocks as usize
-            && guard.iter().zip(&block_hashes).all(|(h, want)| *h == Some(*want))
+            && guard
+                .iter()
+                .zip(&block_hashes)
+                .all(|(h, want)| *h == Some(*want))
     };
     if !valid {
         let msg = format!(
@@ -477,7 +531,14 @@ where
             block_hashes.len()
         );
         cleanup_parts(&part_paths);
-        let _ = write_message(&mut wr, &Message::Done { ok: false, message: Some(msg.clone()) }).await;
+        let _ = write_message(
+            &mut wr,
+            &Message::Done {
+                ok: false,
+                message: Some(msg.clone()),
+            },
+        )
+        .await;
         bail!("{msg}");
     }
 
@@ -486,12 +547,26 @@ where
             if let Err(e) = std::fs::rename(part, fin) {
                 let msg = format!("rename {part:?} -> {fin:?} failed: {e}");
                 cleanup_parts(&part_paths);
-                let _ = write_message(&mut wr, &Message::Done { ok: false, message: Some(msg.clone()) }).await;
+                let _ = write_message(
+                    &mut wr,
+                    &Message::Done {
+                        ok: false,
+                        message: Some(msg.clone()),
+                    },
+                )
+                .await;
                 bail!("{msg}");
             }
         }
     }
     let bytes = received.load(Ordering::SeqCst);
-    write_message(&mut wr, &Message::Done { ok: true, message: None }).await?;
+    write_message(
+        &mut wr,
+        &Message::Done {
+            ok: true,
+            message: None,
+        },
+    )
+    .await?;
     Ok(bytes)
 }

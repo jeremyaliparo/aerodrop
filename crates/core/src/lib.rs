@@ -11,8 +11,7 @@ pub mod trust;
 pub use pairing::PairingQr;
 pub use protocol::{BlockLayout, Entry, Message, PROTOCOL_VERSION};
 pub use service::{
-    Direction, Event, PairingQrInfo, PeerInfo, Service, ServiceConfig, ServiceHandle,
-    TrustedInfo,
+    Direction, Event, PairingQrInfo, PeerInfo, Service, ServiceConfig, ServiceHandle, TrustedInfo,
 };
 pub use transfer::{
     connect_and_send, pair, HelloParams, PairedInfo, ProgressFn, SendOutcome, BLOCK_SIZE,

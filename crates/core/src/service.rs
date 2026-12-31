@@ -4,8 +4,8 @@ use crate::pairing::PairingQr;
 use crate::paths::sanitize_rel_path;
 use crate::protocol::{read_message, write_message, Entry, Message, PROTOCOL_VERSION};
 use crate::transfer::{
-    connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams,
-    ProgressFn, SendOutcome, ServerStream, DEFAULT_BLOCK_SIZE,
+    connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams, ProgressFn,
+    SendOutcome, ServerStream, DEFAULT_BLOCK_SIZE,
 };
 use crate::trust::{TrustStore, TrustedDevice};
 use anyhow::{Context, Result};
@@ -166,16 +166,13 @@ impl Shared {
     }
     fn qr_info(&self) -> PairingQrInfo {
         let token = *self.pair_token.lock().unwrap();
-        let ip = self
-            .config
-            .advertise_ip
-            .unwrap_or_else(|| {
-                if self.addr.ip().is_unspecified() {
-                    IpAddr::from([127, 0, 0, 1])
-                } else {
-                    self.addr.ip()
-                }
-            });
+        let ip = self.config.advertise_ip.unwrap_or_else(|| {
+            if self.addr.ip().is_unspecified() {
+                IpAddr::from([127, 0, 0, 1])
+            } else {
+                self.addr.ip()
+            }
+        });
         let qr = PairingQr {
             ip,
             port: self.addr.port(),
@@ -234,14 +231,22 @@ impl ServiceHandle {
         }
     }
     pub fn send_files(&self, target_device_id: String, paths: Vec<PathBuf>) {
-        let _ = self.cmd_tx.send(Command::Send { target: target_device_id, paths });
+        let _ = self.cmd_tx.send(Command::Send {
+            target: target_device_id,
+            paths,
+        });
     }
     pub fn remove_trusted(&self, device_id: &str) {
         let _ = self.shared.store.remove(device_id);
         self.shared.emit_trusted();
     }
     pub fn trusted(&self) -> Vec<TrustedInfo> {
-        self.shared.store.list().iter().map(TrustedInfo::from).collect()
+        self.shared
+            .store
+            .list()
+            .iter()
+            .map(TrustedInfo::from)
+            .collect()
     }
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.shared.peers.lock().unwrap().clone()
@@ -314,10 +319,17 @@ impl Service {
             abort_handles: Mutex::new(Vec::new()),
         });
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
-        let handle = ServiceHandle { shared: shared.clone(), cmd_tx };
+        let handle = ServiceHandle {
+            shared: shared.clone(),
+            cmd_tx,
+        };
 
         let accept_task = tokio::spawn(accept_loop(listener, shared.clone()));
-        shared.abort_handles.lock().unwrap().push(accept_task.abort_handle());
+        shared
+            .abort_handles
+            .lock()
+            .unwrap()
+            .push(accept_task.abort_handle());
 
         let cmd_shared_arc = shared.clone();
         shared.abort_handles.lock().unwrap().push(
@@ -340,7 +352,11 @@ impl Service {
         if shared.config.enable_mdns {
             match mdns_task(shared.clone()) {
                 Ok(task) => {
-                    shared.abort_handles.lock().unwrap().push(task.abort_handle());
+                    shared
+                        .abort_handles
+                        .lock()
+                        .unwrap()
+                        .push(task.abort_handle());
                 }
                 Err(e) => shared.emit(Event::Error(format!("mdns unavailable: {e:#}"))),
             }
@@ -372,11 +388,13 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 
 async fn handle_conn(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, shared: Arc<Shared>) {
     let peer = tcp.peer_addr().ok();
-    let mut stream = match tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp)).await {
+    let mut stream = match tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp)).await
+    {
         Ok(Ok(s)) => s,
         _ => return,
     };
-    let first = match tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream)).await {
+    let first = match tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream)).await
+    {
         Ok(Ok(m)) => m,
         _ => return,
     };
@@ -397,7 +415,15 @@ async fn handle_conn(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, shared
             listen_port,
         } => {
             handle_hello(
-                stream, shared, peer, version, name, device_id, auth, server_fp, listen_port,
+                stream,
+                shared,
+                peer,
+                version,
+                name,
+                device_id,
+                auth,
+                server_fp,
+                listen_port,
             )
             .await;
         }
@@ -422,7 +448,10 @@ async fn handle_hello<S>(
     if version != PROTOCOL_VERSION {
         let _ = write_message(
             &mut stream,
-            &Message::Done { ok: false, message: Some("version".into()) },
+            &Message::Done {
+                ok: false,
+                message: Some("version".into()),
+            },
         )
         .await;
         return;
@@ -434,7 +463,10 @@ async fn handle_hello<S>(
         let (Some(server_fp), true) = (server_fp, listen_port > 0) else {
             let _ = write_message(
                 &mut stream,
-                &Message::Done { ok: false, message: Some("unauthorized".into()) },
+                &Message::Done {
+                    ok: false,
+                    message: Some("unauthorized".into()),
+                },
             )
             .await;
             return;
@@ -473,7 +505,10 @@ async fn handle_hello<S>(
     let Some(mut dev) = trusted else {
         let _ = write_message(
             &mut stream,
-            &Message::Done { ok: false, message: Some("unauthorized".into()) },
+            &Message::Done {
+                ok: false,
+                message: Some("unauthorized".into()),
+            },
         )
         .await;
         return;
@@ -498,7 +533,10 @@ async fn handle_hello<S>(
     if is_busy {
         let _ = write_message(
             &mut stream,
-            &Message::Done { ok: false, message: Some("busy".into()) },
+            &Message::Done {
+                ok: false,
+                message: Some("busy".into()),
+            },
         )
         .await;
         return;
@@ -514,8 +552,12 @@ async fn session<S>(mut stream: S, shared: Arc<Shared>, from_name: String, from_
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let offer = match tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream)).await {
-        Ok(Ok(Message::Offer { entries, block_size })) => (entries, block_size),
+    let offer = match tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream)).await
+    {
+        Ok(Ok(Message::Offer {
+            entries,
+            block_size,
+        })) => (entries, block_size),
         _ => return,
     };
     let (entries, block_size) = offer;
@@ -526,7 +568,10 @@ where
             Err(_) => {
                 let _ = write_message(
                     &mut stream,
-                    &Message::Accept { accept: false, token: [0; 16] },
+                    &Message::Accept {
+                        accept: false,
+                        token: [0; 16],
+                    },
                 )
                 .await;
                 return;
@@ -552,7 +597,10 @@ where
     if !accept {
         let _ = write_message(
             &mut stream,
-            &Message::Accept { accept: false, token: [0; 16] },
+            &Message::Accept {
+                accept: false,
+                token: [0; 16],
+            },
         )
         .await;
         return;
@@ -578,12 +626,14 @@ where
         &entries,
         &sanitized,
         block_size,
-        &shared.downloads_dir(),
-        shared.config.discard,
         token,
         attach_rx,
-        Some(progress),
-        shared.config.on_accepted.clone(),
+        crate::transfer::DataPhaseOpts {
+            dest_root: shared.downloads_dir(),
+            discard: shared.config.discard,
+            progress: Some(progress),
+            on_accepted: shared.config.on_accepted.clone(),
+        },
     )
     .await;
     shared.attach_map.lock().unwrap().remove(&token);
@@ -607,7 +657,9 @@ where
 
 // ---------------- outbound ----------------
 
-fn expand_paths(paths: &[PathBuf]) -> Result<(Vec<Entry>, Vec<Option<Arc<dyn BlockSource>>>)> {
+type Expanded = (Vec<Entry>, Vec<Option<Arc<dyn BlockSource>>>);
+
+fn expand_paths(paths: &[PathBuf]) -> Result<Expanded> {
     let mut entries = Vec::new();
     let mut sources: Vec<Option<Arc<dyn BlockSource>>> = Vec::new();
     fn walk(
@@ -622,17 +674,30 @@ fn expand_paths(paths: &[PathBuf]) -> Result<(Vec<Entry>, Vec<Option<Arc<dyn Blo
         }
         if ft.is_file() {
             let src = FileSource::open(root)?;
-            entries.push(Entry { rel_path: rel, is_dir: false, size: src.len() });
+            entries.push(Entry {
+                rel_path: rel,
+                is_dir: false,
+                size: src.len(),
+            });
             sources.push(Some(Arc::new(src)));
             return Ok(());
         }
         if ft.is_dir() {
-            entries.push(Entry { rel_path: rel.clone(), is_dir: true, size: 0 });
+            entries.push(Entry {
+                rel_path: rel.clone(),
+                is_dir: true,
+                size: 0,
+            });
             sources.push(None);
-            let mut children: Vec<PathBuf> = std::fs::read_dir(root)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            let mut children: Vec<PathBuf> = std::fs::read_dir(root)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
             children.sort();
             for child in children {
-                let name = child.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = child
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 walk(&child, format!("{rel}/{name}"), entries, sources)?;
             }
         }
@@ -666,9 +731,15 @@ async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
         shared.emit(finish(false, "unknown target".into()));
         return;
     };
-    let addr = trusted
-        .last_addr
-        .or_else(|| shared.peers.lock().unwrap().iter().find(|p| p.device_id == target_id).map(|p| p.addr));
+    let addr = trusted.last_addr.or_else(|| {
+        shared
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.device_id == target_id)
+            .map(|p| p.addr)
+    });
     let Some(addr) = addr else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
@@ -707,9 +778,11 @@ async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
         &hello,
         entries,
         sources,
-        Some(progress),
-        shared.config.streams.max(1),
-        DEFAULT_BLOCK_SIZE,
+        crate::transfer::SendOpts {
+            progress: Some(progress),
+            streams: shared.config.streams.max(1),
+            block_size: DEFAULT_BLOCK_SIZE,
+        },
     )
     .await;
     match result {
@@ -802,8 +875,8 @@ mod tests {
     use crate::io::{BlockSource, FileSource, MemorySource};
     use crate::protocol::Entry;
     use crate::transfer::{pair, tls_client, HelloParams};
-    use tokio::io::AsyncWriteExt as _;
     use std::fs;
+    use tokio::io::AsyncWriteExt as _;
 
     struct Node {
         handle: ServiceHandle,
@@ -845,7 +918,12 @@ mod tests {
                 }
             });
         }
-        Node { handle, rx: frx, dir, accept }
+        Node {
+            handle,
+            rx: frx,
+            dir,
+            accept,
+        }
     }
 
     async fn wait_finished(
@@ -853,7 +931,13 @@ mod tests {
         dir: Direction,
     ) -> (bool, String) {
         while let Some(ev) = rx.recv().await {
-            if let Event::Finished { ok, message, direction, .. } = ev {
+            if let Event::Finished {
+                ok,
+                message,
+                direction,
+                ..
+            } = ev
+            {
                 if direction == dir {
                     return (ok, message);
                 }
@@ -864,7 +948,13 @@ mod tests {
 
     async fn wait_offer(rx: &mut mpsc::UnboundedReceiver<Event>) -> (u64, String, String) {
         while let Some(ev) = rx.recv().await {
-            if let Event::Offer { transfer_id, from_device_id, from_name, .. } = ev {
+            if let Event::Offer {
+                transfer_id,
+                from_device_id,
+                from_name,
+                ..
+            } = ev
+            {
                 return (transfer_id, from_device_id, from_name);
             }
         }
@@ -936,18 +1026,31 @@ mod tests {
             let info = b.handle.pair_with(&qr_old).await.unwrap();
             assert_eq!(info.server_fp, a.handle.fingerprint());
             // A learned B (fp + last_addr with B's listen port)
-            let b_in_a = a.handle.trusted().into_iter().find(|t| t.device_id == b.handle.device_id()).unwrap();
+            let b_in_a = a
+                .handle
+                .trusted()
+                .into_iter()
+                .find(|t| t.device_id == b.handle.device_id())
+                .unwrap();
             assert_eq!(b_in_a.server_fp, b.handle.fingerprint());
-            assert_eq!(b_in_a.last_addr.unwrap().port(), b.handle.local_addr().port());
+            assert_eq!(
+                b_in_a.last_addr.unwrap().port(),
+                b.handle.local_addr().port()
+            );
             assert_eq!(b_in_a.last_addr.unwrap().ip(), IpAddr::from([127, 0, 0, 1]));
             // B learned A
-            let a_in_b = b.handle.trusted().into_iter().find(|t| t.device_id == a.handle.device_id()).unwrap();
+            let a_in_b = b
+                .handle
+                .trusted()
+                .into_iter()
+                .find(|t| t.device_id == a.handle.device_id())
+                .unwrap();
             assert_eq!(a_in_b.server_fp, a.handle.fingerprint());
             assert_ne!(a_in_b.auth, [0u8; 32]);
             // token rotated
             assert_ne!(a.handle.pairing_qr().token, qr_old.token);
             // stale token rejected
-            let mut c = start_node("Carol", false).await;
+            let c = start_node("Carol", false).await;
             let err = c.handle.pair_with(&qr_old).await.unwrap_err();
             assert!(format!("{err:#}").contains("unauthorized"), "{err:#}");
 
@@ -957,7 +1060,10 @@ mod tests {
             b.handle.send_files(a.handle.device_id(), vec![src]);
             let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
             assert!(ok, "B->A finished: {msg}");
-            assert_eq!(fs::read(a.downloads().join("hello.txt")).unwrap(), b"hello from bob");
+            assert_eq!(
+                fs::read(a.downloads().join("hello.txt")).unwrap(),
+                b"hello from bob"
+            );
 
             // A -> B via last_addr (mDNS off)
             let src2 = a.dir.path().join("reply.txt");
@@ -965,7 +1071,10 @@ mod tests {
             a.handle.send_files(b.handle.device_id(), vec![src2]);
             let (ok, msg) = wait_finished(&mut a.rx, Direction::Outgoing).await;
             assert!(ok, "A->B finished: {msg}");
-            assert_eq!(fs::read(b.downloads().join("reply.txt")).unwrap(), b"reply from alice");
+            assert_eq!(
+                fs::read(b.downloads().join("reply.txt")).unwrap(),
+                b"reply from alice"
+            );
         })
         .await
         .unwrap();
@@ -977,8 +1086,12 @@ mod tests {
             let mut a = start_node("Alice", false).await;
             let (_td, mut hello) = ephemeral_hello("mallory").await;
             hello.auth = Some([9u8; 32]);
-            let mut s = tls_client(a.handle.local_addr(), a.handle.fingerprint()).await.unwrap();
-            write_message(&mut s, &hello.message(hello.auth)).await.unwrap();
+            let mut s = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+                .await
+                .unwrap();
+            write_message(&mut s, &hello.message(hello.auth))
+                .await
+                .unwrap();
             match read_message(&mut s).await.unwrap() {
                 Message::Done { ok: false, message } => {
                     assert_eq!(message.as_deref(), Some("unauthorized"));
@@ -994,7 +1107,7 @@ mod tests {
     #[tokio::test]
     async fn decline_offer_nothing_written() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let mut a = start_node("Alice", false).await;
+            let a = start_node("Alice", false).await;
             let mut b = start_node("Bob", false).await;
             b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
             a.accept.store(0, Ordering::SeqCst);
@@ -1030,21 +1143,28 @@ mod tests {
     #[tokio::test]
     async fn silent_and_wrong_attach_do_not_block() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let mut a = start_node("Alice", false).await;
+            let a = start_node("Alice", false).await;
             let mut b = start_node("Bob", false).await;
             b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
             // silent TCP connection held open
             let _silent = TcpStream::connect(a.handle.local_addr()).await.unwrap();
             // wrong-token Attach
-            let mut bad = tls_client(a.handle.local_addr(), a.handle.fingerprint()).await.unwrap();
-            write_message(&mut bad, &Message::Attach { token: [7u8; 16] }).await.unwrap();
+            let mut bad = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+                .await
+                .unwrap();
+            write_message(&mut bad, &Message::Attach { token: [7u8; 16] })
+                .await
+                .unwrap();
             drop(bad);
             let src = b.dir.path().join("real.txt");
             fs::write(&src, patterned(2 * 1024 * 1024 + 5, 3)).unwrap();
             b.handle.send_files(a.handle.device_id(), vec![src.clone()]);
             let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
             assert!(ok, "{msg}");
-            assert_eq!(fs::read(a.downloads().join("real.txt")).unwrap(), patterned(2 * 1024 * 1024 + 5, 3));
+            assert_eq!(
+                fs::read(a.downloads().join("real.txt")).unwrap(),
+                patterned(2 * 1024 * 1024 + 5, 3)
+            );
         })
         .await
         .unwrap();
@@ -1055,7 +1175,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut a = start_node("Alice", false).await;
             let mut b = start_node("Bob", false).await;
-            let mut c = start_node("Carol", false).await;
+            let c = start_node("Carol", false).await;
             b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
             c.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
             a.accept.store(2, Ordering::SeqCst); // hold B's offer
@@ -1064,7 +1184,13 @@ mod tests {
             b.handle.send_files(a.handle.device_id(), vec![src]);
             let (tid, _from, _name) = wait_offer(&mut a.rx).await;
             // Carol (trusted) tries now -> busy
-            let auth = c.handle.trusted().into_iter().find(|t| t.device_id == a.handle.device_id()).unwrap().auth;
+            let auth = c
+                .handle
+                .trusted()
+                .into_iter()
+                .find(|t| t.device_id == a.handle.device_id())
+                .unwrap()
+                .auth;
             let hello = HelloParams {
                 name: "Carol".into(),
                 device_id: c.handle.device_id(),
@@ -1078,9 +1204,11 @@ mod tests {
                 &hello,
                 vec![],
                 vec![],
-                None,
-                1,
-                crate::transfer::DEFAULT_BLOCK_SIZE,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
             )
             .await
             .unwrap_err();
@@ -1097,28 +1225,62 @@ mod tests {
 
     async fn raw_corrupt_or_missing(a: &Node, corrupt: bool, send_both: bool) {
         let (_td, hello, _auth) = paired_client(a, "raw").await;
-        let mut control = tls_client(a.handle.local_addr(), a.handle.fingerprint()).await.unwrap();
-        write_message(&mut control, &hello.message(hello.auth)).await.unwrap();
-        let entries = vec![Entry { rel_path: "f.bin".into(), is_dir: false, size: 8 }];
-        write_message(&mut control, &Message::Offer { entries, block_size: 4 }).await.unwrap();
+        let mut control = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+            .await
+            .unwrap();
+        write_message(&mut control, &hello.message(hello.auth))
+            .await
+            .unwrap();
+        let entries = vec![Entry {
+            rel_path: "f.bin".into(),
+            is_dir: false,
+            size: 8,
+        }];
+        write_message(
+            &mut control,
+            &Message::Offer {
+                entries,
+                block_size: 4,
+            },
+        )
+        .await
+        .unwrap();
         let token = match read_message(&mut control).await.unwrap() {
-            Message::Accept { accept: true, token } => token,
+            Message::Accept {
+                accept: true,
+                token,
+            } => token,
             other => panic!("expected accept, got {other:?}"),
         };
         let mut h1 = *blake3::hash(b"BBBB").as_bytes();
         if corrupt {
             h1[0] ^= 0xff;
         }
-        let mut data = tls_client(a.handle.local_addr(), a.handle.fingerprint()).await.unwrap();
-        write_message(&mut data, &Message::Attach { token }).await.unwrap();
-        crate::protocol::write_data_block(&mut data, 0, b"AAAA").await.unwrap();
+        let mut data = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+            .await
+            .unwrap();
+        write_message(&mut data, &Message::Attach { token })
+            .await
+            .unwrap();
+        crate::protocol::write_data_block(&mut data, 0, b"AAAA")
+            .await
+            .unwrap();
         if send_both {
-            crate::protocol::write_data_block(&mut data, 1, b"BBBB").await.unwrap();
+            crate::protocol::write_data_block(&mut data, 1, b"BBBB")
+                .await
+                .unwrap();
         }
         let _ = data.shutdown().await;
         drop(data);
         let h0 = *blake3::hash(b"AAAA").as_bytes();
-        write_message(&mut control, &Message::Complete { block_hashes: vec![h0, h1] }).await.unwrap();
+        write_message(
+            &mut control,
+            &Message::Complete {
+                block_hashes: vec![h0, h1],
+            },
+        )
+        .await
+        .unwrap();
         match read_message(&mut control).await.unwrap() {
             Message::Done { ok: false, .. } => {}
             other => panic!("expected Done false, got {other:?}"),
@@ -1167,13 +1329,23 @@ mod tests {
                 fs::write(&p, data).unwrap();
             }
             fs::write(a.downloads().join("a.txt"), b"old").unwrap();
-            let mut entries = vec![Entry { rel_path: "dir".into(), is_dir: true, size: 0 }];
+            let mut entries = vec![Entry {
+                rel_path: "dir".into(),
+                is_dir: true,
+                size: 0,
+            }];
             for (rel, data) in &files {
-                entries.push(Entry { rel_path: rel.to_string(), is_dir: false, size: data.len() as u64 });
+                entries.push(Entry {
+                    rel_path: rel.to_string(),
+                    is_dir: false,
+                    size: data.len() as u64,
+                });
             }
             let mut sources: Vec<Option<Arc<dyn BlockSource>>> = vec![None];
             for (rel, _) in &files {
-                sources.push(Some(Arc::new(FileSource::open(&src.path().join(rel)).unwrap())));
+                sources.push(Some(Arc::new(
+                    FileSource::open(&src.path().join(rel)).unwrap(),
+                )));
             }
             let total: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
             let out = connect_and_send(
@@ -1182,13 +1354,18 @@ mod tests {
                 &hello,
                 entries,
                 sources,
-                None,
-                4,
-                crate::transfer::DEFAULT_BLOCK_SIZE,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 4,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
             )
             .await
             .unwrap();
-            assert!(matches!(out, SendOutcome::Sent { bytes } if bytes == total), "{out:?}");
+            assert!(
+                matches!(out, SendOutcome::Sent { bytes } if bytes == total),
+                "{out:?}"
+            );
             for (rel, data) in &files {
                 if *rel == "a.txt" {
                     assert_eq!(fs::read(a.downloads().join("a.txt")).unwrap(), b"old");
@@ -1213,11 +1390,17 @@ mod tests {
                 a.handle.local_addr(),
                 a.handle.fingerprint(),
                 &hello,
-                vec![Entry { rel_path: "blob.bin".into(), is_dir: false, size: n }],
+                vec![Entry {
+                    rel_path: "blob.bin".into(),
+                    is_dir: false,
+                    size: n,
+                }],
                 vec![Some(Arc::new(MemorySource::new(n)))],
-                None,
-                4,
-                crate::transfer::DEFAULT_BLOCK_SIZE,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 4,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
             )
             .await
             .unwrap();
@@ -1230,11 +1413,17 @@ mod tests {
                 a2.handle.local_addr(),
                 a2.handle.fingerprint(),
                 &hello2,
-                vec![Entry { rel_path: "../evil".into(), is_dir: false, size: 4 }],
+                vec![Entry {
+                    rel_path: "../evil".into(),
+                    is_dir: false,
+                    size: 4,
+                }],
                 vec![Some(Arc::new(MemorySource::new(4)))],
-                None,
-                1,
-                crate::transfer::DEFAULT_BLOCK_SIZE,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
             )
             .await
             .unwrap();
@@ -1249,9 +1438,11 @@ mod tests {
                 &hello2,
                 vec![],
                 vec![],
-                None,
-                1,
-                crate::transfer::DEFAULT_BLOCK_SIZE,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
             )
             .await;
             assert!(err.is_err());

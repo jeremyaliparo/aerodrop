@@ -14,6 +14,34 @@ use std::sync::{Arc, Mutex};
 
 uniffi::setup_scaffolding!();
 
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("{msg}")]
+    Msg { msg: String },
+}
+
+impl FfiError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Msg { msg } => msg.clone(),
+        }
+    }
+}
+
+impl From<String> for FfiError {
+    fn from(msg: String) -> Self {
+        Self::Msg { msg }
+    }
+}
+
+impl From<&str> for FfiError {
+    fn from(msg: &str) -> Self {
+        Self::Msg {
+            msg: msg.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiServiceConfig {
     pub name: String,
@@ -220,8 +248,8 @@ pub trait FfiEventListener: Send + Sync {
 
 #[uniffi::export(with_foreign)]
 pub trait FfiReceiveTarget: Send + Sync {
-    fn open(&self, rel_path: String, size: u64) -> Result<i32, String>;
-    fn commit(&self, rel_path: String) -> Result<(), String>;
+    fn open(&self, rel_path: String, size: u64) -> Result<i32, FfiError>;
+    fn commit(&self, rel_path: String) -> Result<(), FfiError>;
     fn abort(&self, rel_path: String);
 }
 
@@ -231,7 +259,10 @@ struct TargetAdapter {
 
 impl ReceiveTarget for TargetAdapter {
     fn open(&self, rel_path: &str, _size: u64) -> std::result::Result<Arc<dyn BlockSink>, String> {
-        let fd = self.inner.open(rel_path.to_string(), _size)?;
+        let fd = self
+            .inner
+            .open(rel_path.to_string(), _size)
+            .map_err(|e| e.message())?;
         #[cfg(unix)]
         {
             let sink = unsafe { FdSink::from_raw_fd(fd) };
@@ -244,7 +275,9 @@ impl ReceiveTarget for TargetAdapter {
         }
     }
     fn commit(&self, rel_path: &str) -> std::result::Result<(), String> {
-        self.inner.commit(rel_path.to_string())
+        self.inner
+            .commit(rel_path.to_string())
+            .map_err(|e| e.message())
     }
     fn abort(&self, rel_path: &str) {
         self.inner.abort(rel_path.to_string());
@@ -271,13 +304,13 @@ pub struct FfiService {
 }
 
 impl FfiService {
-    fn handle(&self) -> Result<ServiceHandle, String> {
+    fn handle(&self) -> Result<ServiceHandle, FfiError> {
         self.inner
             .lock()
-            .map_err(|_| "service lock poisoned".to_string())?
+            .map_err(|_| FfiError::from("service lock poisoned"))?
             .handle
             .clone()
-            .ok_or_else(|| "service shut down".to_string())
+            .ok_or_else(|| FfiError::from("service shut down"))
     }
 }
 
@@ -288,11 +321,11 @@ impl FfiService {
         config: FfiServiceConfig,
         listener: Arc<dyn FfiEventListener>,
         target: Option<Arc<dyn FfiReceiveTarget>>,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Arc<Self>, FfiError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FfiError::from(e.to_string()))?;
         let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let mut cfg = ServiceConfig::new(&config.name, PathBuf::from(&config.config_dir));
         cfg.port = config.port;
@@ -311,7 +344,7 @@ impl FfiService {
         }
         let handle = runtime
             .block_on(Service::start(cfg, etx))
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|e| FfiError::from(format!("{e:#}")))?;
         let listener_fwd = listener.clone();
         let forwarder = std::thread::spawn(move || {
             while let Some(ev) = erx.blocking_recv() {
@@ -328,24 +361,24 @@ impl FfiService {
         }))
     }
 
-    pub fn pairing_qr(&self) -> Result<FfiPairingQr, String> {
+    pub fn pairing_qr(&self) -> Result<FfiPairingQr, FfiError> {
         Ok(FfiPairingQr::from(self.handle()?.pairing_qr()))
     }
 
-    pub fn refresh_pair_token(&self) -> Result<FfiPairingQr, String> {
+    pub fn refresh_pair_token(&self) -> Result<FfiPairingQr, FfiError> {
         Ok(FfiPairingQr::from(self.handle()?.refresh_pair_token()))
     }
 
-    pub fn local_addr(&self) -> Result<String, String> {
+    pub fn local_addr(&self) -> Result<String, FfiError> {
         Ok(self.handle()?.local_addr().to_string())
     }
 
-    pub fn device_id(&self) -> Result<String, String> {
+    pub fn device_id(&self) -> Result<String, FfiError> {
         Ok(self.handle()?.device_id())
     }
 
-    pub fn pair_with_uri(&self, uri: String) -> Result<(), String> {
-        let parsed = PairingQr::parse(&uri).map_err(|e| format!("{e:#}"))?;
+    pub fn pair_with_uri(&self, uri: String) -> Result<(), FfiError> {
+        let parsed = PairingQr::parse(&uri).map_err(|e| FfiError::from(format!("{e:#}")))?;
         let addr: SocketAddr = SocketAddr::new(parsed.ip, parsed.port);
         let info = PairingQrInfo {
             uri: parsed.uri(),
@@ -357,12 +390,15 @@ impl FfiService {
         };
         let handle = self.handle()?;
         let runtime = {
-            let inner = self.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FfiError::from("lock poisoned"))?;
             inner
                 .runtime
                 .as_ref()
                 .map(|r| r.handle().clone())
-                .ok_or_else(|| "service shut down".to_string())?
+                .ok_or_else(|| FfiError::from("service shut down"))?
         };
         let listener = self.listener.clone();
         runtime.spawn(async move {
@@ -375,18 +411,18 @@ impl FfiService {
         Ok(())
     }
 
-    pub fn respond_offer(&self, transfer_id: u64, accept: bool) -> Result<(), String> {
+    pub fn respond_offer(&self, transfer_id: u64, accept: bool) -> Result<(), FfiError> {
         self.handle()?.respond_offer(transfer_id, accept);
         Ok(())
     }
 
-    pub fn send_files(&self, target: String, paths: Vec<String>) -> Result<(), String> {
+    pub fn send_files(&self, target: String, paths: Vec<String>) -> Result<(), FfiError> {
         self.handle()?
             .send_files(target, paths.into_iter().map(PathBuf::from).collect());
         Ok(())
     }
 
-    pub fn send_items(&self, target: String, items: Vec<FfiSendItem>) -> Result<(), String> {
+    pub fn send_items(&self, target: String, items: Vec<FfiSendItem>) -> Result<(), FfiError> {
         #[cfg(unix)]
         {
             let mut send_items = Vec::with_capacity(items.len());
@@ -397,7 +433,10 @@ impl FfiService {
                     || item.name == "."
                     || item.name == ".."
                 {
-                    return Err(format!("invalid file name: {:?}", item.name));
+                    return Err(FfiError::from(format!(
+                        "invalid file name: {:?}",
+                        item.name
+                    )));
                 }
                 let source: Arc<dyn BlockSource> =
                     Arc::new(unsafe { FdSource::from_raw_fd(item.fd, item.size) });
@@ -413,11 +452,11 @@ impl FfiService {
         #[cfg(not(unix))]
         {
             let _ = (target, items);
-            Err("send_items requires unix file descriptors".to_string())
+            Err(FfiError::from("send_items requires unix file descriptors"))
         }
     }
 
-    pub fn trusted(&self) -> Result<Vec<FfiTrustedInfo>, String> {
+    pub fn trusted(&self) -> Result<Vec<FfiTrustedInfo>, FfiError> {
         Ok(self
             .handle()?
             .trusted()
@@ -426,7 +465,7 @@ impl FfiService {
             .collect())
     }
 
-    pub fn peers(&self) -> Result<Vec<FfiPeerInfo>, String> {
+    pub fn peers(&self) -> Result<Vec<FfiPeerInfo>, FfiError> {
         Ok(self
             .handle()?
             .peers()
@@ -435,7 +474,7 @@ impl FfiService {
             .collect())
     }
 
-    pub fn remove_trusted(&self, device_id: String) -> Result<(), String> {
+    pub fn remove_trusted(&self, device_id: String) -> Result<(), FfiError> {
         self.handle()?.remove_trusted(&device_id);
         Ok(())
     }
@@ -585,7 +624,7 @@ mod tests {
                     }],
                 )
                 .unwrap_err();
-            assert!(err.contains("unix"), "{err}");
+            assert!(err.message().contains("unix"), "{err}");
         }
 
         a.shutdown();

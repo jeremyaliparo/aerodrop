@@ -49,6 +49,23 @@ Pair by scanning the QR code shown in the app. Hidden flags:
 `--print-pairing-uri` (print `pairing_uri=<uri>` to stdout, keep running) and
 `--screenshot <png>` (render, capture a PNG after ~1.2 s, exit).
 
+## Android FFI (slice 5a)
+
+`crates/ffi` (`aerodrop-ffi`, UniFFI 0.33) exposes the core service to Kotlin:
+`FfiService` (start/pair/send/respond/trusted/peers/shutdown), event and
+receive-target callback interfaces, fd-based `send_items` on unix. Generated
+Kotlin bindings live in
+`android/app/src/main/java/com/aerodrop/ffi/generated/uniffi/aerodrop_ffi/aerodrop_ffi.kt`
+(package `uniffi.aerodrop_ffi`); regenerate after changing `crates/ffi/src/lib.rs`:
+
+```
+cargo build --release -p aerodrop-ffi
+cargo run -p aerodrop-ffi --bin uniffi-bindgen -- generate --library target\release\aerodrop_ffi.dll --language kotlin --out-dir android\app\src\main\java\com\aerodrop\ffi\generated
+```
+
+(On Android the cdylib is `libaerodrop_ffi.so` for each ABI via cargo-ndk —
+slice 5b.)
+
 ## Bench / usage
 
 Timing is wall-clock around the transfer call (handshake included on

@@ -177,6 +177,7 @@ dependencies = [
  "aerodrop-core",
  "hex",
  "tempfile",
+ "thiserror 2.0.28",
  "tokio",
  "uniffi",
 ]

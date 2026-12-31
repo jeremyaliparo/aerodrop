@@ -6,7 +6,7 @@ pub const MAX_CONTROL: u32 = 64 * 1024 * 1024;
 pub const MAX_BLOCK: u32 = 16 * 1024 * 1024;
 pub const TAG_CONTROL: u8 = 0x01;
 pub const TAG_DATA: u8 = 0x02;
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
@@ -17,7 +17,15 @@ pub struct Entry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Message {
-    Hello { version: u16, name: String },
+    Hello {
+        version: u16,
+        name: String,
+        device_id: String,
+        auth: Option<[u8; 32]>,
+        server_fp: Option<[u8; 32]>,
+        listen_port: u16,
+    },
+    Paired { device_id: String, name: String, auth: [u8; 32] },
     Offer { entries: Vec<Entry>, block_size: u32 },
     Accept { accept: bool, token: [u8; 16] },
     Attach { token: [u8; 16] },

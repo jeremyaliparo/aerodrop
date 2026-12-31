@@ -5,18 +5,26 @@ over TCP, per-device self-signed identity, receiver pins the sender's
 certificate fingerprint. Rust core (`aerodrop-core`) owns the data path;
 path safety (Windows rules) and never-overwrite naming are built in.
 
-## Protocol (v2)
+## Protocol (v3)
 
 One control TLS connection plus K striped data connections (`K` default 4).
-Sender sends `Hello`/`Offer` (entries + block size, 1 MiB default), receiver
-sanitizes every path up front and replies `Accept{token}` (or rejects).
-Each data connection opens with `Attach{token}`, then carries addressed
-blocks `{block_idx, len}`; blocks are pulled by K workers in canonical order.
-Sender BLAKE3-hashes each block as it reads it and sends all hashes in
-`Complete`; receiver hashes each received block and requires full coverage —
-every block received exactly once with matching hash — before it renames
-`<final>.aerodrop-part` files to their final names. Any failure deletes the
-`.part` files and replies `Done{ok:false}`. No read-back hash pass.
+Devices must be **paired** before any transfer: the receiver shows a QR/pair
+token (`aerodrop://<ip>:<port>?fp=…&t=…&id=…&n=…`), the sender presents it in
+`Hello`, the receiver mints a per-device auth token, stores `{device_id,
+server_fp, auth, last_addr}` in `trusted.json`, rotates the pair token, and
+replies `Paired`. Established senders authenticate with their stored token;
+everyone else gets `Done{false,"unauthorized"}` (and `false,"busy"` while a
+transfer is active). Offers need a UI accept (60 s timeout = decline).
+
+Sender sends `Offer` (entries + block size, 1 MiB default); each data
+connection opens with `Attach{token}`, then carries addressed blocks
+`{block_idx, len}` pulled by K workers in canonical order. Sender
+BLAKE3-hashes each block as it reads it and sends all hashes in `Complete`;
+receiver hashes each received block and requires full coverage — every block
+exactly once with matching hash — before renaming `<final>.aerodrop-part`
+files to their final names in `downloads/`. Failures delete the `.part`
+files. Discovery is mDNS (`_aerodrop._tcp`, TXT: id/name/fp/ver); trusted
+peers are also reached via their last known address.
 
 ## Build
 
@@ -29,18 +37,17 @@ cargo test --workspace
 
 Timing is wall-clock around the transfer call (handshake included on
 `send`/`selftest`; `serve` times from Accept, i.e. the data phase only).
-Rates are decimal MB/s (bytes/1e6/s).
+Rates are decimal MB/s (bytes/1e6/s). `serve` prints `fingerprint=`,
+`token=` (current pair token) and `addr=` lines, takes one transfer, exits.
 
 ```
-target\release\aero-bench.exe selftest                     # 512 MiB, K=4, 1024 KiB blocks
+target\release\aero-bench.exe selftest                     # 512 MiB, K=4 (pairs in-process)
 target\release\aero-bench.exe selftest --sweep             # 256 MiB at K=1,2,4,8
-target\release\aero-bench.exe selftest --bytes 1048576 --streams 2 --block-kib 512
-# receiver (prints fingerprint= and addr= lines, takes one transfer):
 target\release\aero-bench.exe serve --identity-dir C:\id --dest C:\inbox [--discard]
-# sender (--bytes N from memory, or --file <path> from disk):
-target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --name bench.bin --bytes 536870912
-target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --file C:\path\file.txt --streams 8
+target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --file C:\path\file.txt
+target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --bytes 536870912 --streams 8
 ```
 
-`selftest` uses an in-memory source and null sink, separating the protocol
-ceiling (incl. BLAKE3 hashing) from disk.
+`send --token` pairs first (using its own ephemeral identity), then sends
+with the minted auth. `selftest` uses an in-memory source and null sink,
+separating the protocol ceiling (incl. BLAKE3 hashing) from disk.

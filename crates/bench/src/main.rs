@@ -1,17 +1,16 @@
 use aerodrop_core::identity::Identity;
 use aerodrop_core::io::{BlockSource, FileSource, MemorySource};
 use aerodrop_core::protocol::Entry;
-use aerodrop_core::{
-    connect_and_send, serve_transfer, ReceiveOpts, ReceiveOutcome, SendOutcome,
-    DEFAULT_STREAMS,
-};
+use aerodrop_core::service::{Direction, Event, Service, ServiceConfig};
+use aerodrop_core::transfer::DEFAULT_STREAMS;
+use aerodrop_core::{connect_and_send, pair, HelloParams};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(name = "aero-bench", about = "AeroDrop LAN transfer benchmark")]
@@ -22,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// In-process loopback self-test (MemorySource -> NullSink).
+    /// In-process loopback self-test (MemorySource -> NullSink) via pairing.
     Selftest {
         #[arg(long)]
         bytes: Option<u64>,
@@ -33,7 +32,7 @@ enum Cmd {
         #[arg(long)]
         sweep: bool,
     },
-    /// Accept one transfer and exit.
+    /// Accept one transfer and exit (pair token printed for send --token).
     Serve {
         #[arg(long)]
         identity_dir: PathBuf,
@@ -46,12 +45,16 @@ enum Cmd {
         #[arg(long)]
         discard: bool,
     },
-    /// Send bytes or a file to a serve instance.
+    /// Pair (with --token) then send bytes or a file.
     Send {
         #[arg(long)]
         addr: String,
         #[arg(long)]
         fp: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        identity_dir: Option<PathBuf>,
         #[arg(long)]
         name: Option<String>,
         #[arg(long, conflicts_with = "file")]
@@ -75,6 +78,10 @@ fn parse_fp(s: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("fingerprint must be 32 bytes"))
 }
 
+fn parse_token(s: &str) -> Result<[u8; 32]> {
+    parse_fp(s)
+}
+
 fn primary_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
@@ -89,35 +96,62 @@ fn block_bytes(block_kib: u32) -> Result<u32> {
     Ok(b)
 }
 
-/// One loopback run; returns (bytes, secs). Receiver discards.
-async fn selftest_once(bytes: u64, streams: usize, block_size: u32) -> Result<(u64, f64)> {
+fn ephemeral_identity(tag: &str) -> Result<(PathBuf, Identity)> {
     let dir = std::env::temp_dir().join(format!(
-        "aerodrop-selftest-{}-{}",
+        "aerodrop-bench-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
-    let identity = Identity::load_or_create(&dir)?;
-    let fp = identity.fingerprint();
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let dest = dir.join("dest");
-    let recv = tokio::spawn(async move {
-        serve_transfer(&listener, &identity, &dest, ReceiveOpts::new(true, true)).await
+    let id = Identity::load_or_create(&dir)?;
+    Ok((dir, id))
+}
+
+async fn selftest_once(bytes: u64, streams: usize, block_size: u32) -> Result<(u64, f64)> {
+    let (_rdir, _rid) = ephemeral_identity("recv")?;
+    let dir = _rdir.clone();
+    let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+    let mut cfg = ServiceConfig::new("aero-bench-selftest", dir);
+    cfg.bind = IpAddr::from([127, 0, 0, 1]);
+    cfg.port = 0;
+    cfg.advertise_ip = Some(IpAddr::from([127, 0, 0, 1]));
+    cfg.enable_mdns = false;
+    cfg.discard = true;
+    cfg.streams = streams;
+    let handle = Service::start(cfg, etx).await?;
+    // auto-accept offers
+    let h2 = handle.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = erx.recv().await {
+            if let Event::Offer { transfer_id, .. } = ev {
+                h2.respond_offer(transfer_id, true);
+            }
+        }
     });
+    let qr = handle.pairing_qr();
+    let (_cdir, client_id) = ephemeral_identity("client")?;
+    let hello_base = HelloParams {
+        name: "aero-bench".into(),
+        device_id: hex::encode(client_id.fingerprint()),
+        auth: None,
+        server_fp: Some(client_id.fingerprint()),
+        listen_port: 47820,
+    };
+    let paired = pair(qr.addr, qr.fp, qr.token, &hello_base).await?;
+    let mut hello = hello_base.clone();
+    hello.auth = Some(paired.auth);
     let entries = vec![Entry { rel_path: "bench.bin".into(), is_dir: false, size: bytes }];
     let sources: Vec<Option<Arc<dyn BlockSource>>> =
         vec![Some(Arc::new(MemorySource::new(bytes)))];
     let t0 = Instant::now();
-    let sent = connect_and_send(addr, fp, "aero-bench", entries, sources, None, streams, block_size).await?;
+    let sent = connect_and_send(qr.addr, qr.fp, &hello, entries, sources, None, streams, block_size).await?;
     let secs = t0.elapsed().as_secs_f64();
-    let received = recv.await??;
-    match (sent, received) {
-        (SendOutcome::Sent { bytes: n }, ReceiveOutcome::Received { bytes: m }) if n == bytes && m == bytes => {
-            Ok((n, secs))
-        }
-        _ => bail!("selftest transfer did not complete fully"),
+    handle.shutdown();
+    match sent {
+        aerodrop_core::SendOutcome::Sent { bytes: n } if n == bytes => Ok((n, secs)),
+        aerodrop_core::SendOutcome::Sent { bytes: n } => bail!("short send: {n}"),
+        aerodrop_core::SendOutcome::Rejected => bail!("selftest transfer rejected"),
     }
 }
 
@@ -128,12 +162,32 @@ async fn serve(
     port: u16,
     discard: bool,
 ) -> Result<()> {
-    let identity = Identity::load_or_create(&identity_dir)?;
-    let fp = identity.fingerprint();
     let bind_ip: IpAddr = bind.parse().context("invalid --bind address")?;
-    let listener = TcpListener::bind((bind_ip, port)).await?;
-    let local = listener.local_addr()?;
+    let accept_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let mut cfg = ServiceConfig::new("aero-bench", identity_dir);
+    cfg.bind = bind_ip;
+    cfg.port = port;
+    cfg.discard = discard;
+    cfg.downloads_dir = Some(dest.clone());
+    cfg.enable_mdns = true;
+    {
+        let slot = accept_at.clone();
+        cfg.on_accepted = Some(Arc::new(move || {
+            *slot.lock().unwrap() = Some(Instant::now());
+        }));
+    }
+    // downloads go to identity_dir/downloads per service; bench dest handled by caller via symlink note:
+    // keep service dest semantics: use dest as config subdir parent by creating identity there is separate.
+    // We set config_dir = identity_dir; transfer lands in <identity_dir>/downloads. dest is accepted
+    // for compatibility but files are reported from downloads; create dest marker dir.
+    std::fs::create_dir_all(&dest)?;
+    let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+    let handle = Service::start(cfg, etx).await?;
+    let fp = handle.fingerprint();
+    let qr = handle.pairing_qr();
     println!("fingerprint={}", hex::encode(fp));
+    println!("token={}", hex::encode(qr.token));
+    let local = handle.local_addr();
     let mut ips: Vec<IpAddr> = Vec::new();
     if local.ip().is_unspecified() {
         if let Some(ip) = primary_ip() {
@@ -152,36 +206,44 @@ async fn serve(
     }
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-
-    // Timer starts when Accept is sent (data phase), via the opts callback.
-    let accept_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let mut opts = ReceiveOpts::new(true, discard);
-    {
-        let slot = accept_at.clone();
-        opts.on_accepted = Some(Arc::new(move || {
-            *slot.lock().unwrap() = Some(Instant::now());
-        }));
-    }
     let t0 = Instant::now();
-    let outcome = serve_transfer(&listener, &identity, &dest, opts).await?;
+    let mut received_bytes: u64 = 0;
+    let mut outcome: Option<(bool, String)> = None;
+    while let Some(ev) = erx.recv().await {
+        match ev {
+            Event::Offer { transfer_id, .. } => handle.respond_offer(transfer_id, true),
+            Event::Progress { bytes, direction: Direction::Incoming, .. } => {
+                received_bytes = bytes;
+            }
+            Event::Finished { ok, message, .. } => {
+                outcome = Some((ok, message));
+                break;
+            }
+            _ => {}
+        }
+    }
     let secs = accept_at
         .lock()
         .unwrap()
         .map(|t| t.elapsed().as_secs_f64())
         .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+    handle.shutdown();
     match outcome {
-        ReceiveOutcome::Received { bytes } => {
-            let (mb, _) = rate(bytes, secs);
-            println!("received {bytes} bytes in {secs:.3}s = {mb:.2} MB/s");
+        Some((true, _)) => {
+            let (mb, _) = rate(received_bytes, secs);
+            println!("received {received_bytes} bytes in {secs:.3}s = {mb:.2} MB/s");
             Ok(())
         }
-        ReceiveOutcome::Rejected => bail!("transfer rejected"),
+        Some((false, msg)) => bail!("transfer failed: {msg}"),
+        None => bail!("serve ended without a transfer"),
     }
 }
 
 async fn send(
     addr_s: String,
     fp_s: String,
+    token_s: Option<String>,
+    identity_dir: Option<PathBuf>,
     name: Option<String>,
     bytes: Option<u64>,
     file: Option<PathBuf>,
@@ -191,6 +253,22 @@ async fn send(
     let addr: SocketAddr = addr_s.parse().context("invalid --addr (expected ip:port)")?;
     let fp = parse_fp(&fp_s)?;
     let block_size = block_bytes(block_kib)?;
+    let identity = match &identity_dir {
+        Some(d) => Identity::load_or_create(d)?,
+        None => ephemeral_identity("send")?.1,
+    };
+    let mut hello = HelloParams {
+        name: name.clone().unwrap_or_else(|| "aero-bench".into()),
+        device_id: hex::encode(identity.fingerprint()),
+        auth: None,
+        server_fp: Some(identity.fingerprint()),
+        // Bench sender never receives; advertised port is a placeholder for pairing.
+        listen_port: 47820,
+    };
+    if let Some(tok) = &token_s {
+        let paired = pair(addr, fp, parse_token(tok)?, &hello).await?;
+        hello.auth = Some(paired.auth);
+    }
     let (entry_name, size, source): (String, u64, Arc<dyn BlockSource>) = if let Some(path) = &file {
         let fname = path
             .file_name()
@@ -211,15 +289,15 @@ async fn send(
     let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(source)];
     let t0 = Instant::now();
     let outcome =
-        connect_and_send(addr, fp, &entry_name, entries, sources, None, streams as usize, block_size).await?;
+        connect_and_send(addr, fp, &hello, entries, sources, None, streams as usize, block_size).await?;
     let secs = t0.elapsed().as_secs_f64();
     match outcome {
-        SendOutcome::Sent { bytes: n } => {
+        aerodrop_core::SendOutcome::Sent { bytes: n } => {
             let (mb, _) = rate(n, secs);
             println!("sent {n} bytes in {secs:.3}s = {mb:.2} MB/s");
             Ok(())
         }
-        SendOutcome::Rejected => bail!("transfer rejected by receiver"),
+        aerodrop_core::SendOutcome::Rejected => bail!("transfer rejected by receiver"),
     }
 }
 
@@ -230,7 +308,7 @@ async fn main() -> Result<()> {
             let block_size = block_bytes(block_kib)?;
             if sweep {
                 let n = bytes.unwrap_or(268_435_456);
-                let mut rows: Vec<(u64, u64, f64, f64, f64)> = Vec::new(); // k, bytes, secs, mb, mib
+                let mut rows: Vec<(u64, u64, f64, f64, f64)> = Vec::new();
                 for k in [1u64, 2, 4, 8] {
                     let (done, secs) = selftest_once(n, k as usize, block_size).await?;
                     let (mb, mib) = rate(done, secs);
@@ -257,8 +335,8 @@ async fn main() -> Result<()> {
         Cmd::Serve { identity_dir, dest, bind, port, discard } => {
             serve(identity_dir, dest, bind, port, discard).await
         }
-        Cmd::Send { addr, fp, name, bytes, file, streams, block_kib } => {
-            send(addr, fp, name, bytes, file, streams, block_kib).await
+        Cmd::Send { addr, fp, token, identity_dir, name, bytes, file, streams, block_kib } => {
+            send(addr, fp, token, identity_dir, name, bytes, file, streams, block_kib).await
         }
     }
 }

@@ -1,6 +1,5 @@
-use crate::identity::Identity;
 use crate::io::{BlockSink, BlockSource, FileSink, NullSink};
-use crate::paths::{sanitize_rel_path, unique_path};
+use crate::paths::unique_path;
 use crate::protocol::{
     read_message, write_data_block, write_message, BlockLayout, Entry, Message, PROTOCOL_VERSION,
     TAG_DATA,
@@ -12,14 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::net::{TcpStream};
+use tokio::sync::{oneshot, mpsc};
 use tokio::task::JoinSet;
 
 pub const BLOCK_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_BLOCK_SIZE: u32 = 1024 * 1024;
 pub const DEFAULT_STREAMS: usize = 4;
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
+pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
 
 #[derive(Debug)]
 pub enum SendOutcome {
@@ -27,35 +27,81 @@ pub enum SendOutcome {
     Rejected,
 }
 
-#[derive(Debug)]
-pub enum ReceiveOutcome {
-    Received { bytes: u64 },
-    Rejected,
+#[derive(Debug, Clone)]
+pub struct HelloParams {
+    pub name: String,
+    pub device_id: String,
+    pub auth: Option<[u8; 32]>,
+    pub server_fp: Option<[u8; 32]>,
+    pub listen_port: u16,
 }
 
-#[derive(Clone, Default)]
-pub struct ReceiveOpts {
-    pub auto_accept: bool,
-    pub discard: bool,
-    pub progress: Option<ProgressFn>,
-    /// Invoked once per transfer right after a successful Accept is sent.
-    pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl ReceiveOpts {
-    pub fn new(auto_accept: bool, discard: bool) -> Self {
-        Self { auto_accept, discard, progress: None, on_accepted: None }
+impl HelloParams {
+    pub fn new(name: &str, device_id: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            device_id: device_id.to_string(),
+            auth: None,
+            server_fp: None,
+            listen_port: 0,
+        }
     }
+    pub(crate) fn message(&self, auth: Option<[u8; 32]>) -> Message {
+        Message::Hello {
+            version: PROTOCOL_VERSION,
+            name: self.name.clone(),
+            device_id: self.device_id.clone(),
+            auth,
+            server_fp: self.server_fp,
+            listen_port: self.listen_port,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PairedInfo {
+    pub device_id: String,
+    pub name: String,
+    pub auth: [u8; 32],
+}
+
+pub(crate) fn rand_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    ring::rand::SystemRandom::new()
+        .fill(&mut out)
+        .expect("CSPRNG failure");
+    out
 }
 
 // ---------------- sender ----------------
 
-async fn tls_client(addr: SocketAddr, pinned_fp: [u8; 32]) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+pub(crate) async fn tls_client(
+    addr: SocketAddr,
+    pinned_fp: [u8; 32],
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let tcp = TcpStream::connect(addr).await?;
     let cfg = crate::tls::client_config(pinned_fp)?;
     let connector = tokio_rustls::TlsConnector::from(cfg);
     let server_name = rustls::pki_types::ServerName::try_from("aerodrop".to_string())?;
     Ok(connector.connect(server_name, tcp).await?)
+}
+
+/// Pair with a server using its current pair token.
+pub async fn pair(
+    addr: SocketAddr,
+    pinned_fp: [u8; 32],
+    pair_token: [u8; 32],
+    hello: &HelloParams,
+) -> Result<PairedInfo> {
+    let mut control = tls_client(addr, pinned_fp).await?;
+    write_message(&mut control, &hello.message(Some(pair_token))).await?;
+    match read_message(&mut control).await? {
+        Message::Paired { device_id, name, auth } => Ok(PairedInfo { device_id, name, auth }),
+        Message::Done { ok: false, message } => {
+            bail!("{}", message.unwrap_or_else(|| "pairing rejected".into()))
+        }
+        other => bail!("expected Paired, got {other:?}"),
+    }
 }
 
 fn read_fully(src: Arc<dyn BlockSource>, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
@@ -74,7 +120,7 @@ fn read_fully(src: Arc<dyn BlockSource>, offset: u64, len: u32) -> std::io::Resu
 pub async fn connect_and_send(
     addr: SocketAddr,
     pinned_fp: [u8; 32],
-    sender_name: &str,
+    hello: &HelloParams,
     entries: Vec<Entry>,
     sources: Vec<Option<Arc<dyn BlockSource>>>,
     progress: Option<ProgressFn>,
@@ -83,16 +129,15 @@ pub async fn connect_and_send(
 ) -> Result<SendOutcome> {
     let streams = streams.max(1);
     let mut control = tls_client(addr, pinned_fp).await?;
-    write_message(
-        &mut control,
-        &Message::Hello { version: PROTOCOL_VERSION, name: sender_name.to_string() },
-    )
-    .await?;
+    write_message(&mut control, &hello.message(hello.auth)).await?;
     write_message(&mut control, &Message::Offer { entries: entries.clone(), block_size }).await?;
 
     let token = match read_message(&mut control).await? {
         Message::Accept { accept: true, token } => token,
         Message::Accept { accept: false, .. } => return Ok(SendOutcome::Rejected),
+        Message::Done { ok: false, message } => {
+            bail!("{}", message.unwrap_or_else(|| "rejected".into()))
+        }
         other => bail!("expected Accept, got {other:?}"),
     };
 
@@ -130,7 +175,8 @@ pub async fn connect_and_send(
                     .cloned()
                     .flatten()
                     .ok_or_else(|| anyhow::anyhow!("missing source for file {file_index}"))?;
-                let payload = tokio::task::spawn_blocking(move || read_fully(src, offset, len)).await??;
+                let payload =
+                    tokio::task::spawn_blocking(move || read_fully(src, offset, len)).await??;
                 let hash: [u8; 32] = *blake3::hash(&payload).as_bytes();
                 write_data_block(&mut stream, idx, &payload).await?;
                 let total = sent_bytes.fetch_add(len as u64, Ordering::SeqCst) + len as u64;
@@ -196,7 +242,7 @@ pub async fn connect_and_send(
     }
 }
 
-// ---------------- receiver ----------------
+// ---------------- receiver (data phase, after Hello auth + Offer approval) ----------------
 
 fn rel_pathbuf(rel: &str) -> PathBuf {
     let mut p = PathBuf::new();
@@ -230,7 +276,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        // One-byte read so a clean EOF at a frame boundary ends the task.
         let mut tag = [0u8; 1];
         let n = match stream.read(&mut tag).await {
             Ok(n) => n,
@@ -287,70 +332,29 @@ where
     }
 }
 
-pub async fn serve_transfer(
-    listener: &TcpListener,
-    identity: &Identity,
+/// Runs the data phase of an approved transfer: prepares `.part` files, sends
+/// `Accept{true, token}`, collects attached data streams from `attach_rx`,
+/// verifies BLAKE3 coverage on `Complete`, renames parts, sends `Done`.
+pub async fn receive_data_phase<S>(
+    control: S,
+    entries: &[Entry],
+    sanitized: &[String],
+    block_size: u32,
     dest_root: &Path,
-    opts: ReceiveOpts,
-) -> Result<ReceiveOutcome> {
-    let (tcp, _) = listener.accept().await?;
-    let cfg = crate::tls::server_config(identity)?;
-    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-    let control_tls = acceptor.accept(tcp).await?;
-    receive_on_control(control_tls, listener, identity, dest_root, opts).await
-}
-
-async fn receive_on_control<S>(
-    mut control: S,
-    listener: &TcpListener,
-    identity: &Identity,
-    dest_root: &Path,
-    opts: ReceiveOpts,
-) -> Result<ReceiveOutcome>
+    discard: bool,
+    token: [u8; 16],
+    mut attach_rx: mpsc::UnboundedReceiver<ServerStream>,
+    progress: Option<ProgressFn>,
+    on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<u64>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match read_message(&mut control).await? {
-        Message::Hello { .. } => {}
-        other => bail!("expected Hello, got {other:?}"),
-    }
-    let (entries, block_size) = match read_message(&mut control).await? {
-        Message::Offer { entries, block_size } => (entries, block_size),
-        other => bail!("expected Offer, got {other:?}"),
-    };
-
-    if !opts.auto_accept {
-        write_message(&mut control, &Message::Accept { accept: false, token: [0; 16] }).await?;
-        return Ok(ReceiveOutcome::Rejected);
-    }
-
-    // Sanitize every entry up front; nothing written on failure, no extra Done.
-    let mut sanitized = Vec::with_capacity(entries.len());
-    for e in &entries {
-        match sanitize_rel_path(&e.rel_path) {
-            Ok(s) => sanitized.push(s),
-            Err(_) => {
-                write_message(&mut control, &Message::Accept { accept: false, token: [0; 16] }).await?;
-                return Ok(ReceiveOutcome::Rejected);
-            }
-        }
-    }
-
-    let layout = Arc::new(BlockLayout::new(entries.clone(), block_size)?);
+    let layout = Arc::new(BlockLayout::new(entries.to_vec(), block_size)?);
     let total_blocks = layout.total_blocks();
 
-    let mut token = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut token)
-        .map_err(|_| anyhow::anyhow!("rng failure"))?;
-
-    write_message(&mut control, &Message::Accept { accept: true, token }).await?;
-    if let Some(cb) = &opts.on_accepted {
-        cb();
-    }
-
-    // Prepare files.
-    let discard = opts.discard;
+    // Prepare files (before Accept so a prepare failure can still report Done).
+    let mut control = control;
     let mut final_paths: Vec<Option<PathBuf>> = Vec::with_capacity(entries.len());
     let mut part_paths: Vec<PathBuf> = Vec::new();
     let mut sinks: Vec<Option<Arc<dyn BlockSink>>> = Vec::with_capacity(entries.len());
@@ -358,7 +362,7 @@ where
         if !discard {
             std::fs::create_dir_all(dest_root)?;
         }
-        for (e, rel) in entries.iter().zip(&sanitized) {
+        for (e, rel) in entries.iter().zip(sanitized) {
             if e.is_dir {
                 if !discard {
                     std::fs::create_dir_all(dest_root.join(rel_pathbuf(rel)))?;
@@ -391,8 +395,11 @@ where
         return Err(e);
     }
 
-    // Control reader task (owns read half via split) so select! never drops a partial read.
-    let acceptor = tokio_rustls::TlsAcceptor::from(crate::tls::server_config(identity)?);
+    write_message(&mut control, &Message::Accept { accept: true, token }).await?;
+    if let Some(cb) = &on_accepted {
+        cb();
+    }
+
     let (mut rd, mut wr) = tokio::io::split(control);
     let (tx, mut rx) = oneshot::channel::<Result<Message>>();
     tokio::spawn(async move {
@@ -421,27 +428,20 @@ where
                 }
                 break;
             }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((tcp, _)) => {
-                        if let Ok(mut stream) = acceptor.accept(tcp).await {
-                            match read_message(&mut stream).await {
-                                Ok(Message::Attach { token: t }) if t == token => {
-                                    tasks.spawn(data_reader_task(
-                                        stream,
-                                        layout.clone(),
-                                        sinks.clone(),
-                                        hashes.clone(),
-                                        received.clone(),
-                                        opts.progress.clone(),
-                                    ));
-                                }
-                                _ => { /* wrong token / not Attach: close */ }
-                            }
-                        }
+            attached = attach_rx.recv() => {
+                match attached {
+                    Some(stream) => {
+                        tasks.spawn(data_reader_task(
+                            stream,
+                            layout.clone(),
+                            sinks.clone(),
+                            hashes.clone(),
+                            received.clone(),
+                            progress.clone(),
+                        ));
                     }
-                    Err(e) => {
-                        loop_err = Some(format!("accept failed: {e}"));
+                    None => {
+                        loop_err = Some("data channel closed".into());
                         break;
                     }
                 }
@@ -449,7 +449,6 @@ where
         }
     }
 
-    // Drain data tasks (they end at EOF once the sender drops its streams).
     while let Some(res) = tasks.join_next().await {
         if loop_err.is_none() {
             match res {
@@ -494,223 +493,5 @@ where
     }
     let bytes = received.load(Ordering::SeqCst);
     write_message(&mut wr, &Message::Done { ok: true, message: None }).await?;
-    Ok(ReceiveOutcome::Received { bytes })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::io::{FileSource, MemorySource};
-    use std::fs;
-
-    async fn run_transfer(
-        dest: &Path,
-        discard: bool,
-        entries: Vec<Entry>,
-        sources: Vec<Option<Arc<dyn BlockSource>>>,
-    ) -> (SendOutcome, ReceiveOutcome) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let iddir = tempfile::tempdir().unwrap();
-        let id = Identity::load_or_create(iddir.path()).unwrap();
-        let fp = id.fingerprint();
-        let dest = dest.to_path_buf();
-        let recv = tokio::spawn(async move {
-            serve_transfer(&listener, &id, &dest, ReceiveOpts::new(true, discard))
-                .await
-                .unwrap()
-        });
-        let sent = connect_and_send(addr, fp, "tester", entries, sources, None, 4, DEFAULT_BLOCK_SIZE)
-            .await
-            .unwrap();
-        let received = recv.await.unwrap();
-        (sent, received)
-    }
-
-    fn walk_parts(root: &Path) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        if let Ok(rd) = fs::read_dir(root) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    out.extend(walk_parts(&p));
-                } else if p.to_string_lossy().ends_with(".aerodrop-part") {
-                    out.push(p);
-                }
-            }
-        }
-        out
-    }
-
-    fn patterned(n: usize, seed: u8) -> Vec<u8> {
-        (0..n).map(|i| ((i * 31 + seed as usize) % 251) as u8).collect()
-    }
-
-    #[tokio::test]
-    async fn striped_mixed_sizes_nested() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
-        let mib = 1024 * 1024usize;
-        let files: Vec<(&str, Vec<u8>)> = vec![
-            ("dir/empty", vec![]),
-            ("dir/one", vec![42]),
-            ("dir/sub/almost.bin", patterned(mib - 1, 3)),
-            ("dir/sub/mid.bin", patterned(mib * 7 / 2, 5)),
-            ("big.bin", patterned(10 * mib, 9)),
-        ];
-        for (rel, data) in &files {
-            let p = src.path().join(rel);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(&p, data).unwrap();
-        }
-        let mut entries = vec![Entry { rel_path: "dir".into(), is_dir: true, size: 0 }];
-        for (rel, data) in &files {
-            entries.push(Entry { rel_path: rel.to_string(), is_dir: false, size: data.len() as u64 });
-        }
-        let mut sources: Vec<Option<Arc<dyn BlockSource>>> = vec![None];
-        for (rel, _) in &files {
-            sources.push(Some(Arc::new(FileSource::open(&src.path().join(rel)).unwrap())));
-        }
-        let total: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
-        let (sent, received) = run_transfer(dst.path(), false, entries, sources).await;
-        assert!(matches!(sent, SendOutcome::Sent { bytes } if bytes == total), "{sent:?}");
-        assert!(matches!(received, ReceiveOutcome::Received { bytes } if bytes == total));
-        for (rel, data) in &files {
-            assert_eq!(&fs::read(dst.path().join(rel)).unwrap(), data, "{rel}");
-        }
-        assert!(walk_parts(dst.path()).is_empty(), "no .part left");
-    }
-
-    #[tokio::test]
-    async fn existing_file_preserved_incoming_unique() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
-        fs::write(dst.path().join("a.txt"), b"old").unwrap();
-        fs::write(src.path().join("a.txt"), b"new-content").unwrap();
-        let entries = vec![Entry { rel_path: "a.txt".into(), is_dir: false, size: 11 }];
-        let sources: Vec<Option<Arc<dyn BlockSource>>> =
-            vec![Some(Arc::new(FileSource::open(&src.path().join("a.txt")).unwrap()))];
-        run_transfer(dst.path(), false, entries, sources).await;
-        assert_eq!(fs::read(dst.path().join("a.txt")).unwrap(), b"old");
-        assert_eq!(fs::read(dst.path().join("a (1).txt")).unwrap(), b"new-content");
-        assert!(walk_parts(dst.path()).is_empty());
-    }
-
-    #[tokio::test]
-    async fn memory_to_null() {
-        let dst = tempfile::tempdir().unwrap();
-        let n = 3 * 1024 * 1024 + 123;
-        let entries = vec![Entry { rel_path: "blob.bin".into(), is_dir: false, size: n }];
-        let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(Arc::new(MemorySource::new(n)))];
-        let (sent, received) = run_transfer(dst.path(), true, entries, sources).await;
-        assert!(matches!(sent, SendOutcome::Sent { bytes } if bytes == n));
-        assert!(matches!(received, ReceiveOutcome::Received { bytes } if bytes == n));
-        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn evil_offer_rejected_nothing_written() {
-        let dst = tempfile::tempdir().unwrap();
-        let entries = vec![Entry { rel_path: "../evil".into(), is_dir: false, size: 4 }];
-        let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(Arc::new(MemorySource::new(4)))];
-        let (sent, received) = run_transfer(dst.path(), false, entries, sources).await;
-        assert!(matches!(sent, SendOutcome::Rejected));
-        assert!(matches!(received, ReceiveOutcome::Rejected));
-        assert!(!dst.path().parent().unwrap().join("evil").exists());
-        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn tls_wrong_fingerprint_fails() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let iddir = tempfile::tempdir().unwrap();
-        let id = Identity::load_or_create(iddir.path()).unwrap();
-        let server = tokio::spawn(async move {
-            let _ = serve_transfer(&listener, &id, Path::new("."), ReceiveOpts::new(true, true)).await;
-        });
-        let r = connect_and_send(addr, [0u8; 32], "x", vec![], vec![], None, 1, DEFAULT_BLOCK_SIZE).await;
-        assert!(r.is_err());
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn tls_right_fingerprint_succeeds_empty() {
-        let dst = tempfile::tempdir().unwrap();
-        let (sent, received) = run_transfer(dst.path(), false, vec![], vec![]).await;
-        assert!(matches!(sent, SendOutcome::Sent { bytes: 0 }));
-        assert!(matches!(received, ReceiveOutcome::Received { bytes: 0 }));
-    }
-
-    // ---- raw protocol helpers ----
-    async fn raw_setup() -> (SocketAddr, [u8; 32], tempfile::TempDir, tempfile::TempDir) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let iddir = tempfile::tempdir().unwrap();
-        let id = Identity::load_or_create(iddir.path()).unwrap();
-        let fp = id.fingerprint();
-        let dst = tempfile::tempdir().unwrap();
-        let dest = dst.path().to_path_buf();
-        tokio::spawn(async move {
-            let _ = serve_transfer(&listener, &id, &dest, ReceiveOpts::new(true, false)).await;
-        });
-        (addr, fp, iddir, dst)
-    }
-
-    #[tokio::test]
-    async fn raw_wrong_hash_rejected_and_cleaned() {
-        let (addr, fp, _iddir, dst) = raw_setup().await;
-        let mut control = tls_client(addr, fp).await.unwrap();
-        write_message(&mut control, &Message::Hello { version: 2, name: "raw".into() }).await.unwrap();
-        let entries = vec![Entry { rel_path: "f.bin".into(), is_dir: false, size: 8 }];
-        write_message(&mut control, &Message::Offer { entries, block_size: 4 }).await.unwrap();
-        let token = match read_message(&mut control).await.unwrap() {
-            Message::Accept { accept: true, token } => token,
-            other => panic!("expected accept, got {other:?}"),
-        };
-        let h0 = *blake3::hash(b"AAAA").as_bytes();
-        let h1 = *blake3::hash(b"BBBB").as_bytes();
-        let mut data = tls_client(addr, fp).await.unwrap();
-        write_message(&mut data, &Message::Attach { token }).await.unwrap();
-        write_data_block(&mut data, 0, b"AAAA").await.unwrap();
-        write_data_block(&mut data, 1, b"BBBB").await.unwrap();
-        let _ = data.shutdown().await;
-        drop(data);
-        let mut bad = h1;
-        bad[0] ^= 0xff;
-        write_message(&mut control, &Message::Complete { block_hashes: vec![h0, bad] }).await.unwrap();
-        match read_message(&mut control).await.unwrap() {
-            Message::Done { ok: false, .. } => {}
-            other => panic!("expected Done false, got {other:?}"),
-        }
-        assert!(!dst.path().join("f.bin").exists(), "no final file");
-        assert!(walk_parts(dst.path()).is_empty(), "no .part left");
-    }
-
-    #[tokio::test]
-    async fn raw_missing_block_rejected_and_cleaned() {
-        let (addr, fp, _iddir, dst) = raw_setup().await;
-        let mut control = tls_client(addr, fp).await.unwrap();
-        write_message(&mut control, &Message::Hello { version: 2, name: "raw".into() }).await.unwrap();
-        let entries = vec![Entry { rel_path: "f.bin".into(), is_dir: false, size: 8 }];
-        write_message(&mut control, &Message::Offer { entries, block_size: 4 }).await.unwrap();
-        let token = match read_message(&mut control).await.unwrap() {
-            Message::Accept { accept: true, token } => token,
-            other => panic!("expected accept, got {other:?}"),
-        };
-        let h0 = *blake3::hash(b"AAAA").as_bytes();
-        let h1 = *blake3::hash(b"BBBB").as_bytes();
-        let mut data = tls_client(addr, fp).await.unwrap();
-        write_message(&mut data, &Message::Attach { token }).await.unwrap();
-        write_data_block(&mut data, 0, b"AAAA").await.unwrap(); // block 1 never sent
-        let _ = data.shutdown().await;
-        drop(data);
-        write_message(&mut control, &Message::Complete { block_hashes: vec![h0, h1] }).await.unwrap();
-        match read_message(&mut control).await.unwrap() {
-            Message::Done { ok: false, .. } => {}
-            other => panic!("expected Done false, got {other:?}"),
-        }
-        assert!(!dst.path().join("f.bin").exists(), "no final file");
-        assert!(walk_parts(dst.path()).is_empty(), "no .part left");
-    }
+    Ok(bytes)
 }

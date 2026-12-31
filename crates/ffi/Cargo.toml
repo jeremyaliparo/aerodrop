@@ -1,0 +1,21 @@
+[package]
+name = "aerodrop-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "aerodrop_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+aerodrop-core = { path = "../core" }
+uniffi = { version = "0.33", features = ["cli"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

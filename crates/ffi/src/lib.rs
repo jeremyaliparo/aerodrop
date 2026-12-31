@@ -1,0 +1,596 @@
+use aerodrop_core::io::BlockSink;
+#[cfg(unix)]
+use aerodrop_core::io::{BlockSource, FdSink, FdSource};
+use aerodrop_core::pairing::PairingQr;
+#[cfg(unix)]
+use aerodrop_core::service::SendItem;
+use aerodrop_core::service::{
+    Direction, Event, PairingQrInfo, PeerInfo, Service, ServiceConfig, ServiceHandle, TrustedInfo,
+};
+use aerodrop_core::target::ReceiveTarget;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiServiceConfig {
+    pub name: String,
+    pub config_dir: String,
+    pub downloads_dir: Option<String>,
+    pub port: u16,
+    pub enable_mdns: bool,
+    pub streams: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPairingQr {
+    pub uri: String,
+    pub addr: String,
+    pub fp: String,
+    pub token: String,
+    pub device_id: String,
+    pub name: String,
+}
+
+impl From<PairingQrInfo> for FfiPairingQr {
+    fn from(q: PairingQrInfo) -> Self {
+        Self {
+            uri: q.uri,
+            addr: q.addr.to_string(),
+            fp: hex::encode(q.fp),
+            token: hex::encode(q.token),
+            device_id: q.device_id,
+            name: q.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTrustedInfo {
+    pub device_id: String,
+    pub name: String,
+    pub server_fp: String,
+    pub last_addr: Option<String>,
+    pub added_at_secs: u64,
+}
+
+impl From<TrustedInfo> for FfiTrustedInfo {
+    fn from(t: TrustedInfo) -> Self {
+        Self {
+            device_id: t.device_id,
+            name: t.name,
+            server_fp: hex::encode(t.server_fp),
+            last_addr: t.last_addr.map(|a| a.to_string()),
+            added_at_secs: t.added_at_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPeerInfo {
+    pub device_id: String,
+    pub name: String,
+    pub addr: String,
+    pub server_fp: Option<String>,
+    pub trusted: bool,
+}
+
+impl From<PeerInfo> for FfiPeerInfo {
+    fn from(p: PeerInfo) -> Self {
+        Self {
+            device_id: p.device_id,
+            name: p.name,
+            addr: p.addr.to_string(),
+            server_fp: p.server_fp.map(hex::encode),
+            trusted: p.trusted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiEntry {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiDirection {
+    Incoming,
+    Outgoing,
+}
+
+fn map_direction(d: Direction) -> FfiDirection {
+    match d {
+        Direction::Incoming => FfiDirection::Incoming,
+        Direction::Outgoing => FfiDirection::Outgoing,
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiEvent {
+    Peers {
+        peers: Vec<FfiPeerInfo>,
+    },
+    Trusted {
+        devices: Vec<FfiTrustedInfo>,
+    },
+    PairingQr {
+        info: FfiPairingQr,
+    },
+    Offer {
+        transfer_id: u64,
+        from_device_id: String,
+        from_name: String,
+        entries: Vec<FfiEntry>,
+        total_bytes: u64,
+    },
+    Progress {
+        transfer_id: u64,
+        direction: FfiDirection,
+        target: String,
+        bytes: u64,
+        total: u64,
+    },
+    Finished {
+        transfer_id: u64,
+        direction: FfiDirection,
+        target: String,
+        ok: bool,
+        message: String,
+    },
+    Paired {
+        device: FfiTrustedInfo,
+    },
+    Error {
+        message: String,
+    },
+}
+
+fn map_event(ev: Event) -> FfiEvent {
+    match ev {
+        Event::Peers(peers) => FfiEvent::Peers {
+            peers: peers.into_iter().map(FfiPeerInfo::from).collect(),
+        },
+        Event::Trusted(devices) => FfiEvent::Trusted {
+            devices: devices.into_iter().map(FfiTrustedInfo::from).collect(),
+        },
+        Event::PairingQr(info) => FfiEvent::PairingQr {
+            info: FfiPairingQr::from(info),
+        },
+        Event::Offer {
+            transfer_id,
+            from_device_id,
+            from_name,
+            entries,
+            total_bytes,
+        } => FfiEvent::Offer {
+            transfer_id,
+            from_device_id,
+            from_name,
+            entries: entries
+                .into_iter()
+                .map(|e| FfiEntry {
+                    rel_path: e.rel_path,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                })
+                .collect(),
+            total_bytes,
+        },
+        Event::Progress {
+            transfer_id,
+            direction,
+            target,
+            bytes,
+            total,
+        } => FfiEvent::Progress {
+            transfer_id,
+            direction: map_direction(direction),
+            target,
+            bytes,
+            total,
+        },
+        Event::Finished {
+            transfer_id,
+            direction,
+            target,
+            ok,
+            message,
+        } => FfiEvent::Finished {
+            transfer_id,
+            direction: map_direction(direction),
+            target,
+            ok,
+            message,
+        },
+        Event::Paired(info) => FfiEvent::Paired {
+            device: FfiTrustedInfo::from(info),
+        },
+        Event::Error(message) => FfiEvent::Error { message },
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiEventListener: Send + Sync {
+    fn on_event(&self, event: FfiEvent);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FfiReceiveTarget: Send + Sync {
+    fn open(&self, rel_path: String, size: u64) -> Result<i32, String>;
+    fn commit(&self, rel_path: String) -> Result<(), String>;
+    fn abort(&self, rel_path: String);
+}
+
+struct TargetAdapter {
+    inner: Arc<dyn FfiReceiveTarget>,
+}
+
+impl ReceiveTarget for TargetAdapter {
+    fn open(&self, rel_path: &str, _size: u64) -> std::result::Result<Arc<dyn BlockSink>, String> {
+        let fd = self.inner.open(rel_path.to_string(), _size)?;
+        #[cfg(unix)]
+        {
+            let sink = unsafe { FdSink::from_raw_fd(fd) };
+            Ok(Arc::new(sink))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            Err("fd receive target requires unix".to_string())
+        }
+    }
+    fn commit(&self, rel_path: &str) -> std::result::Result<(), String> {
+        self.inner.commit(rel_path.to_string())
+    }
+    fn abort(&self, rel_path: &str) {
+        self.inner.abort(rel_path.to_string());
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSendItem {
+    pub name: String,
+    pub size: u64,
+    pub fd: i32,
+}
+
+struct Inner {
+    handle: Option<ServiceHandle>,
+    runtime: Option<tokio::runtime::Runtime>,
+    forwarder: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiService {
+    inner: Mutex<Inner>,
+    listener: Arc<dyn FfiEventListener>,
+}
+
+impl FfiService {
+    fn handle(&self) -> Result<ServiceHandle, String> {
+        self.inner
+            .lock()
+            .map_err(|_| "service lock poisoned".to_string())?
+            .handle
+            .clone()
+            .ok_or_else(|| "service shut down".to_string())
+    }
+}
+
+#[uniffi::export]
+impl FfiService {
+    #[uniffi::constructor]
+    pub fn start(
+        config: FfiServiceConfig,
+        listener: Arc<dyn FfiEventListener>,
+        target: Option<Arc<dyn FfiReceiveTarget>>,
+    ) -> Result<Arc<Self>, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let mut cfg = ServiceConfig::new(&config.name, PathBuf::from(&config.config_dir));
+        cfg.port = config.port;
+        cfg.enable_mdns = config.enable_mdns;
+        cfg.streams = if config.streams == 0 {
+            aerodrop_core::transfer::DEFAULT_STREAMS
+        } else {
+            config.streams as usize
+        };
+        if let Some(dl) = &config.downloads_dir {
+            cfg.downloads_dir = Some(PathBuf::from(dl));
+        }
+        if let Some(t) = target {
+            cfg.receive_target =
+                Some(Arc::new(TargetAdapter { inner: t }) as Arc<dyn ReceiveTarget>);
+        }
+        let handle = runtime
+            .block_on(Service::start(cfg, etx))
+            .map_err(|e| format!("{e:#}"))?;
+        let listener_fwd = listener.clone();
+        let forwarder = std::thread::spawn(move || {
+            while let Some(ev) = erx.blocking_recv() {
+                listener_fwd.on_event(map_event(ev));
+            }
+        });
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Inner {
+                handle: Some(handle),
+                runtime: Some(runtime),
+                forwarder: Some(forwarder),
+            }),
+            listener,
+        }))
+    }
+
+    pub fn pairing_qr(&self) -> Result<FfiPairingQr, String> {
+        Ok(FfiPairingQr::from(self.handle()?.pairing_qr()))
+    }
+
+    pub fn refresh_pair_token(&self) -> Result<FfiPairingQr, String> {
+        Ok(FfiPairingQr::from(self.handle()?.refresh_pair_token()))
+    }
+
+    pub fn local_addr(&self) -> Result<String, String> {
+        Ok(self.handle()?.local_addr().to_string())
+    }
+
+    pub fn device_id(&self) -> Result<String, String> {
+        Ok(self.handle()?.device_id())
+    }
+
+    pub fn pair_with_uri(&self, uri: String) -> Result<(), String> {
+        let parsed = PairingQr::parse(&uri).map_err(|e| format!("{e:#}"))?;
+        let addr: SocketAddr = SocketAddr::new(parsed.ip, parsed.port);
+        let info = PairingQrInfo {
+            uri: parsed.uri(),
+            addr,
+            fp: parsed.fp,
+            token: parsed.token,
+            device_id: parsed.id.clone(),
+            name: parsed.name.clone(),
+        };
+        let handle = self.handle()?;
+        let runtime = {
+            let inner = self.inner.lock().map_err(|_| "lock poisoned".to_string())?;
+            inner
+                .runtime
+                .as_ref()
+                .map(|r| r.handle().clone())
+                .ok_or_else(|| "service shut down".to_string())?
+        };
+        let listener = self.listener.clone();
+        runtime.spawn(async move {
+            if let Err(e) = handle.pair_with(&info).await {
+                listener.on_event(FfiEvent::Error {
+                    message: format!("pairing failed: {e:#}"),
+                });
+            }
+        });
+        Ok(())
+    }
+
+    pub fn respond_offer(&self, transfer_id: u64, accept: bool) -> Result<(), String> {
+        self.handle()?.respond_offer(transfer_id, accept);
+        Ok(())
+    }
+
+    pub fn send_files(&self, target: String, paths: Vec<String>) -> Result<(), String> {
+        self.handle()?
+            .send_files(target, paths.into_iter().map(PathBuf::from).collect());
+        Ok(())
+    }
+
+    pub fn send_items(&self, target: String, items: Vec<FfiSendItem>) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let mut send_items = Vec::with_capacity(items.len());
+            for item in items {
+                if item.name.is_empty()
+                    || item.name.contains('/')
+                    || item.name.contains('\\')
+                    || item.name == "."
+                    || item.name == ".."
+                {
+                    return Err(format!("invalid file name: {:?}", item.name));
+                }
+                let source: Arc<dyn BlockSource> =
+                    Arc::new(unsafe { FdSource::from_raw_fd(item.fd, item.size) });
+                send_items.push(SendItem {
+                    rel_path: item.name,
+                    size: item.size,
+                    source,
+                });
+            }
+            self.handle()?.send_items(target, send_items);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (target, items);
+            Err("send_items requires unix file descriptors".to_string())
+        }
+    }
+
+    pub fn trusted(&self) -> Result<Vec<FfiTrustedInfo>, String> {
+        Ok(self
+            .handle()?
+            .trusted()
+            .into_iter()
+            .map(FfiTrustedInfo::from)
+            .collect())
+    }
+
+    pub fn peers(&self) -> Result<Vec<FfiPeerInfo>, String> {
+        Ok(self
+            .handle()?
+            .peers()
+            .into_iter()
+            .map(FfiPeerInfo::from)
+            .collect())
+    }
+
+    pub fn remove_trusted(&self, device_id: String) -> Result<(), String> {
+        self.handle()?.remove_trusted(&device_id);
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(handle) = inner.handle.take() {
+            handle.shutdown();
+        }
+        if let Some(runtime) = inner.runtime.take() {
+            runtime.shutdown_background();
+        }
+        // Detach the forwarder thread; it exits once the event channel closes.
+        let _ = inner.forwarder.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Collecting {
+        events: Arc<Mutex<Vec<FfiEvent>>>,
+    }
+
+    impl FfiEventListener for Collecting {
+        fn on_event(&self, event: FfiEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn wait_for<F>(events: &Arc<Mutex<Vec<FfiEvent>>>, what: &str, pred: F) -> FfiEvent
+    where
+        F: Fn(&FfiEvent) -> bool,
+    {
+        for _ in 0..1000 {
+            if let Some(ev) = events.lock().unwrap().iter().find(|e| pred(e)).cloned() {
+                return ev;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn config(name: &str, dir: &std::path::Path) -> FfiServiceConfig {
+        FfiServiceConfig {
+            name: name.to_string(),
+            config_dir: dir.to_string_lossy().into_owned(),
+            downloads_dir: None,
+            port: 0,
+            enable_mdns: false,
+            streams: 4,
+        }
+    }
+
+    #[test]
+    fn pair_send_decline_and_send_items_error() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let la = Arc::new(Collecting::default());
+        let lb = Arc::new(Collecting::default());
+        let a = FfiService::start(config("Alice", dir_a.path()), la.clone(), None).unwrap();
+        let b = FfiService::start(config("Bob", dir_b.path()), lb.clone(), None).unwrap();
+
+        // Pair B -> A via A's QR URI.
+        let qr = a.pairing_qr().unwrap();
+        b.pair_with_uri(qr.uri.clone()).unwrap();
+        wait_for(&lb.events, "Paired on B", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        wait_for(&la.events, "Paired on A", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        assert!(b
+            .trusted()
+            .unwrap()
+            .iter()
+            .any(|t| t.device_id == a.device_id().unwrap()));
+        assert!(a
+            .trusted()
+            .unwrap()
+            .iter()
+            .any(|t| t.device_id == b.device_id().unwrap()));
+
+        // B sends a file; A accepts via respond_offer.
+        let src = dir_b.path().join("hello.txt");
+        std::fs::write(&src, b"hello ffi").unwrap();
+        b.send_files(
+            a.device_id().unwrap(),
+            vec![src.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let offer = wait_for(&la.events, "Offer on A", |e| {
+            matches!(e, FfiEvent::Offer { .. })
+        });
+        let FfiEvent::Offer { transfer_id, .. } = offer else {
+            panic!("expected Offer");
+        };
+        a.respond_offer(transfer_id, true).unwrap();
+        wait_for(&lb.events, "Finished ok on B", |e| {
+            matches!(e, FfiEvent::Finished { ok: true, .. })
+        });
+        assert_eq!(
+            std::fs::read(dir_a.path().join("downloads").join("hello.txt")).unwrap(),
+            b"hello ffi"
+        );
+
+        // Decline path.
+        let src2 = dir_b.path().join("nope.txt");
+        std::fs::write(&src2, b"nope").unwrap();
+        b.send_files(
+            a.device_id().unwrap(),
+            vec![src2.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let offer2 = wait_for(
+            &la.events,
+            "second Offer on A",
+            |e| matches!(e, FfiEvent::Offer { transfer_id: t, .. } if *t != transfer_id),
+        );
+        let FfiEvent::Offer {
+            transfer_id: tid2, ..
+        } = offer2
+        else {
+            panic!("expected Offer");
+        };
+        a.respond_offer(tid2, false).unwrap();
+        wait_for(&lb.events, "Finished declined on B", |e| {
+            matches!(e, FfiEvent::Finished { ok: false, .. })
+        });
+        assert!(!dir_a.path().join("downloads").join("nope.txt").exists());
+
+        #[cfg(not(unix))]
+        {
+            let err = b
+                .send_items(
+                    a.device_id().unwrap(),
+                    vec![FfiSendItem {
+                        name: "x.bin".into(),
+                        size: 1,
+                        fd: 0,
+                    }],
+                )
+                .unwrap_err();
+            assert!(err.contains("unix"), "{err}");
+        }
+
+        a.shutdown();
+        b.shutdown();
+        b.shutdown(); // idempotent
+        assert!(b.local_addr().is_err());
+    }
+}

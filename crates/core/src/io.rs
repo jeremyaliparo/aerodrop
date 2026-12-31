@@ -80,7 +80,7 @@ impl BlockSink for FileSink {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file.write_at(buf, offset)
+            self.file.write_at(buf, offset).map(|_| ())
         }
         #[cfg(not(any(windows, unix)))]
         {

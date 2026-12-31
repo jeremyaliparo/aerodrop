@@ -66,6 +66,32 @@ cargo run -p aerodrop-ffi --bin uniffi-bindgen -- generate --library target\rele
 (On Android the cdylib is `libaerodrop_ffi.so` for each ABI via cargo-ndk —
 slice 5b.)
 
+## Android app
+
+Kotlin + Jetpack Compose app in `android/` (applicationId `com.aerodrop.app`),
+talking to `aerodrop-core` through the UniFFI crate in `crates/ffi`.
+Files received on the phone land in `Downloads/AeroDrop` (via MediaStore);
+files are sent by fd (`send_items`) from the share sheet or the in-app picker.
+
+Prerequisites: Android SDK (platform 36, build-tools 36.0.0, NDK 28.x) at
+`%LOCALAPPDATA%\Android\Sdk`, JDK 21, Gradle 8.14.3 at `C:\tools\gradle-8.14.3`,
+Rust with the `aarch64-linux-android` target and `cargo-ndk` 4.x. Point Gradle
+at the SDK via `android/local.properties` (`sdk.dir=...`, gitignored) or the
+`ANDROID_HOME` env var.
+
+```
+cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p aerodrop-ffi
+C:\tools\gradle-8.14.3\bin\gradle.bat -p android :app:assembleDebug
+adb install -r android\app\build\outputs\apk\debug\app-debug.apk
+```
+
+(The Gradle build also has a `buildRustLib` task that runs the cargo-ndk
+command for you.) Pair by scanning the PC's AeroDrop QR code with the phone
+(ML Kit code scanner from Google Play services — needs Play services present
+on the device); phone and PC must be on the same Wi-Fi, and the PC firewall
+must allow AeroDrop. No Gradle wrapper is committed — use the installed
+Gradle above.
+
 ## Bench / usage
 
 Timing is wall-clock around the transfer call (handshake included on

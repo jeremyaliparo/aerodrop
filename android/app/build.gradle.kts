@@ -52,7 +52,11 @@ android {
 //   cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p aerodrop-ffi
 tasks.register<Exec>("buildRustLib") {
     workingDir = rootProject.file("..")
+    // Use the rustup gnullvm toolchain (has the aarch64-linux-android std);
+    // the Flock host toolchain does not.
+    val rustup = System.getenv("USERPROFILE") + "\\.cargo\\bin\\rustup.exe"
     commandLine(
+        rustup, "run", "stable-x86_64-pc-windows-gnullvm",
         "cargo", "ndk", "-t", "arm64-v8a",
         "-o", "android/app/src/main/jniLibs",
         "build", "--release", "-p", "aerodrop-ffi"

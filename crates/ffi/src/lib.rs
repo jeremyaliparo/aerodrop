@@ -248,9 +248,9 @@ pub trait FfiEventListener: Send + Sync {
 
 #[uniffi::export(with_foreign)]
 pub trait FfiReceiveTarget: Send + Sync {
-    fn open(&self, rel_path: String, size: u64) -> Result<i32, FfiError>;
-    fn commit(&self, rel_path: String) -> Result<(), FfiError>;
-    fn abort(&self, rel_path: String);
+    fn open(&self, file_id: u64, rel_path: String, size: u64) -> Result<i32, FfiError>;
+    fn commit(&self, file_id: u64) -> Result<(), FfiError>;
+    fn abort(&self, file_id: u64);
 }
 
 struct TargetAdapter {
@@ -258,13 +258,25 @@ struct TargetAdapter {
 }
 
 impl ReceiveTarget for TargetAdapter {
-    fn open(&self, rel_path: &str, _size: u64) -> std::result::Result<Arc<dyn BlockSink>, String> {
+    fn open(
+        &self,
+        file_id: u64,
+        rel_path: &str,
+        _size: u64,
+    ) -> std::result::Result<Arc<dyn BlockSink>, String> {
         let fd = self
             .inner
-            .open(rel_path.to_string(), _size)
+            .open(file_id, rel_path.to_string(), _size)
             .map_err(|e| e.message())?;
         #[cfg(unix)]
         {
+            // SAFETY: fcntl(F_GETFD) validates `fd` is open before wrapping;
+            // ownership of the detached fd transfers to the sink.
+            let valid = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+            if !valid {
+                return Err(format!("invalid fd {fd} from receive target"));
+            }
+            // SAFETY: fd validated open above; owned by us after detachFd.
             let sink = unsafe { FdSink::from_raw_fd(fd) };
             Ok(Arc::new(sink))
         }
@@ -274,16 +286,18 @@ impl ReceiveTarget for TargetAdapter {
             Err("fd receive target requires unix".to_string())
         }
     }
-    fn commit(&self, rel_path: &str) -> std::result::Result<(), String> {
-        self.inner
-            .commit(rel_path.to_string())
-            .map_err(|e| e.message())
+    fn commit(&self, file_id: u64) -> std::result::Result<(), String> {
+        self.inner.commit(file_id).map_err(|e| e.message())
     }
-    fn abort(&self, rel_path: &str) {
-        self.inner.abort(rel_path.to_string());
+    fn abort(&self, file_id: u64) {
+        self.inner.abort(file_id);
     }
 }
 
+/// One file to send by fd. Ownership contract: `send_items` takes ownership
+/// of every `fd` on entry (Kotlin `detachFd()` has already transferred it)
+/// and closes all of them on error paths after validation begins; wrapped
+/// fds are owned by the resulting sources and closed when the send finishes.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendItem {
     pub name: String,
@@ -425,23 +439,47 @@ impl FfiService {
     pub fn send_items(&self, target: String, items: Vec<FfiSendItem>) -> Result<(), FfiError> {
         #[cfg(unix)]
         {
-            let mut send_items = Vec::with_capacity(items.len());
-            for item in items {
-                if item.name.is_empty()
-                    || item.name.contains('/')
-                    || item.name.contains('\\')
-                    || item.name == "."
-                    || item.name == ".."
-                {
+            // Validate ALL names before taking ownership of any fd; on failure
+            // close every fd (ownership transferred via detachFd) and bail.
+            for item in &items {
+                let single_name = !item.name.is_empty()
+                    && !item.name.contains('/')
+                    && !item.name.contains('\\')
+                    && aerodrop_core::paths::sanitize_rel_path(&item.name).is_ok();
+                if !single_name {
+                    for it in &items {
+                        // SAFETY: caller transferred ownership of each fd to us
+                        // (documented on FfiSendItem); close releases it.
+                        unsafe {
+                            libc::close(it.fd);
+                        }
+                    }
                     return Err(FfiError::from(format!(
                         "invalid file name: {:?}",
                         item.name
                     )));
                 }
+            }
+            let mut send_items = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                // SAFETY: fcntl(F_GETFD) validates the fd is open before wrapping.
+                let valid = unsafe { libc::fcntl(item.fd, libc::F_GETFD) } != -1;
+                if !valid {
+                    // Close all not-yet-wrapped fds; already-wrapped sources in
+                    // `send_items` close their fds when dropped on return.
+                    for it in &items[i..] {
+                        // SAFETY: fds are owned by us (detachFd); safe to close.
+                        unsafe {
+                            libc::close(it.fd);
+                        }
+                    }
+                    return Err(FfiError::from(format!("invalid fd {}", item.fd)));
+                }
+                // SAFETY: fd validated open above; ownership transferred to us.
                 let source: Arc<dyn BlockSource> =
                     Arc::new(unsafe { FdSource::from_raw_fd(item.fd, item.size) });
                 send_items.push(SendItem {
-                    rel_path: item.name,
+                    rel_path: item.name.clone(),
                     size: item.size,
                     source,
                 });
@@ -625,6 +663,57 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(err.message().contains("unix"), "{err}");
+            // Invalid second name also errors cleanly (non-unix shortcut).
+            let err = b
+                .send_items(
+                    a.device_id().unwrap(),
+                    vec![
+                        FfiSendItem {
+                            name: "ok.bin".into(),
+                            size: 1,
+                            fd: 0,
+                        },
+                        FfiSendItem {
+                            name: "../evil".into(),
+                            size: 1,
+                            fd: 1,
+                        },
+                    ],
+                )
+                .unwrap_err();
+            assert!(!err.message().is_empty(), "{err}");
+        }
+
+        #[cfg(unix)]
+        {
+            // SAFETY: path is a NUL-terminated literal; flags are read-only.
+            let fd1 = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            // SAFETY: same as above.
+            let fd2 = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            assert!(fd1 >= 0 && fd2 >= 0);
+            let err = b
+                .send_items(
+                    a.device_id().unwrap(),
+                    vec![
+                        FfiSendItem {
+                            name: "ok.bin".into(),
+                            size: 0,
+                            fd: fd1,
+                        },
+                        FfiSendItem {
+                            name: "../evil".into(),
+                            size: 0,
+                            fd: fd2,
+                        },
+                    ],
+                )
+                .unwrap_err();
+            assert!(err.message().contains("invalid file name"), "{err}");
+            // Both fds were closed by the error path (ownership taken).
+            // SAFETY: fds are integers we owned; F_GETFD on a closed fd fails.
+            assert_eq!(unsafe { libc::fcntl(fd1, libc::F_GETFD) }, -1);
+            // SAFETY: same as above.
+            assert_eq!(unsafe { libc::fcntl(fd2, libc::F_GETFD) }, -1);
         }
 
         a.shutdown();

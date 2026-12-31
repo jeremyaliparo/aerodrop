@@ -168,6 +168,8 @@ impl FdSource {
         use std::os::unix::io::FromRawFd;
         Self {
             inner: FileSource {
+                // SAFETY: caller guarantees `fd` is a valid, owned, readable fd
+                // (documented on `from_raw_fd`); ownership transfers to the File.
                 file: unsafe { File::from_raw_fd(fd) },
                 len,
             },
@@ -204,6 +206,8 @@ impl FdSink {
         use std::os::unix::io::FromRawFd;
         Self {
             inner: FileSink {
+                // SAFETY: caller guarantees `fd` is a valid, owned, writable fd
+                // (documented on `from_raw_fd`); ownership transfers to the File.
                 file: unsafe { File::from_raw_fd(fd) },
             },
         }

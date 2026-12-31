@@ -712,13 +712,13 @@ internal interface UniffiCallbackInterfaceFfiEventListenerMethod0 : com.sun.jna.
     fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceFfiReceiveTargetMethod0 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`relPath`: RustBuffer.ByValue,`size`: Long,`uniffiOutReturn`: IntByReference,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`fileId`: Long,`relPath`: RustBuffer.ByValue,`size`: Long,`uniffiOutReturn`: IntByReference,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceFfiReceiveTargetMethod1 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`relPath`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`fileId`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceFfiReceiveTargetMethod2 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`relPath`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`fileId`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onEvent")
 internal open class UniffiVTableCallbackInterfaceFfiEventListener(
@@ -860,11 +860,11 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_init_callback_vtable_ffireceivetarget(`vtable`: UniffiVTableCallbackInterfaceFfiReceiveTarget,
     ): Unit
-    external fun uniffi_aerodrop_ffi_fn_method_ffireceivetarget_open(`ptr`: Long,`relPath`: RustBuffer.ByValue,`size`: Long,uniffi_out_err: Pointer, 
+    external fun uniffi_aerodrop_ffi_fn_method_ffireceivetarget_open(`ptr`: Long,`fileId`: Long,`relPath`: RustBuffer.ByValue,`size`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_aerodrop_ffi_fn_method_ffireceivetarget_commit(`ptr`: Long,`relPath`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_aerodrop_ffi_fn_method_ffireceivetarget_commit(`ptr`: Long,`fileId`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_aerodrop_ffi_fn_method_ffireceivetarget_abort(`ptr`: Long,`relPath`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_aerodrop_ffi_fn_method_ffireceivetarget_abort(`ptr`: Long,`fileId`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_clone_ffiservice(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1018,13 +1018,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffieventlistener_on_event() and 0xFFFF) != 11018) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffireceivetarget_open() and 0xFFFF) != 49709) {
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffireceivetarget_open() and 0xFFFF) != 20903) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffireceivetarget_commit() and 0xFFFF) != 28934) {
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffireceivetarget_commit() and 0xFFFF) != 63445) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffireceivetarget_abort() and 0xFFFF) != 52840) {
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffireceivetarget_abort() and 0xFFFF) != 32644) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_device_id() and 0xFFFF) != 48677) {
@@ -1844,11 +1844,11 @@ public object FfiConverterTypeFfiEventListener: FfiConverter<FfiEventListener, L
 
 public interface FfiReceiveTarget {
     
-    fun `open`(`relPath`: kotlin.String, `size`: kotlin.ULong): kotlin.Int
+    fun `open`(`fileId`: kotlin.ULong, `relPath`: kotlin.String, `size`: kotlin.ULong): kotlin.Int
     
-    fun `commit`(`relPath`: kotlin.String)
+    fun `commit`(`fileId`: kotlin.ULong)
     
-    fun `abort`(`relPath`: kotlin.String)
+    fun `abort`(`fileId`: kotlin.ULong)
     
     companion object
 }
@@ -1960,13 +1960,14 @@ open class FfiReceiveTargetImpl: Disposable, AutoCloseable, FfiReceiveTarget
     }
 
     
-    @Throws(FfiException::class)override fun `open`(`relPath`: kotlin.String, `size`: kotlin.ULong): kotlin.Int {
+    @Throws(FfiException::class)override fun `open`(`fileId`: kotlin.ULong, `relPath`: kotlin.String, `size`: kotlin.ULong): kotlin.Int {
             return FfiConverterInt.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_aerodrop_ffi_fn_method_ffireceivetarget_open(
         it,
         
+        FfiConverterULong.lower(`fileId`),
         FfiConverterString.lower(`relPath`),
         FfiConverterULong.lower(`size`),_status)
 }
@@ -1976,27 +1977,27 @@ open class FfiReceiveTargetImpl: Disposable, AutoCloseable, FfiReceiveTarget
     
 
     
-    @Throws(FfiException::class)override fun `commit`(`relPath`: kotlin.String)
+    @Throws(FfiException::class)override fun `commit`(`fileId`: kotlin.ULong)
         = 
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_aerodrop_ffi_fn_method_ffireceivetarget_commit(
         it,
         
-        FfiConverterString.lower(`relPath`),_status)
+        FfiConverterULong.lower(`fileId`),_status)
 }
     }
     
     
 
-    override fun `abort`(`relPath`: kotlin.String)
+    override fun `abort`(`fileId`: kotlin.ULong)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_aerodrop_ffi_fn_method_ffireceivetarget_abort(
         it,
         
-        FfiConverterString.lower(`relPath`),_status)
+        FfiConverterULong.lower(`fileId`),_status)
 }
     }
     
@@ -2021,10 +2022,11 @@ open class FfiReceiveTargetImpl: Disposable, AutoCloseable, FfiReceiveTarget
 // Put the implementation in an object so we don't pollute the top-level namespace
 internal object uniffiCallbackInterfaceFfiReceiveTarget {
     internal object `open`: UniffiCallbackInterfaceFfiReceiveTargetMethod0 {
-        override fun callback(`uniffiHandle`: Long,`relPath`: RustBuffer.ByValue,`size`: Long,`uniffiOutReturn`: IntByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`fileId`: Long,`relPath`: RustBuffer.ByValue,`size`: Long,`uniffiOutReturn`: IntByReference,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeFfiReceiveTarget.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`open`(
+                    FfiConverterULong.lift(`fileId`),
                     FfiConverterString.lift(`relPath`),
                     FfiConverterULong.lift(`size`),
                 )
@@ -2039,11 +2041,11 @@ internal object uniffiCallbackInterfaceFfiReceiveTarget {
         }
     }
     internal object `commit`: UniffiCallbackInterfaceFfiReceiveTargetMethod1 {
-        override fun callback(`uniffiHandle`: Long,`relPath`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`fileId`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeFfiReceiveTarget.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`commit`(
-                    FfiConverterString.lift(`relPath`),
+                    FfiConverterULong.lift(`fileId`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -2056,11 +2058,11 @@ internal object uniffiCallbackInterfaceFfiReceiveTarget {
         }
     }
     internal object `abort`: UniffiCallbackInterfaceFfiReceiveTargetMethod2 {
-        override fun callback(`uniffiHandle`: Long,`relPath`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`fileId`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeFfiReceiveTarget.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`abort`(
-                    FfiConverterString.lift(`relPath`),
+                    FfiConverterULong.lift(`fileId`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -2740,6 +2742,12 @@ public object FfiConverterTypeFfiPeerInfo: FfiConverterRustBuffer<FfiPeerInfo> {
 
 
 
+/**
+ * One file to send by fd. Ownership contract: `send_items` takes ownership
+ * of every `fd` on entry (Kotlin `detachFd()` has already transferred it)
+ * and closes all of them on error paths after validation begins; wrapped
+ * fds are owned by the resulting sources and closed when the send finishes.
+ */
 data class FfiSendItem (
     var `name`: kotlin.String
     , 

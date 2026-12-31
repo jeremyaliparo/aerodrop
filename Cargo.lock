@@ -176,6 +176,7 @@ version = "0.1.0"
 dependencies = [
  "aerodrop-core",
  "hex",
+ "libc",
  "tempfile",
  "thiserror 2.0.28",
  "tokio",

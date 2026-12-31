@@ -1610,25 +1610,23 @@ mod tests {
     impl crate::target::ReceiveTarget for RecordingTarget {
         fn open(
             &self,
+            file_id: u64,
             rel_path: &str,
             size: u64,
         ) -> std::result::Result<Arc<dyn crate::io::BlockSink>, String> {
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("open:{rel_path}:{size}"));
-            self.inner.open(rel_path, size)
+                .push(format!("open:{file_id}:{rel_path}:{size}"));
+            self.inner.open(file_id, rel_path, size)
         }
-        fn commit(&self, rel_path: &str) -> std::result::Result<(), String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("commit:{rel_path}"));
-            self.inner.commit(rel_path)
+        fn commit(&self, file_id: u64) -> std::result::Result<(), String> {
+            self.calls.lock().unwrap().push(format!("commit:{file_id}"));
+            self.inner.commit(file_id)
         }
-        fn abort(&self, rel_path: &str) {
-            self.calls.lock().unwrap().push(format!("abort:{rel_path}"));
-            self.inner.abort(rel_path);
+        fn abort(&self, file_id: u64) {
+            self.calls.lock().unwrap().push(format!("abort:{file_id}"));
+            self.inner.abort(file_id);
         }
     }
 
@@ -1650,10 +1648,7 @@ mod tests {
             );
             assert_eq!(
                 *calls.lock().unwrap(),
-                vec![
-                    "open:hello.txt:12".to_string(),
-                    "commit:hello.txt".to_string()
-                ]
+                vec!["open:0:hello.txt:12".to_string(), "commit:0".to_string()]
             );
         })
         .await
@@ -1668,8 +1663,8 @@ mod tests {
             // Missing second block -> Done{false}; target must abort, never commit.
             raw_corrupt_or_missing(&a, false, false).await;
             let calls = calls.lock().unwrap().clone();
-            assert!(calls.contains(&"open:f.bin:8".to_string()), "{calls:?}");
-            assert!(calls.contains(&"abort:f.bin".to_string()), "{calls:?}");
+            assert!(calls.contains(&"open:0:f.bin:8".to_string()), "{calls:?}");
+            assert!(calls.contains(&"abort:0".to_string()), "{calls:?}");
             assert!(!calls.iter().any(|c| c.starts_with("commit:")), "{calls:?}");
         })
         .await
@@ -1715,6 +1710,103 @@ mod tests {
             assert!(msg.contains("invalid path"), "{msg}");
             assert!(!a.dir.path().join("evil").exists());
             assert_no_offer(&mut a.rx, Duration::from_millis(300)).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_rel_paths_land_as_unique_names() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let a = start_node("Alice", false).await;
+            let (_td, hello, _auth) = paired_client(&a, "sender").await;
+            let entries = vec![
+                Entry {
+                    rel_path: "dup.txt".into(),
+                    is_dir: false,
+                    size: 5,
+                },
+                Entry {
+                    rel_path: "dup.txt".into(),
+                    is_dir: false,
+                    size: 7,
+                },
+            ];
+            let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![
+                Some(Arc::new(MemorySource::with_pattern(5))),
+                Some(Arc::new(
+                    FileSource::open(&{
+                        let p = _td.path().join("second.bin");
+                        fs::write(&p, b"second!").unwrap();
+                        p
+                    })
+                    .unwrap(),
+                )),
+            ];
+            let out = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello,
+                entries,
+                sources,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 2,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out, SendOutcome::Sent { .. }), "{out:?}");
+            let first = fs::read(a.downloads().join("dup.txt")).unwrap();
+            let mut expect_first = vec![0u8; 5];
+            MemorySource::with_pattern(5)
+                .read_at(0, &mut expect_first)
+                .unwrap();
+            assert_eq!(first, expect_first);
+            assert_eq!(
+                fs::read(a.downloads().join("dup (1).txt")).unwrap(),
+                b"second!"
+            );
+            assert!(walk_parts(&a.downloads()).is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_failure_cleans_up_parts() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let a = start_node("Alice", false).await;
+            // A non-empty directory blocks the final name b.txt: commit rename
+            // must fail and leave no .part behind.
+            fs::create_dir_all(a.downloads().join("b.txt")).unwrap();
+            fs::write(a.downloads().join("b.txt").join("child.txt"), b"x").unwrap();
+            let (_td, hello, _auth) = paired_client(&a, "sender").await;
+            let entries = vec![Entry {
+                rel_path: "b.txt".into(),
+                is_dir: false,
+                size: 4,
+            }];
+            let sources: Vec<Option<Arc<dyn BlockSource>>> =
+                vec![Some(Arc::new(MemorySource::new(4)))];
+            let err = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello,
+                entries,
+                sources,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("receiver rejected"), "{err:#}");
+            assert!(walk_parts(a.dir.path()).is_empty(), "no .part leftovers");
+            assert!(a.downloads().join("b.txt").is_dir());
         })
         .await
         .unwrap();

@@ -358,10 +358,10 @@ pub struct DataPhaseOpts {
     pub target: Option<Arc<dyn crate::target::ReceiveTarget>>,
 }
 
-fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: &[String]) {
+fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: &[u64]) {
     if let Some(t) = target {
-        for rel in opened {
-            t.abort(rel);
+        for file_id in opened {
+            t.abort(*file_id);
         }
     }
 }
@@ -395,13 +395,13 @@ where
         )
     };
     let using_dir_target = opts.target.is_none();
-    let mut opened: Vec<String> = Vec::new();
+    let mut opened: Vec<u64> = Vec::new();
     let mut sinks: Vec<Option<Arc<dyn BlockSink>>> = Vec::with_capacity(entries.len());
     let prepare = (|| -> Result<()> {
         if !discard && using_dir_target {
             std::fs::create_dir_all(dest_root)?;
         }
-        for (e, rel) in entries.iter().zip(sanitized) {
+        for (idx, (e, rel)) in entries.iter().zip(sanitized).enumerate() {
             if e.is_dir {
                 if !discard && using_dir_target {
                     std::fs::create_dir_all(dest_root.join(rel_pathbuf(rel)))?;
@@ -411,10 +411,11 @@ where
                 sinks.push(Some(Arc::new(NullSink)));
             } else {
                 let t = target.as_ref().expect("target present when not discarding");
+                let file_id = idx as u64;
                 let sink = t
-                    .open(rel, e.size)
+                    .open(file_id, rel, e.size)
                     .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
-                opened.push(rel.clone());
+                opened.push(file_id);
                 sink.set_len(e.size)?;
                 sinks.push(Some(sink));
             }
@@ -546,9 +547,9 @@ where
 
     if !discard {
         let t = target.as_ref().expect("target present when not discarding");
-        for (i, rel) in opened.iter().enumerate() {
-            if let Err(e) = t.commit(rel) {
-                let msg = format!("commit {rel} failed: {e}");
+        for (i, file_id) in opened.iter().enumerate() {
+            if let Err(e) = t.commit(*file_id) {
+                let msg = format!("commit {file_id} failed: {e}");
                 abort_opened(&target, &opened[i..]);
                 let _ = write_message(
                     &mut wr,

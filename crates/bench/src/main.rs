@@ -1,9 +1,11 @@
 use aerodrop_core::identity::Identity;
 use aerodrop_core::io::{BlockSource, FileSource, MemorySource};
+use aerodrop_core::pairing::PairingQr;
 use aerodrop_core::protocol::Entry;
 use aerodrop_core::service::{Direction, Event, Service, ServiceConfig};
 use aerodrop_core::transfer::SendOpts;
 use aerodrop_core::transfer::DEFAULT_STREAMS;
+use aerodrop_core::trust::{TrustStore, TrustedDevice};
 use aerodrop_core::{connect_and_send, pair, HelloParams};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -22,6 +24,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Pair with a server using its QR pairing URI, then exit.
+    Pair {
+        #[arg(long)]
+        uri: String,
+        #[arg(long)]
+        identity_dir: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// In-process loopback self-test (MemorySource -> NullSink) via pairing.
     Selftest {
         #[arg(long)]
@@ -352,9 +363,45 @@ async fn send(args: SendArgs) -> Result<()> {
     }
 }
 
+async fn pair_cmd(uri: String, identity_dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
+    let qr = PairingQr::parse(&uri)?;
+    let dir = match identity_dir {
+        Some(d) => d,
+        None => ephemeral_identity("pair")?.0,
+    };
+    let identity = Identity::load_or_create(&dir)?;
+    // Ephemeral listener just to advertise a real listen port for pairing.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let listen_port = listener.local_addr()?.port();
+    let hello = HelloParams {
+        name: name.unwrap_or_else(|| "aero-bench".into()),
+        device_id: hex::encode(identity.fingerprint()),
+        auth: None,
+        server_fp: Some(identity.fingerprint()),
+        listen_port,
+    };
+    let addr = SocketAddr::new(qr.ip, qr.port);
+    let paired = pair(addr, qr.fp, qr.token, &hello).await?;
+    let store = TrustStore::load_or_empty(&dir)?;
+    store.upsert(TrustedDevice::new(
+        paired.device_id.clone(),
+        paired.name.clone(),
+        qr.fp,
+        paired.auth,
+        Some(addr),
+    ))?;
+    println!("paired={}", paired.device_id);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Pair {
+            uri,
+            identity_dir,
+            name,
+        } => pair_cmd(uri, identity_dir, name).await,
         Cmd::Selftest {
             bytes,
             streams,

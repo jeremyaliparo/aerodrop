@@ -30,8 +30,22 @@ peers are also reached via their last known address.
 
 ```
 cargo build --release -p aerodrop-bench
+cargo build --release -p aerodrop-desktop
 cargo test --workspace
 ```
+
+## Desktop app (Windows)
+
+```
+cargo run --release -p aerodrop-desktop
+```
+
+State lives in `%APPDATA%\aerodrop` (identity, `trusted.json`, `downloads/`);
+override with `--config-dir <dir>`. Listening on `0.0.0.0:47820` — allow
+AeroDrop through the Windows Firewall prompt on first run (private network).
+Pair by scanning the QR code shown in the app. Hidden flags:
+`--print-pairing-uri` (print `pairing_uri=<uri>` to stdout, keep running) and
+`--screenshot <png>` (render, capture a PNG after ~1.2 s, exit).
 
 ## Bench / usage
 
@@ -44,6 +58,7 @@ Rates are decimal MB/s (bytes/1e6/s). `serve` prints `fingerprint=`,
 target\release\aero-bench.exe selftest                     # 512 MiB, K=4 (pairs in-process)
 target\release\aero-bench.exe selftest --sweep             # 256 MiB at K=1,2,4,8
 target\release\aero-bench.exe serve --identity-dir C:\id --dest C:\inbox [--discard]
+target\release\aero-bench.exe pair --uri <aerodrop://...> --identity-dir C:\bench-id   # pair only, prints paired=<device_id>
 target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --file C:\path\file.txt
 target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --bytes 536870912 --streams 8
 ```

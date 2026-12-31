@@ -850,7 +850,8 @@ fn mdns_task(shared: Arc<Shared>) -> Result<tokio::task::JoinHandle<()>> {
             }
         });
     let instance = shared.device_id[..8.min(shared.device_id.len())].to_string();
-    let hostname = format!("{}.local.", shared.device_id);
+    // Hostname labels must stay <64 chars; the full 64-char hex device_id would panic mdns-sd.
+    let hostname = format!("{instance}.local.");
     let props: [(&str, &str); 4] = [
         ("id", &shared.device_id),
         ("n", &shared.config.name),
@@ -858,7 +859,7 @@ fn mdns_task(shared: Arc<Shared>) -> Result<tokio::task::JoinHandle<()>> {
         ("ver", "3"),
     ];
     let info = ServiceInfo::new(
-        "_aerodrop._tcp",
+        "_aerodrop._tcp.local.",
         &instance,
         &hostname,
         advertise,

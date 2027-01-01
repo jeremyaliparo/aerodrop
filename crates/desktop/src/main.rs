@@ -93,6 +93,7 @@ fn device_name() -> String {
 
 fn main() -> Result<()> {
     let opts = Opts::parse();
+    aerodrop_core::update::cleanup_old_binary_async();
     let config_dir = opts.config_dir.clone().unwrap_or_else(default_config_dir);
     let name = device_name();
     let downloads = resolve_downloads_dir(&config_dir);
@@ -167,7 +168,7 @@ fn main() -> Result<()> {
                         downloads.clone(),
                         print_pairing_uri,
                         demo_queue.clone(),
-                        prefs.theme,
+                        prefs.clone(),
                         window,
                         cx,
                     )

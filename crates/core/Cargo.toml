@@ -3,6 +3,10 @@ name = "aerodrop-core"
 version.workspace = true
 edition = "2021"
 
+[features]
+default = []
+updater = ["dep:ureq"]
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
@@ -21,6 +25,7 @@ if-addrs = "0.13"
 ring = "0.17"
 anyhow = "1"
 thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

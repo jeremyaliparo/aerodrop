@@ -4,6 +4,11 @@ use crate::state::{summarize_files, AppState, FileKind, OfferInfo, ToastKind};
 use crate::theme::{Palette, ThemeMode, UiPrefs};
 use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
+use aerodrop_core::update::{
+    apply_staged_binary, check_for_update, download_and_verify_update, now_unix_secs,
+    spawn_relaunch, UpdateCheck, UpdateError, UpdateInfo, UpdateKind, AUTO_CHECK_INTERVAL_SECS,
+    RELEASES_PAGE_URL,
+};
 use gpui::prelude::*;
 use gpui::{
     div, img, linear_color_stop, linear_gradient, px, relative, rgb, svg, uniform_list,
@@ -13,6 +18,7 @@ use gpui::{
 };
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -59,6 +65,27 @@ fn file_kind_icon(kind: FileKind) -> &'static [u8] {
     }
 }
 
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+    },
+    Available(UpdateInfo),
+    Downloading {
+        info: UpdateInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Installing {
+        version: String,
+    },
+    Error {
+        message: String,
+        release_url: String,
+    },
+}
+
 pub struct AeroApp {
     state: AppState,
     handle: Option<ServiceHandle>,
@@ -73,7 +100,9 @@ pub struct AeroApp {
     qr_image: Option<Arc<Image>>,
     qr_uri_cached: String,
     brand_image: Arc<Image>,
-    theme_mode: ThemeMode,
+    prefs: UiPrefs,
+    update_state: UpdateUiState,
+    update_modal_open: bool,
     qr_open: bool,
     rename_open: bool,
     rename_draft: String,
@@ -99,12 +128,13 @@ impl AeroApp {
         downloads: PathBuf,
         print_pairing_uri: bool,
         demo_queue: Vec<PathBuf>,
-        theme_mode: ThemeMode,
+        prefs: UiPrefs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = AppState::new();
-        if !demo_queue.is_empty() {
+        let has_demo_queue = !demo_queue.is_empty();
+        if has_demo_queue {
             state.add_paths(demo_queue);
         }
 
@@ -197,6 +227,38 @@ impl AeroApp {
         })
         .detach();
 
+        // Throttled background update check (silent on error for offline/LAN-only setups).
+        if prefs.auto_check_updates && !has_demo_queue {
+            let elapsed = now_unix_secs().saturating_sub(prefs.last_update_check_secs);
+            if elapsed >= AUTO_CHECK_INTERVAL_SECS {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            check_for_update(UpdateKind::Desktop, env!("CARGO_PKG_VERSION"))
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(UpdateCheck::Available(info)) => {
+                                this.prefs.last_update_check_secs = now_unix_secs();
+                                this.prefs.save(&this.config_dir);
+                                this.update_state = UpdateUiState::Available(info);
+                                cx.notify();
+                            }
+                            Ok(UpdateCheck::UpToDate { .. }) => {
+                                this.prefs.last_update_check_secs = now_unix_secs();
+                                this.prefs.save(&this.config_dir);
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+
         let default_device_name = device_name.clone();
         Self {
             state,
@@ -212,7 +274,9 @@ impl AeroApp {
             qr_image: None,
             qr_uri_cached: String::new(),
             brand_image,
-            theme_mode,
+            prefs,
+            update_state: UpdateUiState::Idle,
+            update_modal_open: false,
             qr_open: false,
             rename_open: false,
             rename_draft: String::new(),
@@ -229,17 +293,254 @@ impl AeroApp {
     }
 
     fn palette(&self, window: &Window) -> Palette {
-        Palette::for_mode(self.theme_mode, window.appearance())
+        Palette::for_mode(self.prefs.theme, window.appearance())
     }
 
     fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.next();
-        UiPrefs {
-            theme: self.theme_mode,
-        }
-        .save(&self.config_dir);
-        cx.set_window_appearance(self.theme_mode.window_appearance_override());
+        self.prefs.theme = self.prefs.theme.next();
+        self.prefs.save(&self.config_dir);
+        cx.set_window_appearance(self.prefs.theme.window_appearance_override());
         cx.notify();
+    }
+
+    fn has_active_transfer(&self) -> bool {
+        self.state.transfers.iter().any(|t| t.finished.is_none())
+    }
+
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.prefs.auto_check_updates = !self.prefs.auto_check_updates;
+        self.prefs.save(&self.config_dir);
+        cx.notify();
+    }
+
+    fn check_for_updates_manual(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    check_for_update(UpdateKind::Desktop, env!("CARGO_PKG_VERSION"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(UpdateCheck::Available(info)) => {
+                        this.prefs.last_update_check_secs = now_unix_secs();
+                        this.prefs.save(&this.config_dir);
+                        this.update_state = UpdateUiState::Available(info);
+                    }
+                    Ok(UpdateCheck::UpToDate { latest, .. }) => {
+                        this.prefs.last_update_check_secs = now_unix_secs();
+                        this.prefs.save(&this.config_dir);
+                        this.update_state = UpdateUiState::UpToDate {
+                            latest: latest.to_string(),
+                        };
+                    }
+                    Err(e) => {
+                        this.update_state = UpdateUiState::Error {
+                            message: e.to_string(),
+                            release_url: RELEASES_PAGE_URL.to_string(),
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
+        if self.has_active_transfer() {
+            self.show_toast(
+                "Wait for active transfers to finish before updating",
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+
+        let initial_total = info.asset_size;
+        self.update_state = UpdateUiState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: initial_total,
+        };
+        cx.notify();
+
+        let downloaded_ctr = Arc::new(AtomicU64::new(0));
+        let total_ctr = Arc::new(AtomicU64::new(initial_total));
+        let done_flag = Arc::new(AtomicBool::new(false));
+
+        // Mirror atomic download progress into the modal every 150 ms.
+        {
+            let downloaded_tick = downloaded_ctr.clone();
+            let total_tick = total_ctr.clone();
+            let done_tick = done_flag.clone();
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                if done_tick.load(Ordering::Acquire) {
+                    break;
+                }
+                let d = downloaded_tick.load(Ordering::Relaxed);
+                let t = total_tick.load(Ordering::Relaxed);
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if let UpdateUiState::Downloading {
+                            downloaded, total, ..
+                        } = &mut this.update_state
+                        {
+                            *downloaded = d;
+                            *total = t;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            })
+            .detach();
+        }
+
+        let info_for_dl = info.clone();
+        let downloaded_bg = downloaded_ctr.clone();
+        let total_bg = total_ctr.clone();
+        let done_bg = done_flag.clone();
+        cx.spawn(async move |this, cx| {
+            let dl_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = download_and_verify_update(&info_for_dl, |d, t| {
+                        downloaded_bg.store(d, Ordering::Relaxed);
+                        if t > 0 {
+                            total_bg.store(t, Ordering::Relaxed);
+                        }
+                    });
+                    done_bg.store(true, Ordering::Release);
+                    res
+                })
+                .await;
+
+            let staged = match dl_res {
+                Ok(s) => s,
+                Err(e) => {
+                    let release_url = match &e {
+                        UpdateError::NotWritable { release_url, .. } => release_url.clone(),
+                        _ => info.release_url.clone(),
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.update_state = UpdateUiState::Error {
+                            message: e.to_string(),
+                            release_url,
+                        };
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            // Abort before touching disk if a transfer started during the download.
+            let busy = this
+                .update(cx, |this, cx| {
+                    if this.has_active_transfer() {
+                        this.update_state = UpdateUiState::Available(info.clone());
+                        this.show_toast(
+                            "Wait for active transfers to finish before updating",
+                            ToastKind::Warning,
+                            cx,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(true);
+            if busy {
+                let _ = std::fs::remove_file(&staged.staged_path);
+                return;
+            }
+
+            // Swap the executable BEFORE shutting down the service so a failed swap
+            // leaves the running application and LAN service intact.
+            let swap_res = cx
+                .background_executor()
+                .spawn(async move { apply_staged_binary(&staged) })
+                .await;
+
+            let installed = match swap_res {
+                Ok(ok) => ok,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update_state = UpdateUiState::Error {
+                            message: format!("Failed to replace executable: {e}"),
+                            release_url: info.release_url.clone(),
+                        };
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let handle_to_stop = this
+                .update(cx, |this, cx| {
+                    this.update_state = UpdateUiState::Installing {
+                        version: installed.version.to_string(),
+                    };
+                    cx.notify();
+                    let h = this.handle.take();
+                    if let Ok(mut slot) = this.handle_slot.lock() {
+                        *slot = None;
+                    }
+                    h
+                })
+                .ok()
+                .flatten();
+
+            let exe_path = installed.exe_path.clone();
+            let relaunch_res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(h) = handle_to_stop {
+                        h.shutdown_and_wait(Duration::from_secs(2));
+                    }
+                    spawn_relaunch(&exe_path)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match relaunch_res {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    this.update_state = UpdateUiState::Error {
+                        message: format!(
+                            "Updated to v{}, but could not relaunch automatically ({e}). Please restart aerodrop.",
+                            installed.version
+                        ),
+                        release_url: info.release_url.clone(),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -568,6 +869,14 @@ impl AeroApp {
             "escape" => {
                 if self.state.offer.is_some() {
                     self.respond_offer(false, cx);
+                } else if self.update_modal_open {
+                    if !matches!(
+                        self.update_state,
+                        UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+                    ) {
+                        self.update_modal_open = false;
+                        cx.notify();
+                    }
                 } else if self.qr_open {
                     self.qr_open = false;
                     cx.notify();
@@ -848,6 +1157,11 @@ impl Render for AeroApp {
             root = root.child(self.rename_modal(pal, cx));
         }
 
+        // App updater modal overlay.
+        if self.update_modal_open {
+            root = root.child(self.update_modal(pal, cx));
+        }
+
         // Incoming transfer offer modal overlay with live 60 s countdown ring.
         if let Some(offer) = self.state.offer.clone() {
             root = root.child(self.offer_modal(offer, pal, cx));
@@ -859,7 +1173,7 @@ impl Render for AeroApp {
 
 impl AeroApp {
     fn titlebar(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let theme_icon = match self.theme_mode {
+        let theme_icon = match self.prefs.theme {
             ThemeMode::System => icons::ICON_MONITOR,
             ThemeMode::Dark => icons::ICON_MOON,
             ThemeMode::Light => icons::ICON_SUN,
@@ -869,8 +1183,12 @@ impl AeroApp {
             None => "Starting…".to_string(),
         };
         let downloads_path = self.downloads.clone();
+        let available_version = match &self.update_state {
+            UpdateUiState::Available(info) => Some(info.version.to_string()),
+            _ => None,
+        };
 
-        div()
+        let mut bar = div()
             .h(px(44.))
             .flex_none()
             .pl_4()
@@ -880,7 +1198,7 @@ impl AeroApp {
             .flex_row()
             .items_center()
             .gap_2()
-            // Brand cluster (draggable area too)
+            // Brand cluster (draggable area)
             .child(
                 div()
                     .window_control_area(WindowControlArea::Drag)
@@ -895,164 +1213,207 @@ impl AeroApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
                             .child("aerodrop"),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(pal.bg_subtle)
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .text_xs()
-                            .text_color(pal.text_muted)
-                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                    )
-                    .child(
-                        div()
-                            .ml_1()
-                            .px_2p5()
-                            .py(px(3.))
-                            .rounded_full()
-                            .bg(if self.state.listening.is_some() {
-                                pal.status_online_soft
-                            } else {
-                                pal.bg_subtle
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(if self.state.listening.is_some() {
-                                        pal.status_online
-                                    } else {
-                                        pal.status_warning
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if self.state.listening.is_some() {
-                                        pal.status_online
-                                    } else {
-                                        pal.text_muted
-                                    })
-                                    .child(status_label),
-                            ),
                     ),
             )
-            // Flexible native drag region
+            // Clickable version pill kept outside the drag region so clicks register.
             .child(
                 div()
-                    .window_control_area(WindowControlArea::Drag)
-                    .flex_1()
-                    .h_full(),
-            )
-            // Action pills
-            .child(
-                secondary_btn("tb-pair", pal)
-                    .px_2p5()
-                    .py(px(4.))
+                    .id("tb-version")
+                    .cursor_pointer()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(pal.bg_subtle)
+                    .border_1()
+                    .border_color(pal.border_subtle)
+                    .hover(move |s| s.border_color(pal.border_strong).bg(pal.bg_hover))
                     .text_xs()
-                    .child(svg().data(icons::ICON_QR).size(px(13.)).text_color(pal.text_primary))
-                    .child("Pair")
+                    .text_color(pal.text_muted)
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.qr_open = !this.qr_open;
-                        if this.qr_open {
-                            if let Some(h) = &this.handle {
-                                this.state.qr = Some(h.pairing_qr());
-                            }
-                        }
+                        this.update_modal_open = true;
                         cx.notify();
                     })),
-            )
-            .child(
-                secondary_btn("tb-theme", pal)
-                    .px_2()
-                    .py(px(4.))
-                    .text_xs()
-                    .child(svg().data(theme_icon).size(px(13.)).text_color(pal.text_primary))
-                    .child(self.theme_mode.label())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cycle_theme(cx);
-                    })),
-            )
-            .child(
-                secondary_btn("tb-downloads", pal)
-                    .px_2p5()
-                    .py(px(4.))
-                    .text_xs()
-                    .child(svg().data(icons::ICON_FOLDER).size(px(13.)).text_color(pal.text_primary))
-                    .child("Downloads")
-                    .on_click(cx.listener(move |_, _, _, _| {
-                        open_folder(&downloads_path);
-                    })),
-            )
-            // Native-feeling Windows 11 caption controls (Min / Max / Close with Snap Layouts)
-            .child(
+            );
+
+        if let Some(ver) = available_version {
+            bar = bar.child(
                 div()
+                    .id("tb-update-pill")
+                    .cursor_pointer()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent_primary)
+                    .hover(move |s| s.bg(pal.accent_hover))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h_full()
-                    .ml_1()
+                    .gap_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_cyan)
                     .child(
-                        div()
-                            .id("win-min")
-                            .window_control_area(WindowControlArea::Min)
-                            .w(px(42.))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(pal.bg_hover))
-                            .child(
-                                svg()
-                                    .data(icons::ICON_MINIMIZE)
-                                    .size(px(12.))
-                                    .text_color(pal.text_secondary),
-                            ),
+                        svg()
+                            .data(icons::ICON_DOWNLOAD)
+                            .size(px(11.))
+                            .text_color(pal.accent_cyan),
                     )
-                    .child(
-                        div()
-                            .id("win-max")
-                            .window_control_area(WindowControlArea::Max)
-                            .w(px(42.))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(pal.bg_hover))
-                            .child(
-                                svg()
-                                    .data(icons::ICON_MAXIMIZE)
-                                    .size(px(11.))
-                                    .text_color(pal.text_secondary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("win-close")
-                            .window_control_area(WindowControlArea::Close)
-                            .w(px(44.))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(rgb(0xE81123)))
-                            .child(
-                                svg()
-                                    .data(icons::ICON_CLOSE)
-                                    .size(px(12.))
-                                    .text_color(pal.text_secondary),
-                            ),
-                    ),
-            )
+                    .child(format!("Update v{ver}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_modal_open = true;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        bar.child(
+            div()
+                .window_control_area(WindowControlArea::Drag)
+                .ml_1()
+                .px_2p5()
+                .py(px(3.))
+                .rounded_full()
+                .bg(if self.state.listening.is_some() {
+                    pal.status_online_soft
+                } else {
+                    pal.bg_subtle
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(if self.state.listening.is_some() {
+                            pal.status_online
+                        } else {
+                            pal.status_warning
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if self.state.listening.is_some() {
+                            pal.status_online
+                        } else {
+                            pal.text_muted
+                        })
+                        .child(status_label),
+                ),
+        )
+        // Flexible native drag region
+        .child(
+            div()
+                .window_control_area(WindowControlArea::Drag)
+                .flex_1()
+                .h_full(),
+        )
+        // Action pills
+        .child(
+            secondary_btn("tb-pair", pal)
+                .px_2p5()
+                .py(px(4.))
+                .text_xs()
+                .child(svg().data(icons::ICON_QR).size(px(13.)).text_color(pal.text_primary))
+                .child("Pair")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.qr_open = !this.qr_open;
+                    if this.qr_open {
+                        if let Some(h) = &this.handle {
+                            this.state.qr = Some(h.pairing_qr());
+                        }
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(
+            secondary_btn("tb-theme", pal)
+                .px_2()
+                .py(px(4.))
+                .text_xs()
+                .child(svg().data(theme_icon).size(px(13.)).text_color(pal.text_primary))
+                .child(self.prefs.theme.label())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cycle_theme(cx);
+                })),
+        )
+        .child(
+            secondary_btn("tb-downloads", pal)
+                .px_2p5()
+                .py(px(4.))
+                .text_xs()
+                .child(svg().data(icons::ICON_FOLDER).size(px(13.)).text_color(pal.text_primary))
+                .child("Downloads")
+                .on_click(cx.listener(move |_, _, _, _| {
+                    open_folder(&downloads_path);
+                })),
+        )
+        // Native-feeling Windows 11 caption controls (Min / Max / Close with Snap Layouts)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h_full()
+                .ml_1()
+                .child(
+                    div()
+                        .id("win-min")
+                        .window_control_area(WindowControlArea::Min)
+                        .w(px(42.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(pal.bg_hover))
+                        .child(
+                            svg()
+                                .data(icons::ICON_MINIMIZE)
+                                .size(px(12.))
+                                .text_color(pal.text_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("win-max")
+                        .window_control_area(WindowControlArea::Max)
+                        .w(px(42.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(pal.bg_hover))
+                        .child(
+                            svg()
+                                .data(icons::ICON_MAXIMIZE)
+                                .size(px(11.))
+                                .text_color(pal.text_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("win-close")
+                        .window_control_area(WindowControlArea::Close)
+                        .w(px(44.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(0xE81123)))
+                        .child(
+                            svg()
+                                .data(icons::ICON_CLOSE)
+                                .size(px(12.))
+                                .text_color(pal.text_secondary),
+                        ),
+                ),
+        )
     }
 
     fn send_card(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -2558,6 +2919,359 @@ impl AeroApp {
             )
     }
 
+    fn update_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let active_transfer = self.has_active_transfer();
+        let auto_on = self.prefs.auto_check_updates;
+        let busy_updating = matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+        );
+
+        let mut body = div().flex().flex_col().gap_3();
+
+        // Header
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child("Software updates"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_muted)
+                                .child(format!(
+                                    "Current version: v{}",
+                                    env!("CARGO_PKG_VERSION")
+                                )),
+                        ),
+                ),
+        );
+
+        // Auto-check toggle
+        body = body.child(
+            div()
+                .id("update-auto-toggle")
+                .cursor_pointer()
+                .rounded_xl()
+                .border_1()
+                .border_color(pal.border_subtle)
+                .bg(pal.bg_subtle)
+                .hover(move |s| s.border_color(pal.border_strong))
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .child("Auto-check for updates on startup"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_muted)
+                                .child("Turn off for strictly LAN-only use."),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(if auto_on {
+                            pal.status_online_soft
+                        } else {
+                            pal.track
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if auto_on {
+                            pal.status_online
+                        } else {
+                            pal.text_muted
+                        })
+                        .child(if auto_on { "On" } else { "Off" }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_auto_check_updates(cx);
+                })),
+        );
+
+        // Status section + action buttons
+        let mut release_link = RELEASES_PAGE_URL.to_string();
+        let mut primary_action = None;
+        let mut show_check_btn = false;
+
+        match &self.update_state {
+            UpdateUiState::Idle => {
+                show_check_btn = true;
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .child("Checks GitHub Releases over HTTPS and verifies SHA-256 checksums before replacing this binary."),
+                );
+            }
+            UpdateUiState::Checking => {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.text_secondary)
+                        .child("Checking GitHub Releases for a newer version…"),
+                );
+            }
+            UpdateUiState::UpToDate { latest } => {
+                show_check_btn = true;
+                body = body.child(
+                    div()
+                        .rounded_xl()
+                        .bg(pal.status_online_soft)
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(pal.status_online)
+                        .child(format!("You are up to date (latest: v{latest}).")),
+                );
+            }
+            UpdateUiState::Available(info) => {
+                release_link = info.release_url.clone();
+                let notes = if info.notes.is_empty() {
+                    "No release notes provided.".to_string()
+                } else {
+                    info.notes.clone()
+                };
+                body = body
+                    .child(
+                        div()
+                            .rounded_xl()
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent_primary)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_cyan)
+                                    .child(format!("Update available: v{}", info.version)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .child(format!(
+                                        "{} ({})",
+                                        info.asset_name,
+                                        fmt_bytes(info.asset_size)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("update-notes-scroll")
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .p_3()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(notes),
+                    );
+                if active_transfer {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.status_warning)
+                            .child("Wait for active transfers to finish before installing."),
+                    );
+                } else {
+                    let info_clone = info.clone();
+                    primary_action = Some(
+                        primary_btn("update-install-btn", pal)
+                            .px_3p5()
+                            .py(px(5.))
+                            .text_xs()
+                            .child("Update & Restart")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_update(info_clone.clone(), cx);
+                            })),
+                    );
+                }
+            }
+            UpdateUiState::Downloading {
+                info,
+                downloaded,
+                total,
+            } => {
+                release_link = info.release_url.clone();
+                let frac = if *total > 0 {
+                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let label = if *total > 0 {
+                    format!(
+                        "Downloading v{}… {} / {} ({:.0}%)",
+                        info.version,
+                        fmt_bytes(*downloaded),
+                        fmt_bytes(*total),
+                        frac * 100.0
+                    )
+                } else {
+                    format!("Downloading v{}… {}", info.version, fmt_bytes(*downloaded))
+                };
+                body = body
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_primary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(pal.track)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded_full()
+                                    .bg(pal.accent_primary),
+                            ),
+                    );
+            }
+            UpdateUiState::Installing { version } => {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.status_online)
+                        .child(format!("Verified v{version}. Restarting aerodrop…")),
+                );
+            }
+            UpdateUiState::Error {
+                message,
+                release_url,
+            } => {
+                release_link = release_url.clone();
+                show_check_btn = true;
+                body = body.child(
+                    div()
+                        .rounded_xl()
+                        .bg(pal.status_danger_soft)
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(pal.status_danger)
+                        .child(message.clone()),
+                );
+            }
+        }
+
+        // Footer buttons
+        let mut right_actions = div().flex().flex_row().gap_2();
+        if !busy_updating {
+            right_actions = right_actions.child(
+                secondary_btn("update-close-btn", pal)
+                    .px_3()
+                    .py(px(5.))
+                    .text_xs()
+                    .child("Close")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_modal_open = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        if show_check_btn {
+            right_actions = right_actions.child(
+                primary_btn("update-check-btn", pal)
+                    .px_3p5()
+                    .py(px(5.))
+                    .text_xs()
+                    .child("Check now")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.check_for_updates_manual(cx);
+                    })),
+            );
+        } else if let Some(btn) = primary_action {
+            right_actions = right_actions.child(btn);
+        }
+
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    secondary_btn("update-open-releases", pal)
+                        .px_2p5()
+                        .py(px(5.))
+                        .text_xs()
+                        .child("Open Releases")
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            open_url(&release_link);
+                        })),
+                )
+                .child(right_actions),
+        );
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(440.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .shadow_lg()
+                    .child(body),
+            )
+    }
+
     fn offer_modal(&self, offer: OfferInfo, pal: Palette, cx: &mut Context<Self>) -> Div {
         let now = Instant::now();
         let rem_secs = offer.remaining_secs(now);
@@ -2773,5 +3487,21 @@ fn open_folder(path: &PathBuf) {
     #[cfg(not(windows))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn open_url(url: &str) {
+    if !url.starts_with("https://github.com/") {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }

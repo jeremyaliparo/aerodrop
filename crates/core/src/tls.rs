@@ -70,13 +70,13 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     }
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
 pub fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>> {
-    let mut cfg = ServerConfig::builder_with_provider(provider())
+    let mut cfg = ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(
@@ -88,7 +88,7 @@ pub fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>> {
 }
 
 pub fn client_config(pinned_fp: [u8; 32]) -> Result<Arc<ClientConfig>> {
-    let prov = provider();
+    let prov = crypto_provider();
     let verifier = PinnedVerifier {
         pinned: pinned_fp,
         provider: prov.clone(),

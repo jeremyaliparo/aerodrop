@@ -45,9 +45,28 @@ impl ThemeMode {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_auto_check_updates() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPrefs {
+    #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_secs: u64,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            auto_check_updates: true,
+            last_update_check_secs: 0,
+        }
+    }
 }
 
 impl UiPrefs {
@@ -198,8 +217,20 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let prefs = UiPrefs {
             theme: ThemeMode::Dark,
+            auto_check_updates: false,
+            last_update_check_secs: 1_700_000_000,
         };
         prefs.save(td.path());
-        assert_eq!(UiPrefs::load(td.path()).theme, ThemeMode::Dark);
+        let loaded = UiPrefs::load(td.path());
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.last_update_check_secs, 1_700_000_000);
+
+        // Legacy prefs file without updater fields defaults auto_check_updates to true.
+        std::fs::write(UiPrefs::path(td.path()), r#"{"theme":"light"}"#).unwrap();
+        let legacy = UiPrefs::load(td.path());
+        assert_eq!(legacy.theme, ThemeMode::Light);
+        assert!(legacy.auto_check_updates);
+        assert_eq!(legacy.last_update_check_secs, 0);
     }
 }

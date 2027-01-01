@@ -6,6 +6,10 @@ use aerodrop_core::service::{Direction, Event, Service, ServiceConfig};
 use aerodrop_core::transfer::SendOpts;
 use aerodrop_core::transfer::DEFAULT_STREAMS;
 use aerodrop_core::trust::{TrustStore, TrustedDevice};
+use aerodrop_core::update::{
+    apply_staged_binary, check_for_update, cleanup_old_binary, download_and_verify_update,
+    UpdateCheck, UpdateKind,
+};
 use aerodrop_core::{connect_and_send, pair, HelloParams};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -92,6 +96,12 @@ enum Cmd {
         streams: u64,
         #[arg(long, default_value_t = 1024)]
         block_kib: u32,
+    },
+    /// Check for or install an update from GitHub Releases.
+    Update {
+        /// Only check if a newer release is available without downloading it.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -487,9 +497,56 @@ async fn pair_cmd(uri: String, identity_dir: Option<PathBuf>, name: Option<Strin
     Ok(())
 }
 
+async fn update_cmd(check_only: bool) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    let check = tokio::task::spawn_blocking(move || check_for_update(UpdateKind::Bench, current))
+        .await
+        .context("update check task failed")??;
+    match check {
+        UpdateCheck::UpToDate { current, latest } => {
+            println!("aero-bench v{current} is already up to date (latest: v{latest}).");
+            Ok(())
+        }
+        UpdateCheck::Available(info) => {
+            println!(
+                "Update available: v{current} -> v{} ({}, {} bytes)",
+                info.version, info.asset_name, info.asset_size
+            );
+            if check_only {
+                println!("Run 'aero-bench update' to download and install.");
+                return Ok(());
+            }
+            let installed = tokio::task::spawn_blocking(move || {
+                let mut last_pct: Option<u64> = None;
+                let staged = download_and_verify_update(&info, |done, total| {
+                    if total > 0 {
+                        let pct = (done.saturating_mul(100) / total).min(100);
+                        if last_pct != Some(pct) && (pct == 100 || pct % 10 == 0) {
+                            eprintln!("Downloading... {pct}% ({done}/{total} bytes)");
+                            last_pct = Some(pct);
+                        }
+                    }
+                })?;
+                apply_staged_binary(&staged)
+            })
+            .await
+            .context("update install task failed")??;
+            println!(
+                "Updated aero-bench to v{} (sha256: {}) at {}",
+                installed.version,
+                installed.sha256_hex,
+                installed.exe_path.display()
+            );
+            Ok(())
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    cleanup_old_binary();
     match Cli::parse().cmd {
+        Cmd::Update { check } => update_cmd(check).await,
         Cmd::Pair {
             uri,
             identity_dir,

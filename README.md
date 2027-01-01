@@ -20,6 +20,7 @@
 - **Security & integrity:** Enforces **TLS 1.3** (`rustls` + `ring`) with per-device self-signed certificates, **QR-code pairing** with SHA-256 fingerprint pinning and token rotation, **per-block BLAKE3** verification before committing files, cross-platform path sanitization, and never-overwrite naming (`file (1).ext`).
 - **Native clients, shared Rust core:** A single `aerodrop-core` engine powers a GPU-accelerated **Windows & Linux** desktop app (GPUI) and a native **Android** Jetpack Compose app bridged via UniFFI 0.33.
 - **LAN-first workflow:** Zero-config **mDNS discovery** (`_aerodrop._tcp`) with last-known-address fallback, on-demand device refresh with TLS-pinned reachability checks, drag-and-drop / clipboard paste / folder transfers on desktop, **Android Share Sheet** sending and foreground transfer notifications, per-device auto-accept, custom device names, light/dark themes, and clean cancellation with no leftover partial files.
+- **Built-in updates:** Desktop (Windows and Linux) and Android check GitHub Releases in the background over HTTPS (throttled to every 12 hours, with an opt-out toggle for strictly LAN-only use), verify every download against `SHA256SUMS-vX.Y.Z.txt`, and prompt before installing without interrupting active transfers. `aero-bench` supports manual updates via `aero-bench update` (`--check` to check only).
 
 ## Quick Start
 
@@ -116,6 +117,10 @@ aero-bench serve --identity-dir ./id --dest ./inbox
 # Pair once and send files as a trusted device
 aero-bench pair --uri "aerodrop://..." --identity-dir ./bench-id
 aero-bench send --as ./bench-id --file ./path/to/file
+
+# Check for or install an update from GitHub Releases
+aero-bench update --check
+aero-bench update
 ```
 
 ## Releases
@@ -131,4 +136,4 @@ Release builds ([`.github/workflows/release.yml`](.github/workflows/release.yml)
 
 - **Build speed & size optimizations:** Published releases default to `--profile dist` (thin LTO, 1 CGU; uncheck `use_dist_profile` on `workflow_dispatch` for faster `--release`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
 - **Custom runners:** Set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (or pass them via `workflow_dispatch`) without editing the workflow YAML.
-- **Android release signing:** Set optional repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (falls back to debug signing when unset).
+- **Android release signing:** Set optional repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (falls back to debug signing when unset). A persistent keystore is required for Android in-place auto-updates across releases.

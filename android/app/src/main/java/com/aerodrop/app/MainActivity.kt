@@ -5,10 +5,12 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -51,6 +53,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -87,6 +90,7 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.delay
+import java.io.File
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -164,6 +168,34 @@ fun MainScreen(controller: AerodropController) {
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
     var forgetCandidate by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    var showUnknownSourcesDialog by remember { mutableStateOf(false) }
+    var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastAutoLaunchedApkPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val currentVersion = remember(context) { appVersionName(context) }
+
+    val tryLaunchInstaller: (String) -> Unit = { apkPath ->
+        when (val res = AppUpdater.launchApkInstaller(context, File(apkPath))) {
+            InstallLaunchResult.Launched -> Unit
+            InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                pendingInstallApkPath = apkPath
+                showUnknownSourcesDialog = true
+            }
+            is InstallLaunchResult.Failed -> context.toast(res.message)
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apkPath = pendingInstallApkPath
+        if (apkPath != null &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls())
+        ) {
+            pendingInstallApkPath = null
+            tryLaunchInstaller(apkPath)
+        }
+    }
 
     val pickFiles = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -194,6 +226,18 @@ fun MainScreen(controller: AerodropController) {
             != PackageManager.PERMISSION_GRANTED
         ) {
             storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        controller.maybeAutoCheckForUpdates(currentVersion)
+    }
+
+    LaunchedEffect(state.updateState) {
+        val ready = state.updateState as? UpdateUiState.ReadyToInstall ?: return@LaunchedEffect
+        if (lastAutoLaunchedApkPath != ready.apkPath) {
+            lastAutoLaunchedApkPath = ready.apkPath
+            tryLaunchInstaller(ready.apkPath)
         }
     }
 
@@ -258,13 +302,19 @@ fun MainScreen(controller: AerodropController) {
                             fontWeight = FontWeight.SemiBold,
                         )
                         Surface(
-                            color = pal.subtle,
+                            color = if (state.updateState is UpdateUiState.Available) pal.accentSoft else pal.subtle,
                             shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(1.dp, pal.borderSubtle),
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.updateState is UpdateUiState.Available) pal.accent else pal.borderSubtle,
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { showUpdateSheet = true },
                         ) {
                             Text(
-                                "v${appVersionName(context)}",
-                                color = pal.textMuted,
+                                "v$currentVersion",
+                                color = if (state.updateState is UpdateUiState.Available) pal.cyan else pal.textMuted,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
@@ -335,6 +385,106 @@ fun MainScreen(controller: AerodropController) {
                     QrGlyph(color = Color.White, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            // Non-intrusive update banner when an update is available, downloading, or ready.
+            AnimatedVisibility(
+                visible = state.updateState is UpdateUiState.Available ||
+                    state.updateState is UpdateUiState.Downloading ||
+                    state.updateState is UpdateUiState.ReadyToInstall,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = pal.accentSoft,
+                    border = BorderStroke(1.dp, pal.accent.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showUpdateSheet = true },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            when (val upd = state.updateState) {
+                                is UpdateUiState.Available -> {
+                                    Text(
+                                        "Update available: v${upd.info.versionLabel}",
+                                        color = pal.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        "Tap to review notes and install (${fmtBytes(upd.info.assetSize.coerceAtLeast(0L).toULong())})",
+                                        color = pal.textSecondary,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                is UpdateUiState.Downloading -> {
+                                    val frac = if (upd.totalBytes > 0L) {
+                                        (upd.downloadedBytes.toFloat() / upd.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                    Text(
+                                        "Downloading v${upd.info.versionLabel} (${(frac * 100f).toInt()}%)",
+                                        color = pal.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                        color = pal.accent,
+                                        trackColor = pal.track,
+                                    )
+                                }
+                                is UpdateUiState.ReadyToInstall -> {
+                                    Text(
+                                        "v${upd.info.versionLabel} verified and ready",
+                                        color = pal.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        "Tap Install to open the Android package installer.",
+                                        color = pal.textSecondary,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                else -> Unit
+                            }
+                        }
+                        when (val upd = state.updateState) {
+                            is UpdateUiState.Available -> {
+                                Button(
+                                    onClick = { showUpdateSheet = true },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Review", fontSize = 12.sp)
+                                }
+                            }
+                            is UpdateUiState.ReadyToInstall -> {
+                                Button(
+                                    onClick = { tryLaunchInstaller(upd.apkPath) },
+                                    enabled = activeTransfers.isEmpty(),
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Install", fontSize = 12.sp)
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
                 }
             }
 
@@ -754,6 +904,269 @@ fun MainScreen(controller: AerodropController) {
         }
     }
 
+    // Software Updates Bottom Sheet
+    if (showUpdateSheet) {
+        val upd = state.updateState
+        val isBusy = upd is UpdateUiState.Checking || upd is UpdateUiState.Downloading
+        val releaseUrl = when (upd) {
+            is UpdateUiState.Available -> upd.info.releaseUrl
+            is UpdateUiState.Downloading -> upd.info.releaseUrl
+            is UpdateUiState.ReadyToInstall -> upd.info.releaseUrl
+            is UpdateUiState.Error -> upd.releaseUrl
+            else -> AppUpdater.RELEASES_PAGE_URL
+        }
+        ModalBottomSheet(
+            onDismissRequest = { if (upd !is UpdateUiState.Downloading) showUpdateSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.elevated,
+            contentColor = pal.textPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Software updates",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = pal.textPrimary,
+                )
+                Text(
+                    "Current version: v$currentVersion",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = pal.textMuted,
+                )
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                "Auto-check for updates",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                "Turn off for strictly LAN-only use.",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                        Switch(
+                            checked = state.autoCheckUpdates,
+                            onCheckedChange = { controller.setAutoCheckUpdates(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = pal.accent,
+                                uncheckedTrackColor = pal.track,
+                            ),
+                        )
+                    }
+                }
+
+                when (upd) {
+                    UpdateUiState.Idle -> {
+                        Text(
+                            "Checks GitHub Releases over HTTPS and verifies SHA-256 checksums before installing.",
+                            fontSize = 12.sp,
+                            color = pal.textSecondary,
+                        )
+                    }
+                    UpdateUiState.Checking -> {
+                        Text(
+                            "Checking GitHub Releases…",
+                            fontSize = 12.sp,
+                            color = pal.textSecondary,
+                        )
+                    }
+                    is UpdateUiState.UpToDate -> {
+                        Text(
+                            "You are up to date (latest: v${upd.latestVersion}).",
+                            fontSize = 12.sp,
+                            color = pal.online,
+                        )
+                    }
+                    is UpdateUiState.Available -> {
+                        Surface(
+                            color = pal.subtle,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, pal.borderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    "v${upd.info.versionLabel} · ${upd.info.assetName} (${fmtBytes(upd.info.assetSize.coerceAtLeast(0L).toULong())})",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = pal.cyan,
+                                )
+                                Text(
+                                    upd.info.notes.ifBlank { "No release notes provided." },
+                                    fontSize = 12.sp,
+                                    color = pal.textSecondary,
+                                    maxLines = 8,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (activeTransfers.isNotEmpty()) {
+                            Text(
+                                "Wait for active transfers to finish before installing.",
+                                fontSize = 11.sp,
+                                color = pal.warning,
+                            )
+                        }
+                    }
+                    is UpdateUiState.Downloading -> {
+                        val frac = if (upd.totalBytes > 0L) {
+                            (upd.downloadedBytes.toFloat() / upd.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        Text(
+                            "Downloading v${upd.info.versionLabel}… ${fmtBytes(upd.downloadedBytes.coerceAtLeast(0L).toULong())} / ${fmtBytes(upd.totalBytes.coerceAtLeast(0L).toULong())} (${(frac * 100f).toInt()}%)",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = pal.textPrimary,
+                        )
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            color = pal.accent,
+                            trackColor = pal.track,
+                        )
+                    }
+                    is UpdateUiState.ReadyToInstall -> {
+                        Text(
+                            "Verified v${upd.info.versionLabel} APK is ready to install.",
+                            fontSize = 12.sp,
+                            color = pal.online,
+                        )
+                        if (activeTransfers.isNotEmpty()) {
+                            Text(
+                                "Wait for active transfers to finish before installing.",
+                                fontSize = 11.sp,
+                                color = pal.warning,
+                            )
+                        }
+                    }
+                    is UpdateUiState.Error -> {
+                        Text(
+                            upd.message,
+                            fontSize = 12.sp,
+                            color = pal.danger,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { openGitHubReleasePage(context, releaseUrl) },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, pal.borderStrong),
+                    ) {
+                        Text("Releases", color = pal.textPrimary)
+                    }
+                    when (upd) {
+                        is UpdateUiState.Available -> {
+                            Button(
+                                onClick = { controller.downloadUpdate(upd.info, currentVersion) },
+                                enabled = activeTransfers.isEmpty(),
+                                modifier = Modifier.weight(1f).height(44.dp),
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                            ) {
+                                Text("Download & Install", fontWeight = FontWeight.Medium, maxLines = 1)
+                            }
+                        }
+                        is UpdateUiState.ReadyToInstall -> {
+                            Button(
+                                onClick = { tryLaunchInstaller(upd.apkPath) },
+                                enabled = activeTransfers.isEmpty(),
+                                modifier = Modifier.weight(1f).height(44.dp),
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                            ) {
+                                Text("Install APK", fontWeight = FontWeight.Medium)
+                            }
+                        }
+                        else -> {
+                            Button(
+                                onClick = { controller.checkForUpdatesManual(currentVersion) },
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(1f).height(44.dp),
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                            ) {
+                                Text(if (isBusy) "Checking…" else "Check now", fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Install Unknown Apps Permission Dialog (Android 8+)
+    if (showUnknownSourcesDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnknownSourcesDialog = false },
+            containerColor = pal.elevated,
+            titleContentColor = pal.textPrimary,
+            textContentColor = pal.textSecondary,
+            title = { Text("Allow app installs") },
+            text = {
+                Text(
+                    "To install verified updates directly, allow aerodrop to install unknown apps in Android settings.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnknownSourcesDialog = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:${context.packageName}"),
+                            )
+                            runCatching { unknownSourcesLauncher.launch(intent) }
+                                .onFailure { context.toast("Could not open install settings") }
+                        }
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                ) {
+                    Text("Open settings")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnknownSourcesDialog = false }) {
+                    Text("Cancel", color = pal.textMuted)
+                }
+            },
+        )
+    }
+
     // Rename Own Device Dialog
     if (showRenameDialog) {
         val trimmedLen = renameDraft.trim().length
@@ -1005,6 +1418,15 @@ fun MainScreen(controller: AerodropController) {
                 }
             }
         }
+    }
+}
+
+private fun openGitHubReleasePage(context: Context, url: String) {
+    if (!url.startsWith("https://github.com/")) return
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }.onFailure {
+        context.toast("Could not open browser")
     }
 }
 

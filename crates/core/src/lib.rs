@@ -9,6 +9,8 @@ pub mod target;
 pub mod tls;
 pub mod transfer;
 pub mod trust;
+#[cfg(feature = "updater")]
+pub mod update;
 
 pub use pairing::PairingQr;
 pub use protocol::{BlockLayout, Entry, Message, INLINE_MAX_BYTES, PROTOCOL_V3, PROTOCOL_VERSION};

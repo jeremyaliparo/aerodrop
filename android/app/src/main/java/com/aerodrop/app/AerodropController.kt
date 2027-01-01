@@ -18,11 +18,17 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import uniffi.aerodrop_ffi.FfiEntry
 import uniffi.aerodrop_ffi.FfiEvent
@@ -101,6 +107,20 @@ data class UiOffer(
     val receivedAtMs: Long = System.currentTimeMillis(),
 )
 
+sealed class UpdateUiState {
+    data object Idle : UpdateUiState()
+    data object Checking : UpdateUiState()
+    data class UpToDate(val latestVersion: String) : UpdateUiState()
+    data class Available(val info: ReleaseUpdateInfo) : UpdateUiState()
+    data class Downloading(
+        val info: ReleaseUpdateInfo,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+    ) : UpdateUiState()
+    data class ReadyToInstall(val info: ReleaseUpdateInfo, val apkPath: String) : UpdateUiState()
+    data class Error(val message: String, val releaseUrl: String) : UpdateUiState()
+}
+
 data class UiState(
     val trusted: List<FfiTrustedInfo> = emptyList(),
     val peers: List<FfiPeerInfo> = emptyList(),
@@ -115,6 +135,8 @@ data class UiState(
     val listeningAddr: String? = null,
     val deviceName: String = Build.MODEL ?: "Android phone",
     val refreshingPeers: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val updateState: UpdateUiState = UpdateUiState.Idle,
 )
 
 private val WINDOWS_RESERVED = setOf(
@@ -192,8 +214,13 @@ private data class LegacyOpenEntry(
 
 class AerodropController(private val appContext: Context) : FfiEventListener, FfiReceiveTarget {
     private val prefs = appContext.getSharedPreferences("aerodrop_prefs", Context.MODE_PRIVATE)
+    private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val autoCheckStarted = AtomicBoolean(false)
     private val _state = MutableStateFlow(
-        UiState(themeMode = loadThemeMode()),
+        UiState(
+            themeMode = loadThemeMode(),
+            autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
+        ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
@@ -259,6 +286,112 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val next = _state.value.themeMode.next()
         prefs.edit().putString("theme_mode", next.name).apply()
         _state.update { it.copy(themeMode = next) }
+    }
+
+    fun hasActiveTransfers(): Boolean = _state.value.transfers.any { it.finished == null }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_check_updates", enabled).apply()
+        _state.update { it.copy(autoCheckUpdates = enabled) }
+    }
+
+    fun maybeAutoCheckForUpdates(currentVersion: String) {
+        if (!autoCheckStarted.compareAndSet(false, true)) return
+        updateScope.launch {
+            runCatching { AppUpdater.cleanupOldApks(appContext.cacheDir, currentVersion) }
+            if (!_state.value.autoCheckUpdates) return@launch
+            val lastCheck = prefs.getLong("last_update_check_ms", 0L)
+            val now = System.currentTimeMillis()
+            if (now - lastCheck < AppUpdater.AUTO_CHECK_INTERVAL_MS) return@launch
+            delay(2_000L)
+            runCatching { AppUpdater.checkForUpdate(currentVersion) }.onSuccess { res ->
+                prefs.edit().putLong("last_update_check_ms", System.currentTimeMillis()).apply()
+                if (res is UpdateCheckResult.Available) {
+                    _state.update {
+                        if (it.updateState is UpdateUiState.Idle) {
+                            it.copy(updateState = UpdateUiState.Available(res.info))
+                        } else {
+                            it
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun checkForUpdatesManual(currentVersion: String) {
+        val cur = _state.value.updateState
+        if (cur is UpdateUiState.Checking || cur is UpdateUiState.Downloading) return
+        _state.update { it.copy(updateState = UpdateUiState.Checking) }
+        updateScope.launch {
+            try {
+                when (val res = AppUpdater.checkForUpdate(currentVersion)) {
+                    is UpdateCheckResult.Available -> {
+                        prefs.edit().putLong("last_update_check_ms", System.currentTimeMillis()).apply()
+                        _state.update { it.copy(updateState = UpdateUiState.Available(res.info)) }
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        prefs.edit().putLong("last_update_check_ms", System.currentTimeMillis()).apply()
+                        _state.update { it.copy(updateState = UpdateUiState.UpToDate(res.latestLabel)) }
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        updateState = UpdateUiState.Error(
+                            message = e.message ?: "Update check failed",
+                            releaseUrl = AppUpdater.RELEASES_PAGE_URL,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadUpdate(info: ReleaseUpdateInfo, currentVersion: String) {
+        if (hasActiveTransfers()) {
+            toast("Wait for active transfers to finish before updating")
+            return
+        }
+        if (_state.value.updateState is UpdateUiState.Downloading) return
+        _state.update {
+            it.copy(updateState = UpdateUiState.Downloading(info, 0L, info.assetSize))
+        }
+        updateScope.launch {
+            try {
+                val apkFile = AppUpdater.downloadAndVerifyApk(
+                    cacheDir = appContext.cacheDir,
+                    info = info,
+                    currentVersion = currentVersion,
+                ) { downloaded, total ->
+                    _state.update {
+                        if (it.updateState is UpdateUiState.Downloading) {
+                            it.copy(
+                                updateState = UpdateUiState.Downloading(
+                                    info = info,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = if (total > 0L) total else info.assetSize,
+                                ),
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                }
+                _state.update {
+                    it.copy(updateState = UpdateUiState.ReadyToInstall(info, apkFile.absolutePath))
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        updateState = UpdateUiState.Error(
+                            message = e.message ?: "Download failed",
+                            releaseUrl = info.releaseUrl,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     fun refreshTransferWakeLock(active: Boolean) {

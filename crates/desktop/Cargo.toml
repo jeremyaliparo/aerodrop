@@ -8,7 +8,7 @@ name = "aerodrop"
 path = "src/main.rs"
 
 [dependencies]
-aerodrop-core = { path = "../core" }
+aerodrop-core = { path = "../core", features = ["updater"] }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }

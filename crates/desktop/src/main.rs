@@ -67,10 +67,28 @@ fn resolve_downloads_dir(config_dir: &std::path::Path) -> PathBuf {
 }
 
 fn device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Windows PC".to_string())
+    if let Ok(v) = std::env::var("COMPUTERNAME") {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    if let Ok(v) = std::env::var("HOSTNAME") {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(v) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if cfg!(target_os = "windows") {
+        "Windows PC".to_string()
+    } else {
+        "Linux PC".to_string()
+    }
 }
 
 fn main() -> Result<()> {
@@ -134,7 +152,11 @@ fn main() -> Result<()> {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(800.), px(560.))),
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                window_background: if cfg!(target_os = "windows") {
+                    WindowBackgroundAppearance::MicaBackdrop
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 titlebar: Some(TitlebarOptions {
                     title: Some("aerodrop".into()),
                     appears_transparent: true,

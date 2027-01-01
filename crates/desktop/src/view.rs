@@ -687,7 +687,12 @@ impl Render for AeroApp {
                         .items_center()
                         .gap_2()
                         .child(format!(
-                            "Saving to Downloads\\aerodrop  ·  {} paired  ·",
+                            "Saving to {}  ·  {} paired  ·",
+                            if cfg!(target_os = "windows") {
+                                "Downloads\\aerodrop"
+                            } else {
+                                "Downloads/aerodrop"
+                            },
                             self.state.trusted.len()
                         ))
                         .child(

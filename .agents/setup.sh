@@ -16,11 +16,20 @@ ensure_bashrc_line() {
   grep -qxF "$line" "$HOME/.bashrc" || echo "$line" >> "$HOME/.bashrc"
 }
 
-# 2. Linux system libraries required by aerodrop-desktop (rfd -> ashpd -> wayland-sys).
+# 2. Linux system libraries required by aerodrop-desktop (GPUI Wayland/X11 + rfd).
 if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
-  if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists wayland-client 2>/dev/null; then
+  if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists wayland-client xkbcommon xcb fontconfig vulkan 2>/dev/null; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libwayland-dev pkg-config
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      pkg-config \
+      libwayland-dev \
+      libxkbcommon-dev \
+      libxkbcommon-x11-dev \
+      libxcb1-dev \
+      libxcb-shape0-dev \
+      libxcb-xfixes0-dev \
+      libfontconfig1-dev \
+      libvulkan-dev
   fi
 fi
 

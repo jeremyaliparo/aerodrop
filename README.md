@@ -16,10 +16,10 @@
 
 ## Features
 
-- **Hyper-Drop v4 protocol** — Stripes large transfers across **24 parallel TCP streams** (`1 MiB` blocks), uses a single-connection **inline fast-path** for transfers `≤ 2 MiB`, applies **adaptive per-block LZ4 compression** (with extension fast-skip and entropy probing), and remains backward-compatible with v3 peers.
-- **Security & integrity** — Enforces **TLS 1.3** (`rustls` + `ring`) with per-device self-signed certificates, **QR-code pairing** with SHA-256 fingerprint pinning and token rotation, **per-block BLAKE3** verification before committing files, cross-platform path sanitization, and never-overwrite naming (`file (1).ext`).
-- **Native clients, shared Rust core** — A single `aerodrop-core` engine powers a GPU-accelerated **Windows & Linux** desktop app (GPUI) and a native **Android** Jetpack Compose app bridged via UniFFI 0.33.
-- **LAN-first workflow** — Zero-config **mDNS discovery** (`_aerodrop._tcp`) with last-known-address fallback, on-demand device refresh with TLS-pinned reachability checks, drag-and-drop / clipboard paste / folder transfers on desktop, **Android Share Sheet** sending and foreground transfer notifications, per-device auto-accept, custom device names, light/dark themes, and clean cancellation with no leftover partial files.
+- **Hyper-Drop v4 protocol:** Stripes large transfers across **24 parallel TCP streams** (`1 MiB` blocks), uses a single-connection **inline fast-path** for transfers `≤ 2 MiB`, applies **adaptive per-block LZ4 compression** (with extension fast-skip and entropy probing), and remains backward-compatible with v3 peers.
+- **Security & integrity:** Enforces **TLS 1.3** (`rustls` + `ring`) with per-device self-signed certificates, **QR-code pairing** with SHA-256 fingerprint pinning and token rotation, **per-block BLAKE3** verification before committing files, cross-platform path sanitization, and never-overwrite naming (`file (1).ext`).
+- **Native clients, shared Rust core:** A single `aerodrop-core` engine powers a GPU-accelerated **Windows & Linux** desktop app (GPUI) and a native **Android** Jetpack Compose app bridged via UniFFI 0.33.
+- **LAN-first workflow:** Zero-config **mDNS discovery** (`_aerodrop._tcp`) with last-known-address fallback, on-demand device refresh with TLS-pinned reachability checks, drag-and-drop / clipboard paste / folder transfers on desktop, **Android Share Sheet** sending and foreground transfer notifications, per-device auto-accept, custom device names, light/dark themes, and clean cancellation with no leftover partial files.
 
 ## Quick Start
 
@@ -27,8 +27,8 @@
    - **Windows (`x86_64`):** `aerodrop-windows-vX.Y.Z.exe`
    - **Linux (`x86_64`):** `aerodrop-linux-vX.Y.Z` (`chmod +x` before running)
    - **Android 8.0+ (`arm64-v8a`):** `aerodrop-android-vX.Y.Z.apk`
-2. **Launch desktop** — Run `aerodrop` on Windows or Linux and allow local network access on **TCP port `47820`** (plus **UDP `5353`** for mDNS discovery).
-3. **Pair your phone** — Open `aerodrop` on Android on the same Wi-Fi/LAN and scan the QR code shown on desktop.
+2. **Launch desktop:** Run `aerodrop` on Windows or Linux and allow local network access on **TCP port `47820`** (plus **UDP `5353`** for mDNS discovery).
+3. **Pair your phone:** Open `aerodrop` on Android on the same Wi-Fi/LAN and scan the QR code shown on desktop.
 
 > **Default receive folder:** `Downloads/aerodrop` on Windows and Linux; `Download/aerodrop` (via MediaStore) on Android.
 

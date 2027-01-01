@@ -335,19 +335,51 @@ fun MainScreen(controller: AerodropController) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    "PAIRED DEVICES",
-                    color = pal.textMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.8.sp,
-                )
-                Text(
-                    "$onlineCount online",
-                    color = if (onlineCount > 0) pal.online else pal.textMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "PAIRED DEVICES",
+                        color = pal.textMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp,
+                    )
+                    Text(
+                        "$onlineCount online",
+                        color = if (onlineCount > 0) pal.online else pal.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = pal.surface,
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(enabled = !state.refreshingPeers) {
+                            controller.refreshDevices()
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        RefreshGlyph(
+                            color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            if (state.refreshingPeers) "Checking…" else "Refresh",
+                            color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
             }
 
             if (state.trusted.isEmpty()) {

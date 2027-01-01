@@ -110,6 +110,33 @@ class ShareActivity : ComponentActivity() {
                                     color = pal.textMuted,
                                 )
                             }
+                            Surface(
+                                shape = CircleShape,
+                                color = pal.subtle,
+                                border = BorderStroke(1.dp, pal.borderSubtle),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !state.refreshingPeers) {
+                                        controller.refreshDevices()
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    RefreshGlyph(
+                                        color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        if (state.refreshingPeers) "Checking…" else "Refresh",
+                                        color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
                         }
 
                         if (sentToName != null) {

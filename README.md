@@ -4,10 +4,10 @@ Fast, encrypted LAN file transfer between Windows, Linux, and Android.
 
 ## Features
 
-- **Hyper-Drop v4 protocol** — 24 striped TCP streams (1 MiB blocks), inline fast-path for transfers ≤ 2 MiB, adaptive LZ4 compression, and block-level resume (backward-compatible with v3).
+- **Hyper-Drop v4 protocol** — 24 striped TCP streams (1 MiB blocks), inline fast-path for transfers ≤ 2 MiB, and adaptive LZ4 compression (backward-compatible with v3).
 - **Security & integrity** — TLS 1.3 (`rustls`), per-device self-signed certs, QR-code pairing with fingerprint pinning, per-block BLAKE3 verification, safe path sanitization, and never-overwrite naming.
 - **Native clients, shared Rust core** — Windows & Linux GPUI desktop app and Android Jetpack Compose app connected via UniFFI.
-- **LAN ergonomics** — mDNS discovery (`_aerodrop._tcp`), pause/resume/cancel, per-device auto-accept, custom device names, and Android share-sheet sending.
+- **LAN ergonomics** — mDNS discovery (`_aerodrop._tcp`), on-demand device refresh with TLS-pinned online/offline checks, clean transfer cancel (no leftover partial files), per-device auto-accept, custom device names, and Android share-sheet sending.
 
 ## Quick Start
 

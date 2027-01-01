@@ -105,6 +105,7 @@ data class UiState(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val listeningAddr: String? = null,
     val deviceName: String = Build.MODEL ?: "Android phone",
+    val refreshingPeers: Boolean = false,
 )
 
 private val WINDOWS_RESERVED = setOf(
@@ -218,6 +219,16 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val svc = service ?: return
         runCatching { svc.refreshPairToken() }.onSuccess { qr ->
             _state.update { it.copy(qr = qr) }
+        }
+    }
+
+    fun refreshDevices() {
+        val svc = service ?: run { toast("Starting…"); return }
+        if (_state.value.refreshingPeers) return
+        _state.update { it.copy(refreshingPeers = true) }
+        runCatching { svc.refreshPeers() }.onFailure {
+            _state.update { s -> s.copy(refreshingPeers = false) }
+            toast("Refresh failed: ${it.message}")
         }
     }
 
@@ -441,7 +452,20 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         onlineIds = event.peers.map { it.deviceId }.toSet(),
                     )
                 }
-                is FfiEvent.PeersRefreshed -> s
+                is FfiEvent.PeersRefreshed -> {
+                    shouldPushIdle = true
+                    if (s.refreshingPeers) {
+                        val onlineCount = s.trusted.count { s.onlineIds.contains(it.deviceId) }
+                        val msg = if (s.trusted.isEmpty()) {
+                            "Devices refreshed"
+                        } else {
+                            "$onlineCount of ${s.trusted.size} paired online"
+                        }
+                        s.copy(refreshingPeers = false, toast = msg, toastAt = now)
+                    } else {
+                        s.copy(refreshingPeers = false)
+                    }
+                }
                 is FfiEvent.Trusted -> {
                     shouldPushIdle = true
                     s.copy(trusted = event.devices)

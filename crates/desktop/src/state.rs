@@ -197,6 +197,7 @@ pub struct AppState {
     pub toast: Option<(String, Instant)>,
     pub toast_kind: Option<ToastKind>,
     pub listening: Option<SocketAddr>,
+    pub refreshing_peers: bool,
     next_queue_id: u64,
 }
 
@@ -362,7 +363,28 @@ impl AppState {
     pub fn apply_event(&mut self, ev: Event, now: Instant) {
         match ev {
             Event::Peers(peers) => self.peers = peers,
-            Event::PeersRefreshed => {}
+            Event::PeersRefreshed => {
+                if self.refreshing_peers {
+                    self.refreshing_peers = false;
+                    let online = self
+                        .trusted
+                        .iter()
+                        .filter(|d| self.is_online(&d.device_id))
+                        .count();
+                    let total = self.trusted.len();
+                    let msg = if total == 0 {
+                        "Devices refreshed".to_string()
+                    } else {
+                        format!("Devices refreshed · {online} of {total} online")
+                    };
+                    let kind = if online > 0 || total == 0 {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Info
+                    };
+                    self.toast_with_kind(msg, kind, now);
+                }
+            }
             Event::Trusted(trusted) => self.trusted = trusted,
             Event::PairingQr(qr) => self.qr = Some(qr),
             Event::Paired(info) => {
@@ -548,6 +570,10 @@ impl AppState {
 
     pub fn clear_offer(&mut self) {
         self.offer = None;
+    }
+
+    pub fn begin_refresh_peers(&mut self) {
+        self.refreshing_peers = true;
     }
 
     /// Expire toasts and prune long-finished active rows (history stays persisted).
@@ -775,5 +801,53 @@ mod tests {
             t0,
         );
         assert_eq!(s.transfers[0].files, vec!["clip.mov".to_string()]);
+    }
+
+    #[test]
+    fn refresh_peers_updates_flag_and_toast() {
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        s.apply_event(
+            Event::Trusted(vec![TrustedInfo {
+                device_id: "dev1".into(),
+                name: "Phone".into(),
+                server_fp: [1u8; 32],
+                last_addr: None,
+                added_at_secs: 0,
+                auto_accept: false,
+            }]),
+            t0,
+        );
+        assert!(!s.refreshing_peers);
+        s.begin_refresh_peers();
+        assert!(s.refreshing_peers);
+        s.apply_event(
+            Event::Peers(vec![PeerInfo {
+                device_id: "dev1".into(),
+                name: "Phone".into(),
+                addr: "127.0.0.1:47820".parse().unwrap(),
+                addrs: vec!["127.0.0.1:47820".parse().unwrap()],
+                server_fp: Some([1u8; 32]),
+                trusted: true,
+            }]),
+            t0,
+        );
+        s.apply_event(Event::PeersRefreshed, t0);
+        assert!(!s.refreshing_peers);
+        assert_eq!(
+            s.toast.as_ref().unwrap().0,
+            "Devices refreshed · 1 of 1 online"
+        );
+        assert_eq!(s.toast_kind, Some(ToastKind::Success));
+
+        s.begin_refresh_peers();
+        s.apply_event(Event::Peers(vec![]), t0);
+        s.apply_event(Event::PeersRefreshed, t0);
+        assert!(!s.refreshing_peers);
+        assert_eq!(
+            s.toast.as_ref().unwrap().0,
+            "Devices refreshed · 0 of 1 online"
+        );
+        assert_eq!(s.toast_kind, Some(ToastKind::Info));
     }
 }

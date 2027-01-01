@@ -167,13 +167,17 @@ impl AeroApp {
                     let now = Instant::now();
                     let had_toast = this.state.toast.as_ref().map(|(m, _)| m.clone());
                     let had_offer = this.state.offer.is_some();
+                    let mut saw_refresh = false;
                     for ev in batch {
+                        if matches!(ev, Event::PeersRefreshed) {
+                            saw_refresh = true;
+                        }
                         this.state.apply_event(ev, now);
                     }
                     this.state.tick(now);
 
                     let cur_toast = this.state.toast.as_ref().map(|(m, _)| m.clone());
-                    if cur_toast.is_some() && cur_toast != had_toast {
+                    if cur_toast.is_some() && (cur_toast != had_toast || saw_refresh) {
                         this.schedule_toast_expiry(cx);
                     }
                     if this.state.offer.is_some() && !had_offer {
@@ -231,6 +235,20 @@ impl AeroApp {
         .save(&self.config_dir);
         cx.set_window_appearance(self.theme_mode.window_appearance_override());
         cx.notify();
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        if self.state.refreshing_peers {
+            return;
+        }
+        match &self.handle {
+            Some(h) => {
+                self.state.begin_refresh_peers();
+                h.refresh_peers();
+                cx.notify();
+            }
+            None => self.show_toast("Service still starting…", ToastKind::Warning, cx),
+        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
@@ -481,6 +499,10 @@ impl AeroApp {
                     self.pick_folder_async(cx);
                     return;
                 }
+                "r" | "R" => {
+                    self.refresh_devices(cx);
+                    return;
+                }
                 "v" | "V" => {
                     if let Some(item) = cx.read_from_clipboard() {
                         let mut paths = Vec::new();
@@ -505,6 +527,9 @@ impl AeroApp {
             }
         }
         match ks.key.as_str() {
+            "f5" => {
+                self.refresh_devices(cx);
+            }
             "escape" => {
                 if self.state.offer.is_some() {
                     self.respond_offer(false, cx);
@@ -1713,28 +1738,59 @@ impl AeroApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_primary)
-                            .child("Devices"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("Devices"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(if online_count > 0 {
+                                        pal.status_online_soft
+                                    } else {
+                                        pal.bg_subtle
+                                    })
+                                    .text_xs()
+                                    .text_color(if online_count > 0 {
+                                        pal.status_online
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .child(format!("{online_count} online")),
+                            ),
                     )
                     .child(
-                        div()
+                        secondary_btn("devices-refresh", pal)
                             .px_2()
-                            .py(px(2.))
-                            .rounded_full()
-                            .bg(if online_count > 0 {
-                                pal.status_online_soft
-                            } else {
-                                pal.bg_subtle
-                            })
+                            .py(px(3.))
                             .text_xs()
-                            .text_color(if online_count > 0 {
-                                pal.status_online
+                            .child(
+                                svg()
+                                    .data(icons::ICON_REFRESH)
+                                    .size(px(12.))
+                                    .text_color(if self.state.refreshing_peers {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.text_primary
+                                    }),
+                            )
+                            .child(if self.state.refreshing_peers {
+                                "Checking…"
                             } else {
-                                pal.text_muted
+                                "Refresh"
                             })
-                            .child(format!("{online_count} online")),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_devices(cx);
+                            })),
                     ),
             );
 
@@ -1843,7 +1899,7 @@ impl AeroApp {
             };
 
             let status_text = if online {
-                "Online · mDNS"
+                "Online · Ready"
             } else if dev.last_addr.is_some() {
                 "Offline · last IP ready"
             } else {

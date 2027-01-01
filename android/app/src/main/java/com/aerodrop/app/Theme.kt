@@ -378,3 +378,27 @@ fun EditGlyph(color: Color, modifier: Modifier = Modifier) {
         drawLine(color, Offset(w * 0.56f, h * 0.86f), Offset(w * 0.90f, h * 0.86f), strokeWidth = w * 0.11f, cap = StrokeCap.Round)
     }
 }
+
+@Composable
+fun RefreshGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val s = Stroke(width = w * 0.11f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawArc(
+            color = color,
+            startAngle = -55f,
+            sweepAngle = 295f,
+            useCenter = false,
+            topLeft = Offset(w * 0.16f, h * 0.16f),
+            size = Size(w * 0.68f, h * 0.68f),
+            style = s,
+        )
+        val arrow = Path().apply {
+            moveTo(w * 0.72f, h * 0.10f)
+            lineTo(w * 0.76f, h * 0.30f)
+            lineTo(w * 0.56f, h * 0.28f)
+        }
+        drawPath(arrow, color, style = s)
+    }
+}

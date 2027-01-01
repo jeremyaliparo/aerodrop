@@ -105,7 +105,7 @@ checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "aerodrop-bench"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aerodrop-core",
  "anyhow",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "aerodrop-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aerodrop-desktop"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aerodrop-core",
  "anyhow",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "aerodrop-ffi"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aerodrop-core",
  "hex",

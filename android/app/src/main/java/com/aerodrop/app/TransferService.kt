@@ -8,11 +8,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
 
 class TransferService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -22,7 +24,8 @@ class TransferService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 isRunning = false
-                runCatching { (application as AerodropApp).controller.refreshTransferWakeLock(false) }
+                runCatching { (application as AerodropApp).controller.stopService() }
+                dismissOffer(this)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -53,6 +56,7 @@ class TransferService : Service() {
         }
 
         isRunning = true
+        runCatching { (application as AerodropApp).controller.ensureStarted() }
         val notification = buildStatusNotification(
             context = this,
             title = "aerodrop · Standby",
@@ -72,6 +76,7 @@ class TransferService : Service() {
     // Android 15 dataSync FGS has a ~6h limit; stop cleanly when it fires.
     override fun onTimeout(startId: Int, fgsType: Int) {
         isRunning = false
+        runCatching { (application as AerodropApp).controller.refreshTransferWakeLock(false) }
         stopSelf(startId)
     }
 
@@ -104,6 +109,24 @@ class TransferService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        private var cachedLargeIcon: Bitmap? = null
+
+        private fun brandLargeIcon(context: Context): Bitmap? {
+            cachedLargeIcon?.let { return it }
+            return runCatching {
+                val sizePx = runCatching {
+                    context.resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width)
+                }.getOrDefault(128).coerceAtLeast(64)
+                val bmp = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+                    ?.toBitmap(sizePx, sizePx)
+                if (bmp != null) {
+                    cachedLargeIcon = bmp
+                }
+                bmp
+            }.getOrNull()
+        }
 
         private fun ensureChannels(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -174,6 +197,7 @@ class TransferService : Service() {
             val openPi = openAppIntent(context)
             return NotificationCompat.Builder(context, CHANNEL_READY)
                 .setSmallIcon(R.drawable.ic_stat_aerodrop)
+                .setLargeIcon(brandLargeIcon(context))
                 .setColor(BRAND_ACCENT)
                 .setContentTitle(title)
                 .setContentText(content)
@@ -236,6 +260,7 @@ class TransferService : Service() {
                 )
                 val notif = NotificationCompat.Builder(context, CHANNEL_READY)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
+                    .setLargeIcon(brandLargeIcon(context))
                     .setColor(BRAND_ACCENT)
                     .setContentTitle(title)
                     .setContentText(detail)
@@ -290,6 +315,7 @@ class TransferService : Service() {
                 }
                 val notif = NotificationCompat.Builder(context, CHANNEL_OFFERS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
+                    .setLargeIcon(brandLargeIcon(context))
                     .setColor(BRAND_ACCENT)
                     .setContentTitle("Incoming from ${offer.fromName}")
                     .setContentText(summary)
@@ -340,6 +366,7 @@ class TransferService : Service() {
                 }
                 val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
+                    .setLargeIcon(brandLargeIcon(context))
                     .setColor(if (ok) STATUS_ONLINE else STATUS_DANGER)
                     .setContentTitle(title)
                     .setContentText(content)

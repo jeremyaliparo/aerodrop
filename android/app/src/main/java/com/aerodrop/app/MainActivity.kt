@@ -89,6 +89,15 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        val controller = (application as AerodropApp).controller
+        controller.ensureStarted()
+        if (!TransferService.isRunning) {
+            TransferService.start(this)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -168,12 +177,21 @@ fun MainScreen(controller: AerodropController) {
         ActivityResultContracts.RequestPermission(),
     ) { }
 
+    val storagePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
 
@@ -268,8 +286,11 @@ fun MainScreen(controller: AerodropController) {
                                 .clip(CircleShape)
                                 .background(if (state.listeningAddr != null) pal.online else pal.warning),
                         )
+                        val displayIp = (state.qr?.addr ?: state.listeningAddr)
+                            ?.substringBeforeLast(':')
+                            ?.takeIf { it != "0.0.0.0" && it != "127.0.0.1" }
                         Text(
-                            text = "${state.deviceName} · ${state.listeningAddr?.substringBeforeLast(':') ?: "Starting…"}",
+                            text = "${state.deviceName} · ${displayIp ?: if (state.listeningAddr != null) "LAN" else "Starting…"}",
                             color = if (state.listeningAddr != null) pal.online else pal.textMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
@@ -300,7 +321,10 @@ fun MainScreen(controller: AerodropController) {
 
                 // Pair Pill CTA
                 Button(
-                    onClick = { showPairSheet = true },
+                    onClick = {
+                        controller.refreshPairingQr()
+                        showPairSheet = true
+                    },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),

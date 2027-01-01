@@ -1,16 +1,23 @@
 package com.aerodrop.app
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -138,6 +145,49 @@ fun sanitizeRelPath(relPath: String): List<String> {
     return parts
 }
 
+private fun bumpLegacyFile(file: File): File {
+    val parent = file.parentFile
+    val name = file.name
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    if (stem.endsWith(')')) {
+        val open = stem.lastIndexOf(" (")
+        if (open >= 0) {
+            val num = stem.substring(open + 2, stem.length - 1).toLongOrNull()
+            if (num != null) {
+                return File(parent, "${stem.substring(0, open)} (${num + 1})$ext")
+            }
+        }
+    }
+    return File(parent, "$stem (1)$ext")
+}
+
+internal fun uniqueLegacyFile(
+    destRoot: File,
+    parts: List<String>,
+    reserved: Set<File> = emptySet(),
+): File {
+    var candidate = destRoot
+    for (part in parts) {
+        candidate = File(candidate, part)
+    }
+    while (true) {
+        val partFile = File(candidate.parentFile, "${candidate.name}.aerodrop-part")
+        if (!candidate.exists() && !partFile.exists() && !reserved.contains(candidate)) {
+            return candidate
+        }
+        candidate = bumpLegacyFile(candidate)
+    }
+}
+
+private data class LegacyOpenEntry(
+    val partFile: File,
+    val finalFile: File,
+    val filename: String,
+    val mime: String,
+)
+
 class AerodropController(private val appContext: Context) : FfiEventListener, FfiReceiveTarget {
     private val prefs = appContext.getSharedPreferences("aerodrop_prefs", Context.MODE_PRIVATE)
     private val _state = MutableStateFlow(
@@ -152,8 +202,16 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     private var startRequested = false
     private val startLock = Any()
     private val openUris = ConcurrentHashMap<ULong, Triple<Uri, String, String>>()
+    private val openLegacyFiles = ConcurrentHashMap<ULong, LegacyOpenEntry>()
+    private val legacyOpenLock = Any()
+    @Volatile
     private var lastCommittedMeta: Triple<Uri, String, String>? = null
     private var lastNotifUpdateMs = 0L
+
+    private val lockSync = Any()
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var transferWifiLock: WifiManager.WifiLock? = null
+    private var lastWakeAcquireMs = 0L
 
     // Held only while a transfer is active (reference-counted off, timed acquire).
     private val transferWakeLock: PowerManager.WakeLock by lazy {
@@ -164,6 +222,30 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
 
     @Volatile
     private var wakeLockHeld = false
+
+    private fun acquireMulticastLock() {
+        synchronized(lockSync) {
+            if (multicastLock?.isHeld == true) return
+            runCatching {
+                val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val lock = multicastLock ?: wifi.createMulticastLock("aerodrop-mdns").also {
+                    it.setReferenceCounted(false)
+                    multicastLock = it
+                }
+                lock.acquire()
+            }.onFailure { e -> Log.w("aerodrop", "MulticastLock acquire failed", e) }
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        synchronized(lockSync) {
+            runCatching {
+                if (multicastLock?.isHeld == true) {
+                    multicastLock?.release()
+                }
+            }
+        }
+    }
 
     private fun loadThemeMode(): ThemeMode {
         val raw = prefs.getString("theme_mode", ThemeMode.SYSTEM.name)
@@ -178,15 +260,41 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     }
 
     fun refreshTransferWakeLock(active: Boolean) {
-        try {
-            if (active && !wakeLockHeld) {
-                transferWakeLock.acquire(10 * 60 * 1000L)
-                wakeLockHeld = true
-            } else if (!active && wakeLockHeld) {
-                transferWakeLock.release()
-                wakeLockHeld = false
+        synchronized(lockSync) {
+            try {
+                val now = System.currentTimeMillis()
+                if (active) {
+                    if (!wakeLockHeld || !transferWakeLock.isHeld || now - lastWakeAcquireMs > 20 * 60 * 1000L) {
+                        transferWakeLock.acquire(30 * 60 * 1000L)
+                        lastWakeAcquireMs = now
+                        wakeLockHeld = true
+                    }
+                    if (transferWifiLock?.isHeld != true) {
+                        val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                        @Suppress("DEPRECATION")
+                        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        } else {
+                            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                        }
+                        val lock = transferWifiLock ?: wifi.createWifiLock(mode, "aerodrop-transfer").also {
+                            it.setReferenceCounted(false)
+                            transferWifiLock = it
+                        }
+                        lock.acquire()
+                    }
+                } else {
+                    if (wakeLockHeld || transferWakeLock.isHeld) {
+                        transferWakeLock.release()
+                        wakeLockHeld = false
+                        lastWakeAcquireMs = 0L
+                    }
+                    if (transferWifiLock?.isHeld == true) {
+                        transferWifiLock?.release()
+                    }
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
     }
 
@@ -219,6 +327,15 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val svc = service ?: return
         runCatching { svc.refreshPairToken() }.onSuccess { qr ->
             _state.update { it.copy(qr = qr) }
+            pushIdleNotification(_state.value)
+        }
+    }
+
+    fun refreshPairingQr() {
+        val svc = service ?: return
+        runCatching { svc.pairingQr() }.onSuccess { qr ->
+            _state.update { it.copy(qr = qr) }
+            pushIdleNotification(_state.value)
         }
     }
 
@@ -257,7 +374,9 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
 
     private fun pushIdleNotification(s: UiState) {
         if (s.transfers.any { it.finished == null }) return
-        val ip = (s.qr?.addr ?: s.listeningAddr)?.substringBeforeLast(':')
+        val ip = (s.qr?.addr ?: s.listeningAddr)
+            ?.substringBeforeLast(':')
+            ?.takeIf { it != "0.0.0.0" && it != "127.0.0.1" }
         val onlineNames = s.trusted
             .filter { s.onlineIds.contains(it.deviceId) }
             .map { it.name }
@@ -294,6 +413,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         synchronized(startLock) {
             if (service != null || startRequested) return
             startRequested = true
+            acquireMulticastLock()
             Thread {
                 try {
                     val cfg = FfiServiceConfig(
@@ -306,7 +426,14 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         streams = 0u,
                     )
                     val svc = FfiService.start(cfg, this, this)
-                    service = svc
+                    synchronized(startLock) {
+                        if (!startRequested) {
+                            runCatching { svc.shutdown() }
+                            releaseMulticastLock()
+                            return@Thread
+                        }
+                        service = svc
+                    }
                     val snapTrusted =
                         runCatching { svc.trusted() }.getOrDefault(emptyList<FfiTrustedInfo>())
                     val snapPeers =
@@ -326,9 +453,35 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     }
                     pushIdleNotification(_state.value)
                 } catch (e: Exception) {
+                    releaseMulticastLock()
                     synchronized(startLock) { startRequested = false }
                     toast("Failed to start aerodrop service: ${e.message}")
                 }
+            }.start()
+        }
+    }
+
+    fun stopService() {
+        val svc = synchronized(startLock) {
+            val existing = service
+            service = null
+            startRequested = false
+            existing
+        }
+        refreshTransferWakeLock(false)
+        releaseMulticastLock()
+        _state.update {
+            it.copy(
+                listeningAddr = null,
+                peers = emptyList(),
+                onlineIds = emptySet(),
+                offer = null,
+                refreshingPeers = false,
+            )
+        }
+        if (svc != null) {
+            Thread {
+                runCatching { svc.shutdown() }
             }.start()
         }
     }
@@ -633,7 +786,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         }
     }
 
-    // ---- FfiReceiveTarget (MediaStore-backed) ----
+    // ---- FfiReceiveTarget (MediaStore on API 29+, direct Downloads file on API 26-28) ----
     override fun open(fileId: ULong, relPath: String, size: ULong): Int {
         val parts = try {
             sanitizeRelPath(relPath)
@@ -641,56 +794,118 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             throw FfiException.Msg("invalid receive path: ${e.message}")
         }
         val filename = parts.last()
-        val subdirs = parts.dropLast(1)
-        val relativePath = buildString {
-            append("Download/aerodrop/")
-            if (subdirs.isNotEmpty()) {
-                append(subdirs.joinToString("/"))
-                append('/')
-            }
-        }
         val ext = filename.substringAfterLast('.', "").lowercase()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
             ?: "application/octet-stream"
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, filename)
-            put(MediaStore.Downloads.MIME_TYPE, mime)
-            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-            put(MediaStore.Downloads.IS_PENDING, 1)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val subdirs = parts.dropLast(1)
+            val relativePath = buildString {
+                append("Download/aerodrop/")
+                if (subdirs.isNotEmpty()) {
+                    append(subdirs.joinToString("/"))
+                    append('/')
+                }
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = appContext.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw FfiException.Msg("MediaStore insert failed for $relPath")
+            val fd = try {
+                val pfd = resolver.openFileDescriptor(uri, "rw")
+                    ?: throw FfiException.Msg("cannot open created file $relPath")
+                pfd.detachFd()
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                openUris.remove(fileId)
+                throw e
+            }
+            openUris[fileId] = Triple(uri, filename, mime)
+            return fd
+        } else {
+            val hasStorage = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            @Suppress("DEPRECATION")
+            val baseDownloads = if (hasStorage) {
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            } else {
+                appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
+            }
+            val root = File(baseDownloads, "aerodrop")
+            val entry = synchronized(legacyOpenLock) {
+                val reserved = openLegacyFiles.values.map { it.finalFile }.toSet()
+                val finalFile = uniqueLegacyFile(root, parts, reserved)
+                val parent = finalFile.parentFile ?: root
+                if (!parent.exists() && !parent.mkdirs()) {
+                    throw FfiException.Msg("cannot create download directory for $relPath")
+                }
+                val partFile = File(parent, "${finalFile.name}.aerodrop-part")
+                val e = LegacyOpenEntry(partFile, finalFile, finalFile.name, mime)
+                openLegacyFiles[fileId] = e
+                e
+            }
+            val fd = try {
+                val pfd = ParcelFileDescriptor.open(
+                    entry.partFile,
+                    ParcelFileDescriptor.MODE_READ_WRITE or
+                        ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_TRUNCATE,
+                )
+                pfd.detachFd()
+            } catch (e: Exception) {
+                openLegacyFiles.remove(fileId)
+                runCatching { entry.partFile.delete() }
+                throw FfiException.Msg("cannot open created file $relPath: ${e.message}")
+            }
+            return fd
         }
-        val resolver = appContext.contentResolver
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw FfiException.Msg("MediaStore insert failed for $relPath")
-        val fd = try {
-            val pfd = resolver.openFileDescriptor(uri, "rw")
-                ?: throw FfiException.Msg("cannot open created file $relPath")
-            pfd.detachFd()
-        } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
-            openUris.remove(fileId)
-            throw e
-        }
-        openUris[fileId] = Triple(uri, filename, mime)
-        return fd
     }
 
     override fun commit(fileId: ULong) {
-        val meta = openUris[fileId]
-            ?: throw FfiException.Msg("unknown fileId $fileId")
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.IS_PENDING, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val meta = openUris[fileId]
+                ?: throw FfiException.Msg("unknown fileId $fileId")
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            val updated = appContext.contentResolver.update(meta.first, values, null, null)
+            if (updated <= 0) {
+                throw FfiException.Msg("MediaStore commit failed for $fileId")
+            }
+            lastCommittedMeta = meta
+            openUris.remove(fileId)
+        } else {
+            val entry = openLegacyFiles.remove(fileId)
+                ?: throw FfiException.Msg("unknown fileId $fileId")
+            if (!entry.partFile.renameTo(entry.finalFile)) {
+                runCatching { entry.partFile.delete() }
+                throw FfiException.Msg("rename failed for ${entry.finalFile.name}")
+            }
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    appContext,
+                    arrayOf(entry.finalFile.absolutePath),
+                    arrayOf(entry.mime),
+                    null,
+                )
+            }
         }
-        val updated = appContext.contentResolver.update(meta.first, values, null, null)
-        if (updated <= 0) {
-            throw FfiException.Msg("MediaStore commit failed for $fileId")
-        }
-        lastCommittedMeta = meta
-        openUris.remove(fileId)
     }
 
     override fun abort(fileId: ULong) {
-        val meta = openUris.remove(fileId) ?: return
-        appContext.contentResolver.delete(meta.first, null, null)
+        openUris.remove(fileId)?.let { meta ->
+            runCatching { appContext.contentResolver.delete(meta.first, null, null) }
+        }
+        openLegacyFiles.remove(fileId)?.let { entry ->
+            runCatching { entry.partFile.delete() }
+        }
     }
 }
 

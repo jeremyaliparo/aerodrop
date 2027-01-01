@@ -11,9 +11,9 @@ on:
         default: ""
         type: string
       use_dist_profile:
-        description: "Use slower minimum-size --profile dist (LTO + 1 CGU) instead of fast --release"
+        description: "Use minimum-size --profile dist (thin LTO, 1 CGU; uncheck for faster --release)"
         required: false
-        default: false
+        default: true
         type: boolean
       linux_runner:
         description: "Optional runner label override for Linux & Android jobs (falls back to LINUX_RUNNER var, then ubuntu-latest)"
@@ -94,7 +94,7 @@ jobs:
 
       - name: Build Windows binaries
         env:
-          USE_DIST_PROFILE: ${{ inputs.use_dist_profile || false }}
+          USE_DIST_PROFILE: ${{ github.event_name == 'release' || inputs.use_dist_profile }}
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/DEBUG:NONE"
         run: |
           if ($env:USE_DIST_PROFILE -eq "true") {
@@ -165,7 +165,7 @@ jobs:
 
       - name: Build Linux binaries
         env:
-          USE_DIST_PROFILE: ${{ inputs.use_dist_profile || false }}
+          USE_DIST_PROFILE: ${{ github.event_name == 'release' || inputs.use_dist_profile }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
@@ -294,7 +294,7 @@ jobs:
 
       - name: Build release APK
         env:
-          USE_DIST_PROFILE: ${{ inputs.use_dist_profile || false }}
+          USE_DIST_PROFILE: ${{ github.event_name == 'release' || inputs.use_dist_profile }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}

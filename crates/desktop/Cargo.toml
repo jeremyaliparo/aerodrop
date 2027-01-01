@@ -11,8 +11,8 @@ path = "src/main.rs"
 aerodrop-core = { path = "../core" }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
-qrcode = "0.14"
-image = { version = "0.25", features = ["png"] }
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 clap = { version = "4", features = ["derive"] }

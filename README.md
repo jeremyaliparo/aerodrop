@@ -78,6 +78,6 @@ aero-bench send --as ./bench-id --file ./path/to/file # send as a paired device
   - `aero-bench-linux-vX.Y.Z`
   - `aerodrop-android-vX.Y.Z.apk`
   - `SHA256SUMS-vX.Y.Z.txt`
-- **Build speed optimizations:** fast `--release` profile by default (16 codegen units; opt into slower `--profile dist` via `workflow_dispatch` input `use_dist_profile`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` linker on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
+- **Build speed & size optimizations:** minimum-size `--profile dist` (thin LTO, 1 codegen unit) by default on published releases (uncheck `workflow_dispatch` input `use_dist_profile` for faster `--release`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` linker on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
 - **Drop-in faster runners:** set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (e.g., Blacksmith, WarpBuild, Depot, GitHub Larger Runners, or a self-hosted runner label) — or pass them as `workflow_dispatch` inputs — without editing the workflow YAML.
 - **Optional Android signing:** set repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (otherwise falls back to debug signing).

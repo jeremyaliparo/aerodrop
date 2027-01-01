@@ -82,6 +82,7 @@ pub struct FfiTrustedInfo {
     pub server_fp: String,
     pub last_addr: Option<String>,
     pub added_at_secs: u64,
+    pub auto_accept: bool,
 }
 
 impl From<TrustedInfo> for FfiTrustedInfo {
@@ -92,6 +93,7 @@ impl From<TrustedInfo> for FfiTrustedInfo {
             server_fp: hex::encode(t.server_fp),
             last_addr: t.last_addr.map(|a| a.to_string()),
             added_at_secs: t.added_at_secs,
+            auto_accept: t.auto_accept,
         }
     }
 }
@@ -517,6 +519,15 @@ impl FfiService {
         Ok(())
     }
 
+    pub fn set_auto_accept(&self, device_id: String, auto_accept: bool) -> Result<(), FfiError> {
+        self.handle()?
+            .set_auto_accept(&device_id, auto_accept)
+            .map_err(|e| FfiError::Msg {
+                msg: format!("{e:#}"),
+            })?;
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         let mut inner = match self.inner.lock() {
             Ok(g) => g,
@@ -601,6 +612,34 @@ mod tests {
             .unwrap()
             .iter()
             .any(|t| t.device_id == b.device_id().unwrap()));
+        // auto_accept defaults false; set_auto_accept flips it (and errors on unknown)
+        assert!(
+            !a.trusted()
+                .unwrap()
+                .iter()
+                .find(|t| t.device_id == b.device_id().unwrap())
+                .unwrap()
+                .auto_accept
+        );
+        a.set_auto_accept(b.device_id().unwrap(), true).unwrap();
+        assert!(
+            a.trusted()
+                .unwrap()
+                .iter()
+                .find(|t| t.device_id == b.device_id().unwrap())
+                .unwrap()
+                .auto_accept
+        );
+        a.set_auto_accept(b.device_id().unwrap(), false).unwrap();
+        assert!(
+            !a.trusted()
+                .unwrap()
+                .iter()
+                .find(|t| t.device_id == b.device_id().unwrap())
+                .unwrap()
+                .auto_accept
+        );
+        assert!(a.set_auto_accept("nope".into(), true).is_err());
 
         // B sends a file; A accepts via respond_offer.
         let src = dir_b.path().join("hello.txt");

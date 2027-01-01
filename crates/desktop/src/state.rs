@@ -355,6 +355,7 @@ mod tests {
             server_fp: [1u8; 32],
             last_addr: None,
             added_at_secs: 0,
+            auto_accept: false,
         };
         s.apply_event(Event::Paired(info.clone()), Instant::now());
         assert_eq!(s.trusted.len(), 1);

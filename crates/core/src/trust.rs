@@ -13,6 +13,7 @@ pub struct TrustedDevice {
     pub auth: [u8; 32],
     pub last_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
+    pub auto_accept: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ struct StoredDevice {
     auth: String,
     last_addr: Option<StoredAddr>,
     added_at_secs: u64,
+    #[serde(default)]
+    auto_accept: bool,
 }
 
 fn now_secs() -> u64 {
@@ -53,6 +56,7 @@ impl TrustedDevice {
             auth,
             last_addr,
             added_at_secs: now_secs(),
+            auto_accept: false,
         }
     }
     fn to_stored(&self) -> StoredDevice {
@@ -66,6 +70,7 @@ impl TrustedDevice {
                 port: a.port(),
             }),
             added_at_secs: self.added_at_secs,
+            auto_accept: self.auto_accept,
         }
     }
     fn from_stored(s: StoredDevice) -> Option<Self> {
@@ -80,6 +85,7 @@ impl TrustedDevice {
                 .last_addr
                 .and_then(|a| format!("{}:{}", a.ip, a.port).parse().ok()),
             added_at_secs: s.added_at_secs,
+            auto_accept: s.auto_accept,
         })
     }
 }
@@ -142,6 +148,23 @@ impl TrustStore {
         }
         drop(guard);
         self.save()
+    }
+
+    pub fn set_auto_accept(&self, device_id: &str, auto_accept: bool) -> Result<bool> {
+        let found = {
+            let mut guard = self.devices.lock().unwrap();
+            match guard.iter_mut().find(|d| d.device_id == device_id) {
+                Some(d) => {
+                    d.auto_accept = auto_accept;
+                    true
+                }
+                None => false,
+            }
+        };
+        if found {
+            self.save()?;
+        }
+        Ok(found)
     }
 
     pub fn remove(&self, device_id: &str) -> Result<bool> {
@@ -213,5 +236,44 @@ mod tests {
         assert!(store.remove("id1").unwrap());
         assert!(store.list().is_empty());
         assert!(!store.remove("id1").unwrap());
+    }
+
+    #[test]
+    fn legacy_json_without_auto_accept_loads_false() {
+        let td = tempfile::tempdir().unwrap();
+        let legacy = r#"[{
+            "device_id": "id1",
+            "name": "One",
+            "server_fp": "0101010101010101010101010101010101010101010101010101010101010101",
+            "auth": "0202020202020202020202020202020202020202020202020202020202020202",
+            "last_addr": null,
+            "added_at_secs": 42
+        }]"#;
+        std::fs::write(td.path().join("trusted.json"), legacy).unwrap();
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        let got = store.find_by_id("id1").unwrap();
+        assert!(!got.auto_accept);
+        assert_eq!(got.added_at_secs, 42);
+    }
+
+    #[test]
+    fn auto_accept_roundtrip_and_set_persists() {
+        let td = tempfile::tempdir().unwrap();
+        let d = TrustedDevice::new("id1".into(), "One".into(), [1u8; 32], [2u8; 32], None);
+        assert!(!d.auto_accept);
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        store.upsert(d).unwrap();
+        assert!(store.set_auto_accept("id1", true).unwrap());
+        assert!(store.find_by_id("id1").unwrap().auto_accept);
+        // persisted to disk and survives reload
+        let text = std::fs::read_to_string(td.path().join("trusted.json")).unwrap();
+        assert!(text.contains("\"auto_accept\": true"), "{text}");
+        let store2 = TrustStore::load_or_empty(td.path()).unwrap();
+        assert!(store2.find_by_id("id1").unwrap().auto_accept);
+        // toggling back off persists too
+        assert!(store2.set_auto_accept("id1", false).unwrap());
+        assert!(!store2.find_by_id("id1").unwrap().auto_accept);
+        // unknown id -> false, no panic
+        assert!(!store2.set_auto_accept("nope", true).unwrap());
     }
 }

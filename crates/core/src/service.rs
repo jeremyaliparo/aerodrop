@@ -34,6 +34,7 @@ pub struct TrustedInfo {
     pub server_fp: [u8; 32],
     pub last_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
+    pub auto_accept: bool,
 }
 
 impl From<&TrustedDevice> for TrustedInfo {
@@ -44,6 +45,7 @@ impl From<&TrustedDevice> for TrustedInfo {
             server_fp: d.server_fp,
             last_addr: d.last_addr,
             added_at_secs: d.added_at_secs,
+            auto_accept: d.auto_accept,
         }
     }
 }
@@ -272,6 +274,14 @@ impl ServiceHandle {
             target: target_device_id,
             paths,
         });
+    }
+    pub fn set_auto_accept(&self, device_id: &str, auto_accept: bool) -> Result<()> {
+        if self.shared.store.set_auto_accept(device_id, auto_accept)? {
+            self.shared.emit_trusted();
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("unknown device"))
+        }
     }
     pub fn remove_trusted(&self, device_id: &str) {
         match self.shared.store.remove(device_id) {
@@ -631,15 +641,27 @@ async fn handle_hello<S>(
         .await;
         return;
     }
-    session(stream, shared.clone(), name, dev.device_id.clone()).await;
+    session(
+        stream,
+        shared.clone(),
+        name,
+        dev.device_id.clone(),
+        dev.auto_accept,
+    )
+    .await;
     let mut active = shared.active.lock().unwrap();
     if active.as_deref() == Some(dev.device_id.as_str()) {
         *active = None;
     }
 }
 
-async fn session<S>(mut stream: S, shared: Arc<Shared>, from_name: String, from_id: String)
-where
+async fn session<S>(
+    mut stream: S,
+    shared: Arc<Shared>,
+    from_name: String,
+    from_id: String,
+    auto_accept: bool,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let offer = match tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream)).await
@@ -670,22 +692,27 @@ where
     }
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
     let total_bytes: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-    let (tx, rx) = oneshot::channel::<bool>();
-    shared.offers.lock().unwrap().insert(transfer_id, tx);
-    shared.emit(Event::Offer {
-        transfer_id,
-        from_device_id: from_id.clone(),
-        from_name: from_name.clone(),
-        entries: entries.clone(),
-        total_bytes,
-    });
-    let accept = tokio::time::timeout(Duration::from_secs(60), rx)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(false);
-    // Drop the pending entry on timeout (respond_offer removes it on response).
-    shared.offers.lock().unwrap().remove(&transfer_id);
+    let accept = if auto_accept {
+        true
+    } else {
+        let (tx, rx) = oneshot::channel::<bool>();
+        shared.offers.lock().unwrap().insert(transfer_id, tx);
+        shared.emit(Event::Offer {
+            transfer_id,
+            from_device_id: from_id.clone(),
+            from_name: from_name.clone(),
+            entries: entries.clone(),
+            total_bytes,
+        });
+        let accept = tokio::time::timeout(Duration::from_secs(60), rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+        // Drop the pending entry on timeout (respond_offer removes it on response).
+        shared.offers.lock().unwrap().remove(&transfer_id);
+        accept
+    };
     if !accept {
         let _ = write_message(
             &mut stream,
@@ -1808,6 +1835,92 @@ mod tests {
             assert!(format!("{err:#}").contains("receiver rejected"), "{err:#}");
             assert!(walk_parts(a.dir.path()).is_empty(), "no .part leftovers");
             assert!(a.downloads().join("b.txt").is_dir());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_accept_skips_offer_and_receives() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            // hold mode proves no Offer is needed: the harness would wait forever
+            a.accept.store(2, Ordering::SeqCst);
+            a.handle
+                .set_auto_accept(&b.handle.device_id(), true)
+                .unwrap();
+            assert!(
+                a.handle
+                    .trusted()
+                    .iter()
+                    .find(|t| t.device_id == b.handle.device_id())
+                    .unwrap()
+                    .auto_accept
+            );
+            // unknown id errors
+            assert!(a.handle.set_auto_accept("nope", true).is_err());
+            let payload = patterned(1024 * 1024 + 7, 5);
+            let src = b.dir.path().join("auto.bin");
+            fs::write(&src, &payload).unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            // scan receiver events until Finished: no Offer may appear
+            let mut saw_offer = false;
+            let mut finished_ok = false;
+            while let Some(ev) = a.rx.recv().await {
+                match ev {
+                    Event::Offer { .. } => saw_offer = true,
+                    Event::Finished {
+                        direction: Direction::Incoming,
+                        ok,
+                        ..
+                    } => {
+                        finished_ok = ok;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!saw_offer, "auto-accept must not emit Offer");
+            assert!(finished_ok);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "sender finished: {msg}");
+            assert_eq!(fs::read(a.downloads().join("auto.bin")).unwrap(), payload);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_no_auto_accept_still_offers_and_waits() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            assert!(
+                !a.handle
+                    .trusted()
+                    .iter()
+                    .find(|t| t.device_id == b.handle.device_id())
+                    .unwrap()
+                    .auto_accept
+            );
+            a.accept.store(2, Ordering::SeqCst); // hold the offer
+            let src = b.dir.path().join("held.bin");
+            fs::write(&src, b"wait for it").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (tid, from_id, _name) = wait_offer(&mut a.rx).await;
+            assert_eq!(from_id, b.handle.device_id());
+            // while held, no file lands and sender cannot finish
+            assert!(!a.downloads().join("held.bin").exists());
+            a.handle.respond_offer(tid, true);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(a.downloads().join("held.bin")).unwrap(),
+                b"wait for it"
+            );
         })
         .await
         .unwrap();

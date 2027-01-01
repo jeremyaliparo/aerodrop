@@ -817,6 +817,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_send_items(
     ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_auto_accept(
+    ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_shutdown(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_trusted(
@@ -891,6 +893,8 @@ internal object UniffiLib {
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_send_files(`ptr`: Long,`target`: RustBuffer.ByValue,`paths`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_send_items(`ptr`: Long,`target`: RustBuffer.ByValue,`items`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_set_auto_accept(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`autoAccept`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_shutdown(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1055,6 +1059,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_send_items() and 0xFFFF) != 20612) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_set_auto_accept() and 0xFFFF) != 2978) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_shutdown() and 0xFFFF) != 20384) {
@@ -2253,6 +2260,8 @@ public interface FfiServiceInterface {
     
     fun `sendItems`(`target`: kotlin.String, `items`: List<FfiSendItem>)
     
+    fun `setAutoAccept`(`deviceId`: kotlin.String, `autoAccept`: kotlin.Boolean)
+    
     fun `shutdown`()
     
     fun `trusted`(): List<FfiTrustedInfo>
@@ -2504,6 +2513,21 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
         
         FfiConverterString.lower(`target`),
         FfiConverterSequenceTypeFfiSendItem.lower(`items`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `setAutoAccept`(`deviceId`: kotlin.String, `autoAccept`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_set_auto_accept(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterBoolean.lower(`autoAccept`),_status)
 }
     }
     
@@ -2859,6 +2883,8 @@ data class FfiTrustedInfo (
     var `lastAddr`: kotlin.String?
     , 
     var `addedAtSecs`: kotlin.ULong
+    , 
+    var `autoAccept`: kotlin.Boolean
     
 ){
     
@@ -2880,6 +2906,7 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -2888,7 +2915,8 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
             FfiConverterString.allocationSize(value.`name`) +
             FfiConverterString.allocationSize(value.`serverFp`) +
             FfiConverterOptionalString.allocationSize(value.`lastAddr`) +
-            FfiConverterULong.allocationSize(value.`addedAtSecs`)
+            FfiConverterULong.allocationSize(value.`addedAtSecs`) +
+            FfiConverterBoolean.allocationSize(value.`autoAccept`)
     )
 
     override fun write(value: FfiTrustedInfo, buf: ByteBuffer) {
@@ -2897,6 +2925,7 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
             FfiConverterString.write(value.`serverFp`, buf)
             FfiConverterOptionalString.write(value.`lastAddr`, buf)
             FfiConverterULong.write(value.`addedAtSecs`, buf)
+            FfiConverterBoolean.write(value.`autoAccept`, buf)
     }
 }
 

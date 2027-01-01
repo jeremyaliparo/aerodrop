@@ -633,6 +633,9 @@ impl AeroApp {
             let forget_target = dev.device_id.clone();
             let aa_target = dev.device_id.clone();
             let aa_on = dev.auto_accept;
+            let aa_label_id =
+                gpui::ElementId::Name(format!("autoaccept-label-{}", dev.device_id).into());
+            let aa_target_label = dev.device_id.clone();
 
             let send_btn = if queue_nonempty && online {
                 primary_btnbase(send_id.clone())
@@ -733,7 +736,25 @@ impl AeroApp {
                                             cx.notify();
                                         })),
                                 )
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("auto-accept")),
+                                .child(
+                                    div()
+                                        .id(aa_label_id)
+                                        .px_1()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("auto-accept")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match &this.handle {
+                                                Some(h) => {
+                                                    let _ =
+                                                        h.set_auto_accept(&aa_target_label, !aa_on);
+                                                }
+                                                None => this.toast("Starting…".to_string()),
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
                 .child(send_btn)

@@ -54,15 +54,25 @@ android {
 //   cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p aerodrop-ffi
 tasks.register<Exec>("buildRustLib") {
     workingDir = rootProject.file("..")
-    // Use the rustup gnullvm toolchain (has the aarch64-linux-android std);
-    // the Flock host toolchain does not.
-    val rustup = System.getenv("USERPROFILE") + "\\.cargo\\bin\\rustup.exe"
-    commandLine(
-        rustup, "run", "stable-x86_64-pc-windows-gnullvm",
-        "cargo", "ndk", "-t", "arm64-v8a",
-        "-o", "android/app/src/main/jniLibs",
-        "build", "--release", "-p", "aerodrop-ffi"
-    )
+    val isWindows = System.getProperty("os.name").lowercase().contains("windows")
+    val userProfile = System.getenv("USERPROFILE")
+    val winRustup = if (userProfile != null) file("$userProfile\\.cargo\\bin\\rustup.exe") else null
+    if (isWindows && winRustup != null && winRustup.exists()) {
+        // Use the rustup gnullvm toolchain (has the aarch64-linux-android std);
+        // the Flock host toolchain does not.
+        commandLine(
+            winRustup.absolutePath, "run", "stable-x86_64-pc-windows-gnullvm",
+            "cargo", "ndk", "-t", "arm64-v8a",
+            "-o", "android/app/src/main/jniLibs",
+            "build", "--release", "-p", "aerodrop-ffi"
+        )
+    } else {
+        commandLine(
+            "cargo", "ndk", "-t", "arm64-v8a",
+            "-o", "android/app/src/main/jniLibs",
+            "build", "--release", "-p", "aerodrop-ffi"
+        )
+    }
     onlyIf { file("${rootProject.file("..")}/crates/ffi/Cargo.toml").exists() }
     inputs.dir(rootProject.file("../crates"))
     inputs.file(rootProject.file("../Cargo.toml"))

@@ -92,6 +92,17 @@ on the device); phone and PC must be on the same Wi-Fi, and the PC firewall
 must allow AeroDrop. No Gradle wrapper is committed — use the installed
 Gradle above.
 
+## Performance / speed troubleshooting
+
+Every AeroDrop connection sets `TCP_NODELAY` and 4 MiB send/receive socket
+buffers (both directions, control + data streams), and the Android app holds
+a high-performance Wi-Fi lock while running — default OS buffers (~64 KB)
+otherwise cap throughput at roughly `buffers ÷ RTT` per stream regardless of
+link rate. If transfers still look slow, first check the link itself with
+`netsh wlan show interfaces` (radio type, band/channel, RX/TX rates, signal)
+on the PC, and share those numbers plus which direction is slow when
+reporting the issue.
+
 ## Bench / usage
 
 Timing is wall-clock around the transfer call (handshake included on

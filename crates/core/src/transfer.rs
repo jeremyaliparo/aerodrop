@@ -74,11 +74,24 @@ pub(crate) fn rand_bytes<const N: usize>() -> [u8; N] {
 
 // ---------------- sender ----------------
 
+pub(crate) const SOCKET_BUFFER_BYTES: usize = 4 << 20;
+
+/// Best-effort TCP tuning: TCP_NODELAY + 4 MiB send/recv buffers.
+/// Default OS buffers (~64 KB) cap throughput at roughly
+/// `buffers / RTT` per stream (the 32–36 MB/s complaint on a 2402 Mbps link).
+pub(crate) fn tune_tcp(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let s = socket2::SockRef::from(tcp);
+    let _ = s.set_send_buffer_size(SOCKET_BUFFER_BYTES);
+    let _ = s.set_recv_buffer_size(SOCKET_BUFFER_BYTES);
+}
+
 pub(crate) async fn tls_client(
     addr: SocketAddr,
     pinned_fp: [u8; 32],
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let tcp = TcpStream::connect(addr).await?;
+    tune_tcp(&tcp);
     let cfg = crate::tls::client_config(pinned_fp)?;
     let connector = tokio_rustls::TlsConnector::from(cfg);
     let server_name = rustls::pki_types::ServerName::try_from("aerodrop".to_string())?;
@@ -573,4 +586,32 @@ where
     )
     .await?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tune_tcp_sets_nodelay_and_large_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        tune_tcp(&client);
+        tune_tcp(&accepted);
+        for stream in [&client, &accepted] {
+            assert!(stream.nodelay().unwrap(), "TCP_NODELAY off");
+            let sock = socket2::SockRef::from(stream);
+            let send = sock.send_buffer_size().unwrap();
+            let recv = sock.recv_buffer_size().unwrap();
+            println!(
+                "getsockopt send_buffer={send} recv_buffer={recv} (requested {})",
+                SOCKET_BUFFER_BYTES
+            );
+            assert!(send >= 1 << 20, "send buffer {send} < 1 MiB");
+            assert!(recv >= 1 << 20, "recv buffer {recv} < 1 MiB");
+        }
+    }
 }

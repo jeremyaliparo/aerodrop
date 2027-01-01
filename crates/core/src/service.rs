@@ -424,6 +424,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, cfg: Arc<rustls
     while !shared.shutdown.load(Ordering::SeqCst) {
         match listener.accept().await {
             Ok((tcp, _)) => {
+                crate::transfer::tune_tcp(&tcp);
                 let sh = shared.clone();
                 let acc = acceptor.clone();
                 tokio::spawn(async move {

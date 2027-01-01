@@ -34,6 +34,56 @@ cargo build --release -p aerodrop-desktop
 cargo test --workspace
 ```
 
+## Binary sizes & build speed
+
+Release binaries used to be built with the default profile (no LTO, 16
+codegen units, unstripped symbols) and the APK was a debug build (no R8, no
+resource shrinking). The workspace now sets `[profile.release]` with
+`opt-level = 3`, `panic = "abort"`, `strip = true` — free size wins at
+~zero compile cost — and deliberately **no LTO / single codegen unit by
+default**, because thin-LTO + `codegen-units = 1` makes every cold build
+minutes slower for a few extra MB. For minimum-size builds only, an
+optional `[profile.dist]` (thin LTO, 1 CGU) is available:
+`cargo build --profile dist -p aerodrop-desktop`.
+
+Sizes (before → after, default `--release` profile):
+
+| artifact | before | after (`--release`) | after (`--profile dist`) |
+| --- | --- | --- | --- |
+| `aerodrop.exe` | 28,488,704 B | 18,918,912 B | 13,553,664 B |
+| `aero-bench.exe` | ~5.9 MB | 3,787,264 B | 3,248,640 B |
+| `libaerodrop_ffi.so` | 5,549,336 B | 2,895,656 B | 2,580,944 B |
+| APK | 17,510,446 B (debug) | 4,400,969 B (release) | 4,089,673 B |
+
+The Android release build uses R8 minification + resource shrinking
+(`assembleRelease`, signed with the debug key so it installs as an update
+over the debug-signed app, preserving app data/trust). The irreducible
+bulk is GPUI's DirectX/DirectWrite text/rendering stack on desktop and
+Compose/AndroidX + ML Kit + JNA on Android. `aero-bench selftest` still
+passes (134 MiB in ~0.05 s on loopback, ~2700 MB/s).
+
+Build speed:
+
+- All worktrees share one out-of-repo target dir (`../.cargo-target` via
+  `.cargo/config.toml`), so dependency artifacts are compiled once and
+  reused across checkouts: cold release build ~2m24s, no-op rebuild
+  ~0.6s, a one-file desktop edit relink ~7s. Keep `target\` paths in
+  commands pointed at `..\.cargo-target\release\...`.
+- Gradle keeps its daemon and uses parallel execution + build caching
+  (`android/gradle.properties`); a no-op `assembleDebug` is ~1–2s and a
+  one-line Kotlin edit ~8s. The `buildRustLib` task declares
+  inputs/outputs, so the cargo-ndk call is skipped when nothing changed.
+  (Configuration-cache is intentionally off: the Exec task holds Project
+  references that cannot be serialized into the cache.)
+
+Rebuild the shipped artifacts:
+
+```
+cargo build --release -p aerodrop-desktop -p aerodrop-bench
+cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p aerodrop-ffi
+C:\tools\gradle-8.14.3\bin\gradle.bat -p android :app:assembleRelease
+```
+
 ## Desktop app (Windows)
 
 ```
@@ -60,7 +110,7 @@ Kotlin bindings live in
 
 ```
 cargo build --release -p aerodrop-ffi
-cargo run -p aerodrop-ffi --bin uniffi-bindgen -- generate --library target\release\aerodrop_ffi.dll --language kotlin --out-dir android\app\src\main\java\com\aerodrop\ffi\generated
+cargo run -p aerodrop-ffi --bin uniffi-bindgen -- generate --library ..\.cargo-target\release\aerodrop_ffi.dll --language kotlin --out-dir android\app\src\main\java\com\aerodrop\ffi\generated
 ```
 
 (On Android the cdylib is `libaerodrop_ffi.so` for each ABI via cargo-ndk —
@@ -120,13 +170,13 @@ Rates are decimal MB/s (bytes/1e6/s). `serve` prints `fingerprint=`,
 `token=` (current pair token) and `addr=` lines, takes one transfer, exits.
 
 ```
-target\release\aero-bench.exe selftest                     # 512 MiB, K=4 (pairs in-process)
-target\release\aero-bench.exe selftest --sweep             # 256 MiB at K=1,2,4,8
-target\release\aero-bench.exe serve --identity-dir C:\id --dest C:\inbox [--discard]
-target\release\aero-bench.exe pair --uri <aerodrop://...> --identity-dir C:\bench-id   # pair only, prints paired=<device_id>
-target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --file C:\path\file.txt
-target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --bytes 536870912 --streams 8
-target\release\aero-bench.exe send --as C:\bench-id --file C:\path\file.txt   # as an already-paired identity (stored trust; --target <device_id> if several)
+..\.cargo-target\release\aero-bench.exe selftest                     # 512 MiB, K=4 (pairs in-process)
+..\.cargo-target\release\aero-bench.exe selftest --sweep             # 256 MiB at K=1,2,4,8
+..\.cargo-target\release\aero-bench.exe serve --identity-dir C:\id --dest C:\inbox [--discard]
+..\.cargo-target\release\aero-bench.exe pair --uri <aerodrop://...> --identity-dir C:\bench-id   # pair only, prints paired=<device_id>
+..\.cargo-target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --file C:\path\file.txt
+..\.cargo-target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --bytes 536870912 --streams 8
+..\.cargo-target\release\aero-bench.exe send --as C:\bench-id --file C:\path\file.txt   # as an already-paired identity (stored trust; --target <device_id> if several)
 ```
 
 `send --token` pairs first (using its own ephemeral identity), then sends

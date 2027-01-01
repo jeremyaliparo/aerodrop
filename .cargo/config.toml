@@ -1,2 +1,7 @@
+[build]
+# Shared across all worktrees: personal\.cargo-target (paths resolve
+# relative to the directory containing .cargo).
+target-dir = "../.cargo-target"
+
 [env]
 GPUI_FXC_PATH = { value = "tools/fxc.cmd", relative = true }

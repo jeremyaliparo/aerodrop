@@ -23,11 +23,13 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -62,6 +64,9 @@ tasks.register<Exec>("buildRustLib") {
         "build", "--release", "-p", "aerodrop-ffi"
     )
     onlyIf { file("${rootProject.file("..")}/crates/ffi/Cargo.toml").exists() }
+    inputs.dir(rootProject.file("../crates"))
+    inputs.file(rootProject.file("../Cargo.toml"))
+    outputs.dir("src/main/jniLibs")
 }
 tasks.named("preBuild") {
     dependsOn("buildRustLib")

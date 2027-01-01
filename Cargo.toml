@@ -1,3 +1,16 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/bench", "crates/desktop", "crates/ffi"]
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+panic = "abort"
+strip = true
+
+# Minimum-size builds only (slow): cargo build --profile dist
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
@@ -212,6 +213,17 @@ fun MainScreen(controller: AeroDropController) {
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = dev.autoAccept,
+                                        onCheckedChange = { controller.setAutoAccept(dev.deviceId, it) },
+                                    )
+                                    Text(
+                                        "Auto-accept",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                             Button(onClick = {
                                 pendingDevice = dev.deviceId
@@ -265,7 +277,10 @@ fun MainScreen(controller: AeroDropController) {
                                     .clip(RoundedCornerShape(4.dp)),
                             )
                             Text(
-                                "${fmtBytes(t.bytes)} / ${fmtBytes(t.total)}",
+                                "${fmtBytes(t.bytes)} / ${fmtBytes(t.total)}" +
+                                    (t.avgMbps?.let {
+                                        " · ${String.format(java.util.Locale.US, "%.1f", it)} MB/s avg"
+                                    } ?: ""),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

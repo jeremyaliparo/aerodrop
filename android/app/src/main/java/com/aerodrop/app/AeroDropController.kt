@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -35,6 +36,8 @@ data class UiTransfer(
     val total: ULong = 0uL,
     val samples: List<Pair<Long, ULong>> = emptyList(),
     val finished: Triple<Boolean, String, Long>? = null,
+    val startedAtMs: Long? = null,
+    val avgMbps: Double? = null,
 ) {
     fun speedMbps(nowMs: Long): Double {
         val first = samples.firstOrNull() ?: return 0.0
@@ -109,6 +112,41 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
     private var startRequested = false
     private val startLock = Any()
     private val openUris = ConcurrentHashMap<ULong, Uri>()
+
+    // Held only while a transfer is active (reference-counted off, timed acquire).
+    private val transferWakeLock: PowerManager.WakeLock by lazy {
+        (appContext.getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aerodrop:transfer")
+            .also { it.setReferenceCounted(false) }
+    }
+
+    @Volatile
+    private var wakeLockHeld = false
+
+    fun refreshTransferWakeLock(active: Boolean) {
+        try {
+            if (active && !wakeLockHeld) {
+                transferWakeLock.acquire(10 * 60 * 1000L)
+                wakeLockHeld = true
+            } else if (!active && wakeLockHeld) {
+                transferWakeLock.release()
+                wakeLockHeld = false
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setAutoAccept(deviceId: String, enabled: Boolean) {
+        val svc = service ?: run {
+            toast("Starting…")
+            return
+        }
+        try {
+            svc.setAutoAccept(deviceId, enabled)
+        } catch (e: Exception) {
+            toast("Failed: ${e.message}")
+        }
+    }
 
     fun ensureStarted() {
         synchronized(startLock) {
@@ -212,6 +250,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
             }
             handedOff = true
             svc.sendItems(deviceId, items)
+            refreshTransferWakeLock(true)
             return true
         } catch (e: Exception) {
             // Only close fds if sendItems was never invoked: once invoked,
@@ -258,13 +297,14 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                         s.trusted.firstOrNull { it.deviceId == event.target }?.name ?: event.target
                     val idx = s.transfers.indexOfFirst { it.id == event.transferId && it.incoming == incoming }
                     val row = if (idx >= 0) s.transfers[idx] else UiTransfer(
-                        event.transferId, incoming, targetLabel,
+                        event.transferId, incoming, targetLabel, startedAtMs = now,
                     )
                     val samples = (row.samples + (now to event.bytes))
                         .filter { now - it.first <= 2000 }
                     val updated = row.copy(bytes = event.bytes, total = event.total, samples = samples)
                     val list = if (idx >= 0) s.transfers.toMutableList().also { it[idx] = updated }
                     else s.transfers + updated
+                    refreshTransferWakeLock(true)
                     s.copy(transfers = list.takeLast(8))
                 }
                 is FfiEvent.Finished -> {
@@ -275,13 +315,21 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                     val row = if (idx >= 0) s.transfers[idx] else UiTransfer(
                         event.transferId, incoming, targetLabel,
                     )
+                    val finalBytes = if (event.ok && row.total > 0uL) row.total else row.bytes
+                    val avg = row.startedAtMs?.let { st ->
+                        val dt = (now - st) / 1000.0
+                        if (dt >= 0.05 && finalBytes > 0uL) finalBytes.toDouble() / 1e6 / dt else null
+                    }
                     val done = row.copy(
-                        bytes = if (event.ok && row.total > 0uL) row.total else row.bytes,
+                        bytes = finalBytes,
                         finished = Triple(event.ok, event.message, now),
+                        avgMbps = avg,
                     )
                     val list = if (idx >= 0) s.transfers.toMutableList().also { it[idx] = done }
                     else s.transfers + done
-                    s.copy(transfers = list.takeLast(8))
+                    val capped = list.takeLast(8)
+                    refreshTransferWakeLock(capped.any { it.finished == null })
+                    s.copy(transfers = capped)
                 }
                 is FfiEvent.Paired -> {
                     val trusted = s.trusted.filter { it.deviceId != event.device.deviceId } + event.device

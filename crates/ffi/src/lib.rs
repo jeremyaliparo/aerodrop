@@ -369,6 +369,12 @@ impl FfiService {
             .map_err(|e| FfiError::from(e.to_string()))?;
         let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let mut cfg = ServiceConfig::new(&config.name, PathBuf::from(&config.config_dir));
+        #[cfg(test)]
+        {
+            // Bind loopback in unit tests so `cargo test` never triggers Windows Firewall prompts.
+            cfg.bind = std::net::IpAddr::from([127, 0, 0, 1]);
+            cfg.advertise_ip = Some(std::net::IpAddr::from([127, 0, 0, 1]));
+        }
         cfg.port = config.port;
         cfg.enable_mdns = config.enable_mdns;
         cfg.streams = if config.streams == 0 {

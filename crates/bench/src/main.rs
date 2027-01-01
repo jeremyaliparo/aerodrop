@@ -57,14 +57,19 @@ enum Cmd {
         #[arg(long)]
         discard: bool,
     },
-    /// Pair (with --token) then send bytes or a file.
+    /// Pair (with --token) then send bytes or a file; or send as an
+    /// already-paired identity with --as <identity-dir>.
     Send {
         #[arg(long)]
-        addr: String,
+        addr: Option<String>,
         #[arg(long)]
-        fp: String,
+        fp: Option<String>,
         #[arg(long)]
         token: Option<String>,
+        #[arg(long = "as", conflicts_with = "token")]
+        as_dir: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long)]
         identity_dir: Option<PathBuf>,
         #[arg(long)]
@@ -271,9 +276,11 @@ async fn serve(
 }
 
 struct SendArgs {
-    addr_s: String,
-    fp_s: String,
+    addr_s: Option<String>,
+    fp_s: Option<String>,
     token_s: Option<String>,
+    as_dir: Option<PathBuf>,
+    target: Option<String>,
     identity_dir: Option<PathBuf>,
     name: Option<String>,
     bytes: Option<u64>,
@@ -287,6 +294,8 @@ async fn send(args: SendArgs) -> Result<()> {
         addr_s,
         fp_s,
         token_s,
+        as_dir,
+        target,
         identity_dir,
         name,
         bytes,
@@ -294,27 +303,86 @@ async fn send(args: SendArgs) -> Result<()> {
         streams,
         block_kib,
     } = args;
-    let addr: SocketAddr = addr_s
-        .parse()
-        .context("invalid --addr (expected ip:port)")?;
-    let fp = parse_fp(&fp_s)?;
     let block_size = block_bytes(block_kib)?;
-    let identity = match &identity_dir {
-        Some(d) => Identity::load_or_create(d)?,
-        None => ephemeral_identity("send")?.1,
-    };
-    let mut hello = HelloParams {
-        name: name.clone().unwrap_or_else(|| "aero-bench".into()),
-        device_id: hex::encode(identity.fingerprint()),
-        auth: None,
-        server_fp: Some(identity.fingerprint()),
-        // Bench sender never receives; advertised port is a placeholder for pairing.
-        listen_port: 47820,
-    };
-    if let Some(tok) = &token_s {
-        let paired = pair(addr, fp, parse_token(tok)?, &hello).await?;
-        hello.auth = Some(paired.auth);
+    if target.is_some() && as_dir.is_none() {
+        bail!("--target requires --as <identity-dir>");
     }
+    let (addr, fp, hello) = if let Some(dir) = &as_dir {
+        let identity = Identity::load_or_create(dir)?;
+        let store = TrustStore::load_or_empty(dir)?;
+        let devices = store.list();
+        let ids: Vec<String> = devices.iter().map(|d| d.device_id.clone()).collect();
+        let entry = if let Some(tid) = &target {
+            devices
+                .into_iter()
+                .find(|d| &d.device_id == tid)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "target {tid} not in trust store (trusted: {})",
+                        ids.join(", ")
+                    )
+                })?
+        } else if devices.is_empty() {
+            bail!(
+                "no trusted devices in {}, run `aero-bench pair` first",
+                dir.display()
+            );
+        } else if devices.len() == 1 {
+            devices.into_iter().next().expect("len checked")
+        } else {
+            bail!(
+                "multiple trusted devices ({}); specify --target <device_id>",
+                ids.join(", ")
+            );
+        };
+        let addr: SocketAddr = match &addr_s {
+            Some(s) => s.parse().context("invalid --addr (expected ip:port)")?,
+            None => entry.last_addr.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "trusted device {} has no last_addr; pass --addr ip:port",
+                    entry.device_id
+                )
+            })?,
+        };
+        let fp = match &fp_s {
+            Some(s) => parse_fp(s)?,
+            None => entry.server_fp,
+        };
+        let hello = HelloParams {
+            name: name.clone().unwrap_or_else(|| "aero-bench".into()),
+            device_id: hex::encode(identity.fingerprint()),
+            auth: Some(entry.auth),
+            server_fp: Some(identity.fingerprint()),
+            listen_port: 47820,
+        };
+        (addr, fp, hello)
+    } else {
+        let addr_s = addr_s
+            .ok_or_else(|| anyhow::anyhow!("--addr is required (or use --as <identity-dir>)"))?;
+        let fp_s =
+            fp_s.ok_or_else(|| anyhow::anyhow!("--fp is required (or use --as <identity-dir>)"))?;
+        let addr: SocketAddr = addr_s
+            .parse()
+            .context("invalid --addr (expected ip:port)")?;
+        let fp = parse_fp(&fp_s)?;
+        let identity = match &identity_dir {
+            Some(d) => Identity::load_or_create(d)?,
+            None => ephemeral_identity("send")?.1,
+        };
+        let mut hello = HelloParams {
+            name: name.clone().unwrap_or_else(|| "aero-bench".into()),
+            device_id: hex::encode(identity.fingerprint()),
+            auth: None,
+            server_fp: Some(identity.fingerprint()),
+            // Bench sender never receives; advertised port is a placeholder for pairing.
+            listen_port: 47820,
+        };
+        if let Some(tok) = &token_s {
+            let paired = pair(addr, fp, parse_token(tok)?, &hello).await?;
+            hello.auth = Some(paired.auth);
+        }
+        (addr, fp, hello)
+    };
     let (entry_name, size, source): (String, u64, Arc<dyn BlockSource>) = if let Some(path) = &file
     {
         let fname = path
@@ -452,6 +520,8 @@ async fn main() -> Result<()> {
             addr,
             fp,
             token,
+            as_dir,
+            target,
             identity_dir,
             name,
             bytes,
@@ -463,6 +533,8 @@ async fn main() -> Result<()> {
                 addr_s: addr,
                 fp_s: fp,
                 token_s: token,
+                as_dir,
+                target,
                 identity_dir,
                 name,
                 bytes,

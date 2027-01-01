@@ -117,6 +117,7 @@ target\release\aero-bench.exe serve --identity-dir C:\id --dest C:\inbox [--disc
 target\release\aero-bench.exe pair --uri <aerodrop://...> --identity-dir C:\bench-id   # pair only, prints paired=<device_id>
 target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --file C:\path\file.txt
 target\release\aero-bench.exe send --addr <ip:47820> --fp <hex> --token <hex> --bytes 536870912 --streams 8
+target\release\aero-bench.exe send --as C:\bench-id --file C:\path\file.txt   # as an already-paired identity (stored trust; --target <device_id> if several)
 ```
 
 `send --token` pairs first (using its own ephemeral identity), then sends

@@ -1,8 +1,8 @@
 use crate::io::{BlockSink, BlockSource, NullSink};
 use crate::lz4;
 use crate::protocol::{
-    bitset_has, bitset_set, read_message, write_data_header_with_tag, write_message, BlockLayout,
-    Entry, Message, DATA_HEADER_LEN, INLINE_MAX_BYTES, MAX_BLOCK, MAX_CONTROL, PROTOCOL_V3,
+    bitset_has, read_message, write_data_header_with_tag, write_message, BlockLayout, Entry,
+    Message, DATA_HEADER_LEN, INLINE_MAX_BYTES, MAX_BLOCK, MAX_CONTROL, PROTOCOL_V3,
     PROTOCOL_VERSION, TAG_CONTROL, TAG_DATA, TAG_DATA_LZ4,
 };
 use anyhow::{bail, Result};
@@ -30,10 +30,9 @@ pub const LAZY_OPEN_THRESHOLD: usize = 64;
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
 pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
 
-/// Cooperative pause/resume and immediate cancellation handle for an active transfer.
+/// Immediate cancellation handle for an active transfer.
 #[derive(Default)]
 pub struct TransferControl {
-    paused: AtomicBool,
     cancelled: AtomicBool,
     notify: Notify,
 }
@@ -43,41 +42,14 @@ impl TransferControl {
         Self::default()
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
-        if !paused {
-            self.notify.notify_waiters();
-        }
-    }
-
-    #[inline]
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.paused.store(false, Ordering::Release);
         self.notify.notify_waiters();
     }
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
-    }
-
-    /// Blocks while paused; returns `Err("cancelled")` immediately if cancelled.
-    pub async fn wait_if_paused(&self) -> Result<()> {
-        loop {
-            let notified = self.notify.notified();
-            if self.is_cancelled() {
-                bail!("cancelled");
-            }
-            if !self.is_paused() {
-                return Ok(());
-            }
-            notified.await;
-        }
     }
 
     /// Resolves as soon as `cancel()` is called.
@@ -92,9 +64,9 @@ impl TransferControl {
     }
 }
 
-async fn check_control(ctrl: &Option<Arc<TransferControl>>) -> Result<()> {
-    if let Some(c) = ctrl {
-        c.wait_if_paused().await?;
+fn check_cancelled(ctrl: &Option<Arc<TransferControl>>) -> Result<()> {
+    if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
+        bail!("cancelled");
     }
     Ok(())
 }
@@ -269,23 +241,6 @@ impl HashTable {
         }
         Ok(dense)
     }
-    fn snapshot_by_file(&self, layout: &BlockLayout) -> Vec<(usize, Vec<(u32, [u8; 32])>)> {
-        let mut per_file: std::collections::HashMap<usize, Vec<(u32, [u8; 32])>> =
-            std::collections::HashMap::new();
-        for shard in &self.shards {
-            for &(idx, h) in shard.lock().unwrap().iter() {
-                if let Some((file_index, _, _)) = layout.block_location(idx) {
-                    if let Some(first) = layout.first_block_idx(file_index) {
-                        per_file
-                            .entry(file_index)
-                            .or_default()
-                            .push((idx - first, h));
-                    }
-                }
-            }
-        }
-        per_file.into_iter().collect()
-    }
     fn verify_against(&self, total_blocks: usize, expected: &[[u8; 32]]) -> bool {
         if expected.len() != total_blocks {
             return false;
@@ -367,20 +322,6 @@ fn read_fully_into(src: &dyn BlockSource, offset: u64, buf: &mut [u8]) -> std::i
     Ok(())
 }
 
-/// Compute a stable transfer fingerprint for v4 block-level resume checkpoints.
-pub fn compute_transfer_key(sender_id: &str, block_size: u32, entries: &[Entry]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(sender_id.as_bytes());
-    h.update(&block_size.to_be_bytes());
-    for e in entries {
-        h.update(&[if e.is_dir { 1 } else { 0 }]);
-        h.update(&(e.rel_path.len() as u32).to_be_bytes());
-        h.update(e.rel_path.as_bytes());
-        h.update(&e.size.to_be_bytes());
-    }
-    *h.finalize().as_bytes()
-}
-
 // ---------------- sender ----------------
 
 #[derive(Default)]
@@ -392,7 +333,7 @@ pub struct SendOpts {
     pub disable_compression: bool,
     /// Force Protocol v3 handshake (for backward-compatibility testing).
     pub force_v3: bool,
-    /// Optional cooperative pause/cancel handle.
+    /// Optional cancellation handle.
     pub control: Option<Arc<TransferControl>>,
 }
 
@@ -528,7 +469,7 @@ pub async fn connect_and_send(
         // Hyper-Drop v4 inline fast-path: zero extra TCP/TLS sockets!
         let mut lz4_scratch = Vec::new();
         for idx in needed {
-            check_control(&opts.control).await?;
+            check_cancelled(&opts.control)?;
             let (file_index, offset, len) = layout
                 .block_location(idx)
                 .ok_or_else(|| anyhow::anyhow!("bad block {idx}"))?;
@@ -594,7 +535,7 @@ pub async fn connect_and_send(
                 write_message(&mut stream, &Message::Attach { token }).await?;
                 let mut lz4_scratch = Vec::new();
                 loop {
-                    check_control(&ctrl).await?;
+                    check_cancelled(&ctrl)?;
                     let pos = next.fetch_add(1, Ordering::Relaxed);
                     if pos >= total_needed {
                         break;
@@ -722,9 +663,6 @@ struct SinkManager {
     lazy: bool,
     discard: bool,
     target: Option<Arc<dyn crate::target::ReceiveTarget>>,
-    transfer_key: Option<[u8; 32]>,
-    protocol_version: u16,
-    block_size: u32,
     entries: Vec<Entry>,
     sanitized: Vec<String>,
     slots: Mutex<Vec<Option<Arc<dyn BlockSink>>>>,
@@ -753,23 +691,10 @@ impl SinkManager {
         let e = &self.entries[file_index];
         let rel = &self.sanitized[file_index];
         let file_id = file_index as u64;
-        let sink = if self.protocol_version >= PROTOCOL_VERSION {
-            if let Some(key) = &self.transfer_key {
-                let (s, _) = t
-                    .open_resumable(key, file_id, rel, e.size, self.block_size)
-                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
-                s
-            } else {
-                t.open(file_id, rel, e.size)
-                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?
-            }
-        } else {
-            t.open(file_id, rel, e.size)
-                .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?
-        };
-        if self.protocol_version < PROTOCOL_VERSION {
-            sink.set_len(e.size)?;
-        }
+        let sink = t
+            .open(file_id, rel, e.size)
+            .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
+        sink.set_len(e.size)?;
         self.opened.lock().unwrap().push(file_id);
         let mut guard = self.slots.lock().unwrap();
         guard[file_index] = Some(sink.clone());
@@ -931,7 +856,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        check_control(&ctx.control).await?;
+        check_cancelled(&ctx.control)?;
         let mut tag = [0u8; 1];
         let n = tokio::select! {
             biased;
@@ -959,7 +884,6 @@ pub struct DataPhaseOpts {
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
     pub target: Option<Arc<dyn crate::target::ReceiveTarget>>,
     pub protocol_version: u16,
-    pub transfer_key: Option<[u8; 32]>,
     pub control: Option<Arc<TransferControl>>,
 }
 
@@ -967,28 +891,6 @@ fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: 
     if let Some(t) = target {
         for file_id in opened {
             t.abort(*file_id);
-        }
-    }
-}
-
-fn save_or_abort_opened(
-    target: &Option<Arc<dyn crate::target::ReceiveTarget>>,
-    transfer_key: Option<&[u8; 32]>,
-    opened: &[u64],
-    hashes: &HashTable,
-    layout: &BlockLayout,
-) {
-    let Some(t) = target else { return };
-    let Some(key) = transfer_key else {
-        abort_opened(target, opened);
-        return;
-    };
-    let mut map: std::collections::HashMap<usize, Vec<(u32, [u8; 32])>> =
-        hashes.snapshot_by_file(layout).into_iter().collect();
-    for &file_id in opened {
-        let verified = map.remove(&(file_id as usize)).unwrap_or_default();
-        if !t.save_resume(key, file_id, &verified) {
-            t.abort(file_id);
         }
     }
 }
@@ -1037,7 +939,6 @@ where
     let filled_blocks = Arc::new(AtomicU32::new(0));
     let hashes = HashTable::new();
     let received = Arc::new(AtomicU64::new(0));
-    let mut have_blocks: Vec<u8> = Vec::new();
     let mut eager_opened: Vec<u64> = Vec::new();
     let mut eager_sinks: Vec<Option<Arc<dyn BlockSink>>> = Vec::with_capacity(entries.len());
 
@@ -1069,39 +970,11 @@ where
             } else {
                 let t = target.as_ref().expect("target present when not discarding");
                 let file_id = idx as u64;
-                let (sink, resumed) = if use_v4 {
-                    if let Some(key) = &opts.transfer_key {
-                        t.open_resumable(key, file_id, rel, e.size, block_size)
-                            .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?
-                    } else {
-                        (
-                            t.open(file_id, rel, e.size)
-                                .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?,
-                            Vec::new(),
-                        )
-                    }
-                } else {
-                    (
-                        t.open(file_id, rel, e.size)
-                            .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?,
-                        Vec::new(),
-                    )
-                };
+                let sink = t
+                    .open(file_id, rel, e.size)
+                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
                 eager_opened.push(file_id);
-                if resumed.is_empty() {
-                    sink.set_len(e.size)?;
-                } else if let Some(first_global) = layout.first_block_idx(idx) {
-                    for (local_idx, hash) in resumed {
-                        let global_idx = first_global + local_idx;
-                        if let Some((_, _, blen)) = layout.block_location(global_idx) {
-                            block_state[global_idx as usize].store(BLOCK_DONE, Ordering::Release);
-                            filled_blocks.fetch_add(1, Ordering::Release);
-                            hashes.insert(global_idx, hash);
-                            received.fetch_add(blen as u64, Ordering::Relaxed);
-                            bitset_set(&mut have_blocks, global_idx);
-                        }
-                    }
-                }
+                sink.set_len(e.size)?;
                 // For empty files in a lazy batch, release the fd immediately.
                 if lazy {
                     eager_sinks.push(None);
@@ -1114,6 +987,7 @@ where
     })();
 
     if let Err(e) = prepare {
+        drop(eager_sinks);
         abort_opened(&target, &eager_opened);
         let _ = write_message(
             &mut control,
@@ -1130,7 +1004,7 @@ where
         Message::AcceptV4 {
             accept: true,
             token,
-            have_blocks,
+            have_blocks: Vec::new(),
         }
     } else {
         Message::Accept {
@@ -1138,7 +1012,11 @@ where
             token,
         }
     };
-    write_message(&mut control, &accept_msg).await?;
+    if let Err(e) = write_message(&mut control, &accept_msg).await {
+        drop(eager_sinks);
+        abort_opened(&target, &eager_opened);
+        return Err(e);
+    }
     if let Some(cb) = &opts.on_accepted {
         cb();
     }
@@ -1147,9 +1025,6 @@ where
         lazy,
         discard,
         target: target.clone(),
-        transfer_key: opts.transfer_key,
-        protocol_version: proto_ver,
-        block_size,
         entries: entries.to_vec(),
         sanitized: sanitized.to_vec(),
         slots: Mutex::new(eager_sinks),
@@ -1222,7 +1097,7 @@ where
     let ctrl_handle = tokio::spawn(async move {
         let res = async {
             loop {
-                check_control(&ctrl_ctx.control).await?;
+                check_cancelled(&ctrl_ctx.control)?;
                 let mut tag = [0u8; 1];
                 tokio::select! {
                     biased;
@@ -1321,18 +1196,13 @@ where
     }
 
     let opened = sink_mgr.take_opened();
-    let cancelled = opts.control.as_ref().is_some_and(|c| c.is_cancelled());
+    // Release all sink file handles before aborting or committing (critical on Windows
+    // so remove_file/rename cannot fail with ERROR_SHARING_VIOLATION).
+    drop(sink_mgr);
 
     if let Some(msg) = loop_err {
-        if cancelled {
-            // Explicit user cancel always deletes partials & resume checkpoints.
-            abort_opened(&target, &opened);
-        } else if use_v4 {
-            // Unexpected network drop preserves verified partial blocks for resume.
-            save_or_abort_opened(&target, opts.transfer_key.as_ref(), &opened, &hashes, &layout);
-        } else {
-            abort_opened(&target, &opened);
-        }
+        // Always delete partial files on cancel or disconnect so disk space is never leaked.
+        abort_opened(&target, &opened);
         let _ = write_message(
             &mut wr,
             &Message::Done {
@@ -1363,9 +1233,6 @@ where
         .await;
         bail!("{msg}");
     }
-
-    // Release any remaining sink handles before rename/commit (critical on Windows).
-    drop(sink_mgr);
 
     if !discard {
         let t = target.as_ref().expect("target present when not discarding");

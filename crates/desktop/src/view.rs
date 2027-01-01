@@ -1345,11 +1345,11 @@ impl AeroApp {
                     .text_color(pal.text_secondary)
                     .child("Cipher: AES-128-GCM")
                     .child("Inline ≤2 MiB · LZ4")
-                    .child("Resumable · BLAKE3"),
+                    .child("24-stream · BLAKE3"),
             );
         }
 
-        // Active transfer spotlight rows with Pause/Resume + Cancel, spring progress + GPU sparkline.
+        // Active transfer spotlight rows with Cancel, spring progress + GPU sparkline.
         let mut has_any = false;
         let active_rows: Vec<_> = self
             .state
@@ -1361,7 +1361,6 @@ impl AeroApp {
         for t in active_rows {
             has_any = true;
             let tid = t.id;
-            let is_paused = t.paused;
             let frac = (t.percent() / 100.0) as f32;
             let speed = t.speed_mbps(now);
             let dir_icon = if t.direction == Direction::Incoming {
@@ -1369,21 +1368,15 @@ impl AeroApp {
             } else {
                 icons::ICON_ARROW_UP
             };
-            let dir_label = if is_paused {
-                "Paused"
-            } else if t.direction == Direction::Incoming {
+            let dir_label = if t.direction == Direction::Incoming {
                 "Receiving"
             } else {
                 "Sending"
             };
-            let eta_label = if is_paused {
-                "Paused — tap Resume to continue".to_string()
-            } else {
-                match t.eta_secs(now) {
-                    Some(s) if s >= 1.0 => format!("{s:.0}s left"),
-                    Some(_) => "Finishing…".to_string(),
-                    None => "Calculating ETA…".to_string(),
-                }
+            let eta_label = match t.eta_secs(now) {
+                Some(s) if s >= 1.0 => format!("{s:.0}s left"),
+                Some(_) => "Finishing…".to_string(),
+                None => "Calculating ETA…".to_string(),
             };
             let file_summary = if t.files.is_empty() {
                 None
@@ -1391,18 +1384,13 @@ impl AeroApp {
                 Some(summarize_files(&t.files))
             };
             let row_id = format!("prog-{}-{}", t.id, t.direction as u8);
-            let pause_id = gpui::ElementId::Name(format!("pause-{tid}-{}", t.direction as u8).into());
             let cancel_id = gpui::ElementId::Name(format!("cancel-{tid}-{}", t.direction as u8).into());
 
             col = col.child(
                 div()
                     .rounded_xl()
                     .border_1()
-                    .border_color(if is_paused {
-                        pal.status_warning
-                    } else {
-                        pal.border_strong
-                    })
+                    .border_color(pal.border_strong)
                     .bg(pal.bg_subtle)
                     .p_3()
                     .flex()
@@ -1427,33 +1415,17 @@ impl AeroApp {
                                             .px_2()
                                             .py(px(2.))
                                             .rounded_full()
-                                            .bg(if is_paused {
-                                                pal.status_warning_soft
-                                            } else {
-                                                pal.accent_soft
-                                            })
+                                            .bg(pal.accent_soft)
                                             .flex()
                                             .items_center()
                                             .gap_1()
                                             .text_xs()
-                                            .text_color(if is_paused {
-                                                pal.status_warning
-                                            } else {
-                                                pal.accent_primary
-                                            })
+                                            .text_color(pal.accent_primary)
                                             .child(
                                                 svg()
-                                                    .data(if is_paused {
-                                                        icons::ICON_PAUSE
-                                                    } else {
-                                                        dir_icon
-                                                    })
+                                                    .data(dir_icon)
                                                     .size(px(11.))
-                                                    .text_color(if is_paused {
-                                                        pal.status_warning
-                                                    } else {
-                                                        pal.accent_primary
-                                                    }),
+                                                    .text_color(pal.accent_primary),
                                             )
                                             .child(dir_label),
                                     )
@@ -1477,39 +1449,8 @@ impl AeroApp {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_paused {
-                                                pal.status_warning
-                                            } else {
-                                                pal.accent_cyan
-                                            })
-                                            .child(if is_paused {
-                                                "Paused".to_string()
-                                            } else {
-                                                format!("{speed:.1} MB/s")
-                                            }),
-                                    )
-                                    .child(
-                                        secondary_btn(pause_id, pal)
-                                            .px_2()
-                                            .py(px(3.))
-                                            .text_xs()
-                                            .child(
-                                                svg()
-                                                    .data(if is_paused {
-                                                        icons::ICON_PLAY
-                                                    } else {
-                                                        icons::ICON_PAUSE
-                                                    })
-                                                    .size(px(10.))
-                                                    .text_color(pal.text_primary),
-                                            )
-                                            .child(if is_paused { "Resume" } else { "Pause" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(h) = &this.handle {
-                                                    h.set_transfer_paused(tid, !is_paused);
-                                                }
-                                                cx.notify();
-                                            })),
+                                            .text_color(pal.accent_cyan)
+                                            .child(format!("{speed:.1} MB/s")),
                                     )
                                     .child(
                                         div()
@@ -1543,7 +1484,7 @@ impl AeroApp {
                                 .child(summary),
                         )
                     })
-                    // Spring-smoothed cobalt → cyan (or amber when paused) progress bar.
+                    // Spring-smoothed cobalt → cyan progress bar.
                     .child(
                         div()
                             .w_full()
@@ -1555,19 +1496,11 @@ impl AeroApp {
                                 div()
                                     .h_full()
                                     .rounded_full()
-                                    .bg(if is_paused {
-                                        linear_gradient(
-                                            90.0,
-                                            linear_color_stop(pal.status_warning, 0.0),
-                                            linear_color_stop(pal.status_warning, 1.0),
-                                        )
-                                    } else {
-                                        linear_gradient(
-                                            90.0,
-                                            linear_color_stop(pal.accent_primary, 0.0),
-                                            linear_color_stop(pal.accent_cyan, 1.0),
-                                        )
-                                    })
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(pal.accent_primary, 0.0),
+                                        linear_color_stop(pal.accent_cyan, 1.0),
+                                    ))
                                     .with_spring(
                                         gpui::ElementId::Name(row_id.into()),
                                         SpringAnimation::new(motion::FLUID).to(frac),

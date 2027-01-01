@@ -43,20 +43,6 @@ class TransferService : Service() {
                 dismissOffer(this)
                 return if (isRunning) START_STICKY else START_NOT_STICKY
             }
-            ACTION_PAUSE_TRANSFER -> {
-                val tid = intent.getLongExtra(EXTRA_TRANSFER_ID, -1L)
-                if (tid >= 0L) {
-                    runCatching { (application as AerodropApp).controller.setTransferPaused(tid.toULong(), true) }
-                }
-                return if (isRunning) START_STICKY else START_NOT_STICKY
-            }
-            ACTION_RESUME_TRANSFER -> {
-                val tid = intent.getLongExtra(EXTRA_TRANSFER_ID, -1L)
-                if (tid >= 0L) {
-                    runCatching { (application as AerodropApp).controller.setTransferPaused(tid.toULong(), false) }
-                }
-                return if (isRunning) START_STICKY else START_NOT_STICKY
-            }
             ACTION_CANCEL_TRANSFER -> {
                 val tid = intent.getLongExtra(EXTRA_TRANSFER_ID, -1L)
                 if (tid >= 0L) {
@@ -108,13 +94,10 @@ class TransferService : Service() {
         const val ACTION_STOP = "com.aerodrop.app.action.STOP"
         const val ACTION_ACCEPT_OFFER = "com.aerodrop.app.action.ACCEPT_OFFER"
         const val ACTION_DECLINE_OFFER = "com.aerodrop.app.action.DECLINE_OFFER"
-        const val ACTION_PAUSE_TRANSFER = "com.aerodrop.app.action.PAUSE_TRANSFER"
-        const val ACTION_RESUME_TRANSFER = "com.aerodrop.app.action.RESUME_TRANSFER"
         const val ACTION_CANCEL_TRANSFER = "com.aerodrop.app.action.CANCEL_TRANSFER"
         const val EXTRA_TRANSFER_ID = "transfer_id"
 
         private const val BRAND_ACCENT = 0xFF2563EB.toInt()
-        private const val STATUS_WARNING = 0xFFF59E0B.toInt()
         private const val STATUS_ONLINE = 0xFF22C55E.toInt()
         private const val STATUS_DANGER = 0xFFEF4444.toInt()
 
@@ -231,7 +214,6 @@ class TransferService : Service() {
         fun updateProgress(
             context: Context,
             transferId: ULong,
-            paused: Boolean,
             title: String,
             subText: String?,
             detail: String,
@@ -243,15 +225,6 @@ class TransferService : Service() {
                 val manager = context.getSystemService(NotificationManager::class.java) ?: return
                 val openPi = openAppIntent(context)
                 val tid = transferId.toLong()
-                val togglePi = PendingIntent.getService(
-                    context,
-                    150,
-                    Intent(context, TransferService::class.java).apply {
-                        action = if (paused) ACTION_RESUME_TRANSFER else ACTION_PAUSE_TRANSFER
-                        putExtra(EXTRA_TRANSFER_ID, tid)
-                    },
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
                 val cancelPi = PendingIntent.getService(
                     context,
                     151,
@@ -263,7 +236,7 @@ class TransferService : Service() {
                 )
                 val notif = NotificationCompat.Builder(context, CHANNEL_READY)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
-                    .setColor(if (paused) STATUS_WARNING else BRAND_ACCENT)
+                    .setColor(BRAND_ACCENT)
                     .setContentTitle(title)
                     .setContentText(detail)
                     .apply { if (!subText.isNullOrBlank()) setSubText(subText) }
@@ -275,7 +248,6 @@ class TransferService : Service() {
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                     .setProgress(100, percent.coerceIn(0, 100), false)
                     .setContentIntent(openPi)
-                    .addAction(0, if (paused) "Resume" else "Pause", togglePi)
                     .addAction(0, "Cancel", cancelPi)
                     .build()
                 manager.notify(NOTIFICATION_ID, notif)

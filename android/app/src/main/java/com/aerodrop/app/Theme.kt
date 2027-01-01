@@ -378,29 +378,3 @@ fun EditGlyph(color: Color, modifier: Modifier = Modifier) {
         drawLine(color, Offset(w * 0.56f, h * 0.86f), Offset(w * 0.90f, h * 0.86f), strokeWidth = w * 0.11f, cap = StrokeCap.Round)
     }
 }
-
-@Composable
-fun PauseGlyph(color: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val r = CornerRadius(w * 0.08f, w * 0.08f)
-        drawRoundRect(color, Offset(w * 0.22f, h * 0.16f), Size(w * 0.20f, h * 0.68f), r)
-        drawRoundRect(color, Offset(w * 0.58f, h * 0.16f), Size(w * 0.20f, h * 0.68f), r)
-    }
-}
-
-@Composable
-fun PlayGlyph(color: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val p = Path().apply {
-            moveTo(w * 0.24f, h * 0.16f)
-            lineTo(w * 0.82f, h * 0.50f)
-            lineTo(w * 0.24f, h * 0.84f)
-            close()
-        }
-        drawPath(p, color)
-    }
-}

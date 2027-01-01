@@ -76,15 +76,6 @@ impl FileSink {
         file.set_len(size)?;
         Ok(Self { file })
     }
-
-    /// Open an existing partial file without truncating (used by resumable transfers).
-    pub fn open_existing(path: &std::path::Path) -> io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-        Ok(Self { file })
-    }
 }
 
 impl BlockSink for FileSink {

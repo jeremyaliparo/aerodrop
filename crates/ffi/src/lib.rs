@@ -164,10 +164,6 @@ pub enum FfiEvent {
         files: Vec<String>,
         total: u64,
     },
-    Paused {
-        transfer_id: u64,
-        paused: bool,
-    },
     Progress {
         transfer_id: u64,
         direction: FfiDirection,
@@ -234,13 +230,6 @@ fn map_event(ev: Event) -> FfiEvent {
             target,
             files,
             total,
-        },
-        Event::Paused {
-            transfer_id,
-            paused,
-        } => FfiEvent::Paused {
-            transfer_id,
-            paused,
         },
         Event::Progress {
             transfer_id,
@@ -437,10 +426,6 @@ impl FfiService {
             .map_err(|e| FfiError::Msg {
                 msg: format!("{e:#}"),
             })
-    }
-
-    pub fn set_transfer_paused(&self, transfer_id: u64, paused: bool) -> Result<bool, FfiError> {
-        Ok(self.handle()?.set_transfer_paused(transfer_id, paused))
     }
 
     pub fn cancel_transfer(&self, transfer_id: u64) -> Result<bool, FfiError> {

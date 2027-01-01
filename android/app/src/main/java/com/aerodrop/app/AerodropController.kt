@@ -41,7 +41,6 @@ data class UiTransfer(
     val incoming: Boolean,
     val target: String,
     val files: List<String> = emptyList(),
-    val paused: Boolean = false,
     val bytes: ULong = 0uL,
     val total: ULong = 0uL,
     val samples: List<Pair<Long, ULong>> = emptyList(),
@@ -220,12 +219,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         runCatching { svc.refreshPairToken() }.onSuccess { qr ->
             _state.update { it.copy(qr = qr) }
         }
-    }
-
-    fun setTransferPaused(transferId: ULong, paused: Boolean) {
-        val svc = service ?: run { toast("Starting…"); return }
-        runCatching { svc.setTransferPaused(transferId, paused) }
-            .onFailure { toast("Failed: ${it.message}") }
     }
 
     fun cancelTransfer(transferId: ULong) {
@@ -437,7 +430,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     override fun onEvent(event: FfiEvent) {
         val now = System.currentTimeMillis()
         var finishedNotif: (() -> Unit)? = null
-        var pausedNotif: (() -> Unit)? = null
         var offerToNotify: UiOffer? = null
         var shouldPushIdle = false
         _state.update { s ->
@@ -487,25 +479,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     refreshTransferWakeLock(true)
                     s.copy(transfers = list.takeLast(8))
                 }
-                is FfiEvent.Paused -> {
-                    val updatedList = s.transfers.map { t ->
-                        if (t.id == event.transferId) {
-                            val nextSamples = if (event.paused) emptyList() else listOf(now to t.bytes)
-                            val copy = t.copy(paused = event.paused, samples = nextSamples)
-                            pausedNotif = {
-                                val pct = (copy.fraction * 100f).toInt()
-                                val title = "${if (copy.incoming) "↓ Receiving from" else "↑ Sending to"} ${copy.target}"
-                                val sub = "${fmtBytes(copy.bytes)} / ${fmtBytes(copy.total)}"
-                                val detail = if (event.paused) "$pct% · Paused" else "$pct% · Resuming…"
-                                TransferService.updateProgress(appContext, copy.id, event.paused, title, sub, detail, pct)
-                            }
-                            copy
-                        } else {
-                            t
-                        }
-                    }
-                    s.copy(transfers = updatedList)
-                }
                 is FfiEvent.Progress -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
                     val targetLabel =
@@ -534,15 +507,11 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         val pct = (updated.fraction * 100f).toInt()
                         val title = "${if (incoming) "↓ Receiving from" else "↑ Sending to"} $targetLabel"
                         val sub = "${fmtBytes(updated.bytes)} / ${fmtBytes(updated.total)}"
-                        val detail = if (updated.paused) {
-                            "$pct% · Paused"
-                        } else {
-                            val etaPart = updated.etaSecs(now)?.let {
-                                if (it >= 1.0) String.format(java.util.Locale.US, " · %.0fs left", it) else " · Finishing…"
-                            } ?: ""
-                            String.format(java.util.Locale.US, "%d%% · %.1f MB/s%s", pct, spd, etaPart)
-                        }
-                        TransferService.updateProgress(appContext, updated.id, updated.paused, title, sub, detail, pct)
+                        val etaPart = updated.etaSecs(now)?.let {
+                            if (it >= 1.0) String.format(java.util.Locale.US, " · %.0fs left", it) else " · Finishing…"
+                        } ?: ""
+                        val detail = String.format(java.util.Locale.US, "%d%% · %.1f MB/s%s", pct, spd, etaPart)
+                        TransferService.updateProgress(appContext, updated.id, title, sub, detail, pct)
                     }
                     s.copy(transfers = list.takeLast(8))
                 }
@@ -564,7 +533,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     val done = row.copy(
                         bytes = finalBytes,
                         files = finalFiles,
-                        paused = false,
                         finished = Triple(event.ok, event.message, now),
                         avgMbps = avg,
                     )
@@ -634,7 +602,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             }
         }
         offerToNotify?.let { TransferService.showOfferNotification(appContext, it) }
-        pausedNotif?.invoke()
         finishedNotif?.invoke()
         if (shouldPushIdle) {
             pushIdleNotification(_state.value)

@@ -63,7 +63,6 @@ pub struct TransferRow {
     pub direction: Direction,
     pub target: String,
     pub files: Vec<String>,
-    pub paused: bool,
     pub bytes: u64,
     pub total: u64,
     pub finished: Option<(bool, String, Instant)>,
@@ -79,7 +78,6 @@ impl TransferRow {
             direction,
             target,
             files: Vec::new(),
-            paused: false,
             bytes: 0,
             total: 0,
             finished: None,
@@ -423,18 +421,6 @@ impl AppState {
                     }
                 }
             }
-            Event::Paused {
-                transfer_id,
-                paused,
-            } => {
-                for row in self.transfers.iter_mut().filter(|t| t.id == transfer_id) {
-                    row.paused = paused;
-                    row.samples.clear();
-                    if !paused {
-                        row.samples.push_back((now, row.bytes));
-                    }
-                }
-            }
             Event::Progress {
                 transfer_id,
                 direction,
@@ -507,7 +493,6 @@ impl AppState {
                 if ok && row.total > 0 {
                     row.bytes = row.total;
                 }
-                row.paused = false;
                 if !files.is_empty() {
                     row.files = files;
                 }
@@ -764,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn started_paused_and_summarize_files() {
+    fn started_and_summarize_files() {
         assert_eq!(summarize_files(&[]), "Transfer");
         assert_eq!(summarize_files(&["a.png".into()]), "a.png");
         assert_eq!(
@@ -789,22 +774,5 @@ mod tests {
             t0,
         );
         assert_eq!(s.transfers[0].files, vec!["clip.mov".to_string()]);
-        assert!(!s.transfers[0].paused);
-        s.apply_event(
-            Event::Paused {
-                transfer_id: 9,
-                paused: true,
-            },
-            t0,
-        );
-        assert!(s.transfers[0].paused);
-        s.apply_event(
-            Event::Paused {
-                transfer_id: 9,
-                paused: false,
-            },
-            t0,
-        );
-        assert!(!s.transfers[0].paused);
     }
 }

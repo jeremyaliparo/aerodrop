@@ -323,7 +323,6 @@ fun MainScreen(controller: AerodropController) {
                         ActiveTransferCard(
                             t = t,
                             pal = pal,
-                            onTogglePause = { controller.setTransferPaused(t.id, !t.paused) },
                             onCancel = { controller.cancelTransfer(t.id) },
                         )
                     }
@@ -923,7 +922,6 @@ fun MainScreen(controller: AerodropController) {
 private fun ActiveTransferCard(
     t: UiTransfer,
     pal: AeroPalette,
-    onTogglePause: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val now = System.currentTimeMillis()
@@ -933,18 +931,14 @@ private fun ActiveTransferCard(
         label = "transfer-progress",
     )
     val speed = t.speedMbps(now)
-    val etaLabel = if (t.paused) {
-        "Paused — tap Resume"
-    } else {
-        t.etaSecs(now)?.let {
-            if (it >= 1.0) String.format(Locale.US, "%.0fs left", it) else "Finishing…"
-        } ?: "Calculating…"
-    }
+    val etaLabel = t.etaSecs(now)?.let {
+        if (it >= 1.0) String.format(Locale.US, "%.0fs left", it) else "Finishing…"
+    } ?: "Calculating…"
 
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = pal.surface,
-        border = BorderStroke(1.dp, if (t.paused) pal.warning else pal.borderStrong),
+        border = BorderStroke(1.dp, pal.borderStrong),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -958,8 +952,8 @@ private fun ActiveTransferCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "${if (t.paused) "Paused · " else if (t.incoming) "↓ Receiving from " else "↑ Sending to "}${t.target}",
-                        color = if (t.paused) pal.warning else pal.textPrimary,
+                        "${if (t.incoming) "↓ Receiving from " else "↑ Sending to "}${t.target}",
+                        color = pal.textPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -976,15 +970,15 @@ private fun ActiveTransferCard(
                     }
                 }
                 Text(
-                    if (t.paused) "Paused" else String.format(Locale.US, "%.1f MB/s", speed),
-                    color = if (t.paused) pal.warning else pal.cyan,
+                    String.format(Locale.US, "%.1f MB/s", speed),
+                    color = pal.cyan,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
                 )
             }
 
-            // Smooth spring-interpolated cobalt -> cyan (or amber when paused) progress bar
+            // Smooth spring-interpolated cobalt -> cyan progress bar
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -997,20 +991,14 @@ private fun ActiveTransferCard(
                         .fillMaxWidth(animatedFrac.coerceIn(0f, 1f))
                         .height(8.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (t.paused) {
-                                Brush.horizontalGradient(listOf(pal.warning, pal.warning))
-                            } else {
-                                Brush.horizontalGradient(listOf(pal.accent, pal.cyan))
-                            },
-                        ),
+                        .background(Brush.horizontalGradient(listOf(pal.accent, pal.cyan))),
                 )
             }
 
             SparklineCanvas(
                 samples = t.sparkSamples,
-                lineColor = if (t.paused) pal.warning else pal.cyan,
-                fillColor = (if (t.paused) pal.warning else pal.cyan).copy(alpha = 0.25f),
+                lineColor = pal.cyan,
+                fillColor = pal.cyan.copy(alpha = 0.25f),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(40.dp)
@@ -1032,49 +1020,23 @@ private fun ActiveTransferCard(
                     )
                     Text(
                         etaLabel,
-                        color = if (t.paused) pal.warning else pal.textMuted,
+                        color = pal.textMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        shape = CircleShape,
-                        color = pal.subtle,
-                        border = BorderStroke(1.dp, pal.borderStrong),
-                        modifier = Modifier.clickable { onTogglePause() },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            if (t.paused) {
-                                PlayGlyph(color = pal.textPrimary, modifier = Modifier.size(11.dp))
-                            } else {
-                                PauseGlyph(color = pal.textPrimary, modifier = Modifier.size(11.dp))
-                            }
-                            Text(
-                                if (t.paused) "Resume" else "Pause",
-                                color = pal.textPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = pal.dangerSoft,
-                        modifier = Modifier.clickable { onCancel() },
-                    ) {
-                        Text(
-                            "Cancel",
-                            color = pal.danger,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
-                    }
+                Surface(
+                    shape = CircleShape,
+                    color = pal.dangerSoft,
+                    modifier = Modifier.clickable { onCancel() },
+                ) {
+                    Text(
+                        "Cancel",
+                        color = pal.danger,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
                 }
             }
         }

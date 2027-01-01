@@ -4,8 +4,8 @@ use crate::pairing::PairingQr;
 use crate::paths::sanitize_rel_path;
 use crate::protocol::{read_message, write_message, Entry, Message, PROTOCOL_V3, PROTOCOL_VERSION};
 use crate::transfer::{
-    compute_transfer_key, connect_and_send, pair as pair_client, rand_bytes, receive_data_phase,
-    HelloParams, ProgressFn, SendOutcome, ServerStream, TransferControl, DEFAULT_BLOCK_SIZE,
+    connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams,
+    ProgressFn, SendOutcome, ServerStream, TransferControl, DEFAULT_BLOCK_SIZE,
     LAZY_OPEN_THRESHOLD,
 };
 use crate::trust::{TrustStore, TrustedDevice};
@@ -89,10 +89,6 @@ pub enum Event {
         target: String,
         files: Vec<String>,
         total: u64,
-    },
-    Paused {
-        transfer_id: u64,
-        paused: bool,
     },
     Progress {
         transfer_id: u64,
@@ -353,19 +349,6 @@ impl ServiceHandle {
         self.shared.emit(Event::PairingQr(self.shared.qr_info()));
         Ok(clean)
     }
-    pub fn set_transfer_paused(&self, transfer_id: u64, paused: bool) -> bool {
-        let ctrl = self.shared.controls.lock().unwrap().get(&transfer_id).cloned();
-        if let Some(c) = ctrl {
-            c.set_paused(paused);
-            self.shared.emit(Event::Paused {
-                transfer_id,
-                paused,
-            });
-            true
-        } else {
-            false
-        }
-    }
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let mut handled = false;
         if let Some(tx) = self.shared.offers.lock().unwrap().remove(&transfer_id) {
@@ -504,7 +487,13 @@ impl Service {
                 .downloads_dir
                 .clone()
                 .unwrap_or_else(|| config.config_dir.join("downloads"));
-            std::fs::create_dir_all(dl)?;
+            std::fs::create_dir_all(&dl)?;
+            if config.receive_target.is_none() {
+                let legacy_resume = dl.join(".aerodrop-resume");
+                if legacy_resume.is_dir() {
+                    let _ = std::fs::remove_dir_all(&legacy_resume);
+                }
+            }
         }
         let initial_name = load_device_name(&config.config_dir, &config.name);
         let shared = Arc::new(Shared {
@@ -912,7 +901,6 @@ async fn session<S>(
         from_name.clone(),
         total_bytes,
     );
-    let transfer_key = compute_transfer_key(&from_id, block_size, &entries);
     let result = receive_data_phase(
         stream,
         &entries,
@@ -927,7 +915,6 @@ async fn session<S>(
             on_accepted: shared.config.on_accepted.clone(),
             target: shared.config.receive_target.clone(),
             protocol_version: negotiated_ver,
-            transfer_key: Some(transfer_key),
             control: Some(ctrl),
         },
     )
@@ -2332,21 +2319,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v4_resumable_transfer_skips_verified_blocks() {
-        use crate::protocol::{bitset_has, write_data_block};
+    async fn interrupted_transfer_cleans_up_partials() {
+        use crate::protocol::write_data_block;
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut a = start_node("Alice", false).await;
-            let (_td, hello, _) = paired_client(&a, "Resumer").await;
+            let (_td, hello, _) = paired_client(&a, "Dropper").await;
             let qr = a.handle.pairing_qr();
             let block_size = DEFAULT_BLOCK_SIZE;
             let payload = patterned(3 * block_size as usize + 12_345, 19);
             let entries = vec![Entry {
-                rel_path: "big_resume.bin".into(),
+                rel_path: "big_drop.bin".into(),
                 is_dir: false,
                 size: payload.len() as u64,
             }];
 
-            // Attempt 1: send blocks 0 and 1, then abruptly drop control (simulate Wi-Fi drop).
+            // Send blocks 0 and 1, then abruptly drop data + control (simulate Wi-Fi drop).
             {
                 let mut control = tls_client(qr.addr, qr.fp).await.unwrap();
                 write_message(&mut control, &hello.message(hello.auth))
@@ -2393,69 +2380,15 @@ mod tests {
             }
             let (ok, _) = wait_finished(&mut a.rx, Direction::Incoming).await;
             assert!(!ok, "interrupted transfer must report failure");
-
-            // Attempt 2: connect again — receiver advertises blocks 0 & 1 already verified!
-            let src_path = a.dir.path().join("src_resume.bin");
-            fs::write(&src_path, &payload).unwrap();
-            let mut control = tls_client(qr.addr, qr.fp).await.unwrap();
-            write_message(&mut control, &hello.message(hello.auth))
-                .await
-                .unwrap();
-            write_message(
-                &mut control,
-                &Message::Offer {
-                    entries: entries.clone(),
-                    block_size,
-                },
-            )
-            .await
-            .unwrap();
-            let (_token, have_blocks) = match read_message(&mut control).await.unwrap() {
-                Message::AcceptV4 {
-                    accept: true,
-                    token,
-                    have_blocks,
-                } => (token, have_blocks),
-                other => panic!("expected AcceptV4, got {other:?}"),
-            };
-            assert!(bitset_has(&have_blocks, 0), "block 0 should be resumed");
-            assert!(bitset_has(&have_blocks, 1), "block 1 should be resumed");
-            assert!(!bitset_has(&have_blocks, 2), "block 2 not yet sent");
-            assert!(!bitset_has(&have_blocks, 3), "block 3 not yet sent");
-
-            // Send ONLY remaining blocks 2 & 3 inline on control, then Complete with all 4 hashes.
-            write_data_block(
-                &mut control,
-                2,
-                &payload[2 * block_size as usize..3 * block_size as usize],
-            )
-            .await
-            .unwrap();
-            write_data_block(&mut control, 3, &payload[3 * block_size as usize..])
-                .await
-                .unwrap();
-            let layout = crate::protocol::BlockLayout::new(entries, block_size).unwrap();
-            let mut block_hashes = Vec::new();
-            for i in 0..layout.total_blocks() {
-                let (_, off, len) = layout.block_location(i).unwrap();
-                block_hashes
-                    .push(*blake3::hash(&payload[off as usize..(off + len as u64) as usize]).as_bytes());
-            }
-            write_message(&mut control, &Message::Complete { block_hashes })
-                .await
-                .unwrap();
-            match read_message(&mut control).await.unwrap() {
-                Message::Done { ok: true, .. } => {}
-                other => panic!("expected Done ok, got {other:?}"),
-            }
-            let (ok2, msg2) = wait_finished(&mut a.rx, Direction::Incoming).await;
-            assert!(ok2, "{msg2}");
-            assert_eq!(
-                fs::read(a.downloads().join("big_resume.bin")).unwrap(),
-                payload
+            assert!(!a.downloads().join("big_drop.bin").exists());
+            assert!(
+                walk_parts(&a.downloads()).is_empty(),
+                "no .aerodrop-part left after disconnect"
             );
-            // Staging directory should be cleaned up after commit.
-            assert!(!a.downloads().join(".aerodrop-resume").exists());
+            assert!(
+                !a.downloads().join(".aerodrop-resume").exists(),
+                "must never create .aerodrop-resume directory"
+            );
         })
         .await
         .unwrap();
@@ -2494,55 +2427,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_resume_and_cancel_transfer() {
+    async fn cancel_transfer_cleans_up_partials() {
         use crate::transfer::TransferControl;
+
+        struct BlockingSource {
+            len: u64,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl BlockSource for BlockingSource {
+            fn len(&self) -> u64 {
+                self.len
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                buf.fill(0x55);
+                Ok(buf.len())
+            }
+        }
+
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut a = start_node("Alice", false).await;
-            let (_td, hello, _) = paired_client(&a, "Controller").await;
             let qr = a.handle.pairing_qr();
 
-            // 1. Pause/resume via TransferControl directly on sender.
+            // 1. Sender-side TransferControl::cancel().
+            let (_, hello, _) = paired_client(&a, "SenderCancel").await;
             let ctrl = Arc::new(TransferControl::new());
-            ctrl.set_paused(true);
-            let n = 4 * 1024 * 1024u64;
-            let entries = vec![Entry {
-                rel_path: "paused_ok.bin".into(),
-                is_dir: false,
-                size: n,
-            }];
-            let ctrl_s = ctrl.clone();
-            let send_task = tokio::spawn(async move {
-                connect_and_send(
-                    qr.addr,
-                    qr.fp,
-                    &hello,
-                    entries,
-                    vec![Some(Arc::new(MemorySource::with_incompressible(n)))],
-                    crate::transfer::SendOpts {
-                        progress: None,
-                        streams: 2,
-                        block_size: DEFAULT_BLOCK_SIZE,
-                        control: Some(ctrl_s),
-                        ..Default::default()
-                    },
-                )
-                .await
-            });
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            assert!(!send_task.is_finished(), "paused transfer must stay blocked");
-            ctrl.set_paused(false);
-            let res = send_task.await.unwrap().unwrap();
-            assert!(matches!(res, SendOutcome::Sent { bytes } if bytes == n));
-            let (ok, msg) = wait_finished(&mut a.rx, Direction::Incoming).await;
-            assert!(ok, "{msg}");
-            assert!(a.downloads().join("paused_ok.bin").exists());
+            ctrl.cancel();
+            let err = connect_and_send(
+                qr.addr,
+                qr.fp,
+                &hello,
+                vec![Entry {
+                    rel_path: "sender_cancelled.bin".into(),
+                    is_dir: false,
+                    size: 2 * 1024 * 1024,
+                }],
+                vec![Some(Arc::new(MemorySource::with_incompressible(2 * 1024 * 1024)))],
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: DEFAULT_BLOCK_SIZE,
+                    control: Some(ctrl),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+            let (ok_sc, msg_sc) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(!ok_sc, "expected failure on cancelled sender, got {msg_sc}");
+            assert!(!a.downloads().join("sender_cancelled.bin").exists());
+            assert!(walk_parts(&a.downloads()).is_empty());
 
-            // 2. End-to-end pause, resume, and cancel via receiver ServiceHandle.
-            let cancel_ctrl = Arc::new(TransferControl::new());
-            cancel_ctrl.set_paused(true);
+            // 2. End-to-end cancel via receiver ServiceHandle while transfer is in flight.
+            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let src = Arc::new(BlockingSource {
+                len: 3 * 1024 * 1024,
+                gate: gate.clone(),
+            });
             let (_, mut hello2, _) = paired_client(&a, "Canceller").await;
             hello2.listen_port = 47820;
-            let c2 = cancel_ctrl.clone();
             let cancel_task = tokio::spawn(async move {
                 connect_and_send(
                     qr.addr,
@@ -2553,12 +2501,11 @@ mod tests {
                         is_dir: false,
                         size: 3 * 1024 * 1024,
                     }],
-                    vec![Some(Arc::new(MemorySource::with_incompressible(3 * 1024 * 1024)))],
+                    vec![Some(src as Arc<dyn BlockSource>)],
                     crate::transfer::SendOpts {
                         progress: None,
                         streams: 2,
                         block_size: DEFAULT_BLOCK_SIZE,
-                        control: Some(c2),
                         ..Default::default()
                     },
                 )
@@ -2574,36 +2521,50 @@ mod tests {
                     _ => {}
                 }
             };
-            assert!(a.handle.set_transfer_paused(tid, true));
-            loop {
-                match a.rx.recv().await.expect("event channel open") {
-                    Event::Paused {
-                        transfer_id,
-                        paused: true,
-                    } if transfer_id == tid => break,
-                    _ => {}
-                }
-            }
-            assert!(a.handle.set_transfer_paused(tid, false));
-            loop {
-                match a.rx.recv().await.expect("event channel open") {
-                    Event::Paused {
-                        transfer_id,
-                        paused: false,
-                    } if transfer_id == tid => break,
-                    _ => {}
-                }
-            }
             assert!(a.handle.cancel_transfer(tid));
             let (ok_c, msg_c) = wait_finished(&mut a.rx, Direction::Incoming).await;
-            assert!(!ok_c && msg_c.contains("cancelled"), "expected cancelled finish, got ok={ok_c} msg={msg_c}");
-            cancel_ctrl.set_paused(false);
-            assert!(cancel_task.await.unwrap().is_err(), "sender must fail after receiver cancel");
+            assert!(
+                !ok_c && msg_c.contains("cancelled"),
+                "expected cancelled finish, got ok={ok_c} msg={msg_c}"
+            );
+            {
+                let (lock, cv) = &*gate;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            assert!(
+                cancel_task.await.unwrap().is_err(),
+                "sender must fail after receiver cancel"
+            );
             assert!(!a.downloads().join("cancelled.bin").exists());
-            assert!(walk_parts(&a.downloads()).is_empty(), "no .part left after cancel");
+            assert!(
+                walk_parts(&a.downloads()).is_empty(),
+                "no .part left after cancel"
+            );
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_cleans_legacy_resume_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl = dir.path().join("downloads");
+        let legacy = dl.join(".aerodrop-resume").join("deadbeef");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("0.part"), b"stale-bytes").unwrap();
+        fs::write(legacy.join("0.json"), b"{}").unwrap();
+        let keep = dl.join("keep.txt");
+        fs::write(&keep, b"real-file").unwrap();
+
+        let (etx, _erx) = mpsc::unbounded_channel::<Event>();
+        let mut cfg = ServiceConfig::new("Cleaner", dir.path().to_path_buf());
+        cfg.bind = IpAddr::from([127, 0, 0, 1]);
+        cfg.enable_mdns = false;
+        let h = Service::start(cfg, etx).await.unwrap();
+        assert!(!dl.join(".aerodrop-resume").exists(), "legacy dir removed");
+        assert_eq!(fs::read(&keep).unwrap(), b"real-file");
+        h.shutdown();
     }
 
     #[tokio::test]

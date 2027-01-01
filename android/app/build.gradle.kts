@@ -60,6 +60,18 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+    applicationVariants.configureEach {
+        val ver = versionName ?: defaultConfig.versionName ?: "0.0.0"
+        val isRelease = buildType.name == "release"
+        outputs.configureEach {
+            val out = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            out.outputFileName = if (isRelease) {
+                "aerodrop-android-v$ver.apk"
+            } else {
+                "aerodrop-android-v$ver-${buildType.name}.apk"
+            }
+        }
+    }
 }
 
 // Build the Rust cdylib for arm64-v8a into src/main/jniLibs (gitignored).

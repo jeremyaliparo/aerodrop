@@ -117,10 +117,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage Windows release assets
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $ver = if ($env:TAG) { $env:TAG } else { "v$cargoVer" }
+          if (-not $ver.StartsWith("v")) { $ver = "v$ver" }
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item "target\$env:PROFILE_DIR\aerodrop.exe" release-assets\aerodrop-windows.exe
-          Copy-Item "target\$env:PROFILE_DIR\aero-bench.exe" release-assets\aero-bench-windows.exe
+          Copy-Item "target\$env:PROFILE_DIR\aerodrop.exe" "release-assets\aerodrop-windows-$ver.exe"
+          Copy-Item "target\$env:PROFILE_DIR\aero-bench.exe" "release-assets\aero-bench-windows-$ver.exe"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -181,11 +186,16 @@ jobs:
           "./target/${PROFILE_DIR}/aero-bench" selftest --incompressible --bytes 1048576
 
       - name: Stage Linux release assets
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
+          CARGO_VER=$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)
+          VER="${TAG:-v${CARGO_VER}}"
+          [[ "$VER" == v* ]] || VER="v$VER"
           mkdir -p release-assets
-          cp "target/${PROFILE_DIR}/aerodrop" release-assets/aerodrop-linux
-          cp "target/${PROFILE_DIR}/aero-bench" release-assets/aero-bench-linux
-          chmod +x release-assets/aerodrop-linux release-assets/aero-bench-linux
+          cp "target/${PROFILE_DIR}/aerodrop" "release-assets/aerodrop-linux-${VER}"
+          cp "target/${PROFILE_DIR}/aero-bench" "release-assets/aero-bench-linux-${VER}"
+          chmod +x "release-assets/aerodrop-linux-${VER}" "release-assets/aero-bench-linux-${VER}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -298,9 +308,23 @@ jobs:
           gradle -p android :app:assembleRelease --no-daemon --console=plain
 
       - name: Stage Android release asset
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
+          CARGO_VER=$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)
+          VER="${TAG:-v${CARGO_VER}}"
+          [[ "$VER" == v* ]] || VER="v$VER"
+          APK_PATH=$(ls android/app/build/outputs/apk/release/aerodrop-android-v*.apk 2>/dev/null | head -n 1 || true)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          fi
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Release APK not found in android/app/build/outputs/apk/release/" >&2
+            ls -la android/app/build/outputs/apk/release/ >&2 || true
+            exit 1
+          fi
           mkdir -p release-assets
-          cp android/app/build/outputs/apk/release/app-release.apk release-assets/aerodrop-android.apk
+          cp "$APK_PATH" "release-assets/aerodrop-android-${VER}.apk"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -320,19 +344,22 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Version-suffix assets and generate SHA256 checksums
+      - name: Verify version-suffixed assets and generate SHA256 checksums
         env:
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
           CARGO_VER=$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)
+          GRADLE_VER=$(awk -F'"' '/versionName = /{print $2; exit}' android/app/build.gradle.kts)
           VER="${TAG:-v${CARGO_VER}}"
           [[ "$VER" == v* ]] || VER="v$VER"
+          TAG_VER="${VER#v}"
+          if [ -n "$CARGO_VER" ] && [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "::warning::Release version ($TAG_VER) does not match Cargo.toml workspace version ($CARGO_VER)."
+          fi
+          if [ -n "$GRADLE_VER" ] && [ "$TAG_VER" != "$GRADLE_VER" ]; then
+            echo "::warning::Release version ($TAG_VER) does not match Android versionName ($GRADLE_VER)."
+          fi
           cd dist
-          mv aerodrop-windows.exe "aerodrop-windows-${VER}.exe"
-          mv aero-bench-windows.exe "aero-bench-windows-${VER}.exe"
-          mv aerodrop-linux "aerodrop-linux-${VER}"
-          mv aero-bench-linux "aero-bench-linux-${VER}"
-          mv aerodrop-android.apk "aerodrop-android-${VER}.apk"
           sha256sum \
             "aerodrop-windows-${VER}.exe" \
             "aero-bench-windows-${VER}.exe" \
@@ -351,11 +378,6 @@ jobs:
             echo "UPLOAD_BUNDLE=true" >> "$GITHUB_ENV"
             echo "No release tag specified; uploading release-bundle workflow artifact."
             exit 0
-          fi
-          TAG_VER="${TAG#v}"
-          CARGO_VER=$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)
-          if [ -n "$CARGO_VER" ] && [ "$TAG_VER" != "$CARGO_VER" ]; then
-            echo "::warning::Tag version ($TAG_VER) does not match Cargo.toml workspace version ($CARGO_VER)."
           fi
 
           extra=()

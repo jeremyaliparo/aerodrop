@@ -1,15 +1,19 @@
 // Release builds are GUI-subsystem so double-clicking the exe opens no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
 mod state;
+mod view;
 
 use aerodrop_core::service::{Event, Service, ServiceConfig, ServiceHandle};
 use anyhow::Result;
 use clap::Parser;
+use gpui::prelude::*;
+use gpui::{px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui_platform::application;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -21,12 +25,12 @@ struct Opts {
     /// Print the pairing URI to stdout once, then keep running.
     #[arg(long)]
     print_pairing_uri: bool,
-    /// After ~1.2s, save a screenshot PNG to this path and exit.
-    #[arg(long)]
-    screenshot: Option<PathBuf>,
     /// Pre-fill the send queue with this existing path (screenshot staging).
     #[arg(long = "demo-queue", hide = true)]
     demo_queue: Vec<PathBuf>,
+    /// Listen port (0 = ephemeral; used by tests to avoid clashing with a running instance).
+    #[arg(long, hide = true, default_value_t = 47820)]
+    port: u16,
 }
 
 fn default_config_dir() -> PathBuf {
@@ -68,19 +72,26 @@ fn main() -> Result<()> {
     let config_dir = opts.config_dir.clone().unwrap_or_else(default_config_dir);
     let name = device_name();
     let downloads = resolve_downloads_dir(&config_dir);
+    let port = opts.port;
+    let print_pairing_uri = opts.print_pairing_uri;
 
     let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
-    let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel::<ServiceHandle>(1);
+    let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel::<Result<ServiceHandle, String>>(1);
+    let handle_slot: Arc<Mutex<Option<ServiceHandle>>> = Arc::new(Mutex::new(None));
+
     let thread_name = name.clone();
     let thread_config_dir = config_dir.clone();
     let thread_downloads = downloads.clone();
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Runtime::new() {
             Ok(r) => r,
-            Err(_) => return,
+            Err(e) => {
+                let _ = handle_tx.send(Err(format!("runtime: {e}")));
+                return;
+            }
         };
         let mut cfg = ServiceConfig::new(&thread_name, thread_config_dir);
-        cfg.port = 47820;
+        cfg.port = port;
         cfg.bind = IpAddr::from([0, 0, 0, 0]);
         cfg.enable_mdns = true;
         cfg.downloads_dir = Some(thread_downloads);
@@ -92,47 +103,68 @@ fn main() -> Result<()> {
                 }
             }
         }
-        let handle = runtime.block_on(async move { Service::start(cfg, events_tx).await });
-        match handle {
+        match runtime.block_on(async move { Service::start(cfg, events_tx).await }) {
             Ok(h) => {
-                let _ = handle_tx.send(h);
+                let _ = handle_tx.send(Ok(h));
                 runtime.block_on(std::future::pending::<()>());
             }
             Err(e) => {
-                eprintln!("AeroDrop service failed to start: {e:#}");
+                let _ = handle_tx.send(Err(format!("{e:#}")));
             }
         }
     });
 
-    let handle = handle_rx
-        .recv()
-        .map_err(|_| anyhow::anyhow!("service background thread died"))?;
-
-    if opts.print_pairing_uri {
-        println!("pairing_uri={}", handle.pairing_qr().uri);
-        let _ = std::io::stdout().flush();
-    }
-
-    let screenshot = opts.screenshot.clone();
     let demo_queue = opts.demo_queue.clone();
     let app_name = name.clone();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 640.0])
-            .with_min_inner_size([780.0, 560.0])
-            .with_title("AeroDrop"),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "AeroDrop",
-        options,
-        Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::light());
-            Ok(Box::new(app::AeroApp::new(
-                handle, events_rx, app_name, downloads, screenshot, demo_queue,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))?;
+    let slot_for_quit = handle_slot.clone();
+    let slot_after = handle_slot.clone();
+
+    application().run(move |cx| {
+        let _quit_sub = cx.on_app_quit(move |_app| {
+            let slot = slot_for_quit.clone();
+            async move {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(h) = guard.take() {
+                        h.shutdown();
+                    }
+                }
+            }
+        });
+        let bounds = Bounds::centered(None, size(px(920.), px(640.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(780.), px(560.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("AeroDrop".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|cx| {
+                    view::AeroApp::new(
+                        handle_rx,
+                        handle_slot.clone(),
+                        events_rx,
+                        app_name.clone(),
+                        downloads.clone(),
+                        print_pairing_uri,
+                        demo_queue.clone(),
+                        cx,
+                    )
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+
+    if let Ok(mut guard) = slot_after.lock() {
+        if let Some(h) = guard.take() {
+            h.shutdown();
+        }
+    }
+    let _ = std::io::stdout().flush();
     Ok(())
 }

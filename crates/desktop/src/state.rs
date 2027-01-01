@@ -148,10 +148,6 @@ impl AppState {
         self.peers.iter().any(|p| p.device_id == device_id)
     }
 
-    pub fn any_active(&self) -> bool {
-        self.offer.is_some() || self.transfers.iter().any(|t| t.finished.is_none())
-    }
-
     fn toast(&mut self, text: String, now: Instant) {
         self.toast = Some((text, now + Duration::from_secs(6)));
     }

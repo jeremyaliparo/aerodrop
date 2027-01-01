@@ -47,7 +47,7 @@ Override the config location with `--config-dir <dir>`. Listening on
 AeroDrop through the Windows Firewall prompt on first run (private network).
 Pair by scanning the QR code shown in the app. Hidden flags:
 `--print-pairing-uri` (print `pairing_uri=<uri>` to stdout, keep running) and
-`--screenshot <png>` (render, capture a PNG after ~1.2 s, exit).
+`--demo-queue <path>` (hidden; pre-fills the send queue, for staging captures).
 
 ## Android FFI (slice 5a)
 

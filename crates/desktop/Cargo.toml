@@ -9,8 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 aerodrop-core = { path = "../core" }
-eframe = "0.33"
-egui = "0.33"
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
 qrcode = "0.14"
 image = { version = "0.25", features = ["png"] }
 rfd = "0.15"

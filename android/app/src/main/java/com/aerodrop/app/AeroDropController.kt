@@ -180,19 +180,31 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
             val resolver = appContext.contentResolver
             for (uri in uris) {
                 var name: String? = null
-                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                var querySize: Long? = null
+                resolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null, null, null,
+                )?.use { c ->
                     if (c.moveToFirst()) {
-                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) name = c.getString(idx)
+                        val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (ni >= 0) name = c.getString(ni)
+                        val si = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (si >= 0 && !c.isNull(si)) querySize = c.getLong(si)
                     }
                 }
                 val displayName = name ?: uri.lastPathSegment ?: "file"
                 val pfd = resolver.openFileDescriptor(uri, "r")
                     ?: throw IllegalArgumentException("cannot open $displayName")
-                val size = pfd.statSize
-                if (size <= 0) {
-                    pfd.close()
-                    throw IllegalArgumentException("empty or unavailable file: $displayName")
+                // vivo/Android 17 returns bogus pfd.statSize for MediaStore downloads URIs; SIZE column is authoritative.
+                val statSize = pfd.statSize
+                val size = when {
+                    querySize != null && querySize > 0 -> querySize
+                    statSize > 0 -> statSize
+                    else -> {
+                        pfd.close()
+                        throw IllegalArgumentException("empty or unavailable file: $displayName")
+                    }
                 }
                 val fd = pfd.detachFd()
                 detached.add(fd)

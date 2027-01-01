@@ -83,6 +83,10 @@ fun AerodropTheme(content: @Composable () -> Unit) {
     )
 }
 
+@Suppress("DEPRECATION")
+fun appVersionName(context: android.content.Context): String =
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+
 fun fmtBytes(n: ULong): String {
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
     var v = n.toDouble()
@@ -137,7 +141,7 @@ fun MainScreen(controller: AerodropController) {
                 Column {
                     Text("aerodrop", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        Build.MODEL ?: "Android phone",
+                        "${Build.MODEL ?: "Android phone"} · v${appVersionName(context)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

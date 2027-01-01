@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
-#[command(name = "aerodrop", about = "aerodrop desktop")]
+#[command(name = "aerodrop", version, about = "aerodrop desktop")]
 struct Opts {
     /// Config directory (identity, trusted devices, downloads).
     #[arg(long)]

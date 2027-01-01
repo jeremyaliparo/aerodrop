@@ -1,4 +1,4 @@
-# aerodrop
+# aerodrop — v0.2.0
 
 Fast LAN file transfer between Android and Windows: TLS 1.3 (rustls + ring)
 over TCP, per-device self-signed identity, receiver pins the sender's

@@ -238,9 +238,22 @@ impl Render for AeroApp {
                 .gap_1()
                 .child(
                     div()
-                        .text_2xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("aerodrop"),
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("aerodrop"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                        ),
                 )
                 .child(
                     div()

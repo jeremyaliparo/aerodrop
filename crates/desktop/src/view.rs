@@ -560,6 +560,15 @@ impl AeroApp {
                 Some((false, _, _)) => OFFLINE,
                 _ => ACCENT,
             };
+            let size_text = match t.avg_mbps() {
+                Some(avg) => format!(
+                    "{} / {} · avg {:.1} MB/s",
+                    fmt_bytes(t.bytes),
+                    fmt_bytes(t.total),
+                    avg
+                ),
+                None => format!("{} / {}", fmt_bytes(t.bytes), fmt_bytes(t.total)),
+            };
             col = col.child(
                 div()
                     .flex()
@@ -592,11 +601,7 @@ impl AeroApp {
                                     .bg(rgb(fill_color)),
                             ),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{} / {}",
-                        fmt_bytes(t.bytes),
-                        fmt_bytes(t.total)
-                    ))),
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(size_text)),
             );
         }
         // Fill remaining height so the card stretches in the column.
@@ -623,8 +628,11 @@ impl AeroApp {
             let dot_color = if online { GREEN } else { OFFLINE };
             let send_id = gpui::ElementId::Name(format!("send-{}", dev.device_id).into());
             let forget_id = gpui::ElementId::Name(format!("forget-{}", dev.device_id).into());
+            let aa_id = gpui::ElementId::Name(format!("autoaccept-{}", dev.device_id).into());
             let target_id = dev.device_id.clone();
             let forget_target = dev.device_id.clone();
+            let aa_target = dev.device_id.clone();
+            let aa_on = dev.auto_accept;
 
             let send_btn = if queue_nonempty && online {
                 primary_btnbase(send_id.clone())
@@ -688,11 +696,45 @@ impl AeroApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(dev.name.clone()),
                         )
-                        .child(div().text_sm().text_color(rgb(MUTED)).child(if online {
-                            "Online"
-                        } else {
-                            "Offline"
-                        })),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_sm().text_color(rgb(MUTED)).child(if online {
+                                    "Online"
+                                } else {
+                                    "Offline"
+                                }))
+                                .child(
+                                    div()
+                                        .id(aa_id)
+                                        .size(gpui::px(13.))
+                                        .rounded(gpui::px(3.))
+                                        .border_1()
+                                        .border_color(rgb(if aa_on { ACCENT } else { 0xC9CEDA }))
+                                        .bg(rgb(if aa_on { ACCENT } else { 0xFFFFFF }))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(if aa_on { ACCENT } else { 0xF1F5FF })))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(if aa_on { "✓" } else { "" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match &this.handle {
+                                                Some(h) => {
+                                                    let _ = h.set_auto_accept(&aa_target, !aa_on);
+                                                }
+                                                None => this.toast("Starting…".to_string()),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("auto-accept")),
+                        ),
                 )
                 .child(send_btn)
                 .child(

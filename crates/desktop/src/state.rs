@@ -20,6 +20,7 @@ pub struct TransferRow {
     pub bytes: u64,
     pub total: u64,
     pub finished: Option<(bool, String, Instant)>,
+    pub started: Option<Instant>,
     samples: VecDeque<(Instant, u64)>,
 }
 
@@ -32,6 +33,7 @@ impl TransferRow {
             bytes: 0,
             total: 0,
             finished: None,
+            started: None,
             samples: VecDeque::new(),
         }
     }
@@ -45,6 +47,25 @@ impl TransferRow {
             return 0.0;
         }
         (self.bytes - b0) as f64 / 1e6 / dt
+    }
+    /// Average throughput over [started, finished] in decimal MB/s.
+    /// None unless finished (with a Progress-created start), dt >= 0.05s, bytes > 0.
+    pub fn avg_mbps(&self) -> Option<f64> {
+        let (ok, _, end) = self.finished.as_ref()?;
+        let start = self.started.as_ref()?;
+        let dt = end.duration_since(*start).as_secs_f64();
+        if dt < 0.05 {
+            return None;
+        }
+        let bytes_eff = if *ok {
+            self.bytes.max(self.total)
+        } else {
+            self.bytes
+        };
+        if bytes_eff == 0 {
+            return None;
+        }
+        Some(bytes_eff as f64 / 1e6 / dt)
     }
     pub fn percent(&self) -> f64 {
         if self.total == 0 {
@@ -196,8 +217,9 @@ impl AppState {
                 {
                     Some(i) => i,
                     None => {
-                        self.transfers
-                            .push(TransferRow::new(transfer_id, direction, target));
+                        let mut row = TransferRow::new(transfer_id, direction, target);
+                        row.started = Some(now);
+                        self.transfers.push(row);
                         self.transfers.len() - 1
                     }
                 };
@@ -319,6 +341,62 @@ mod tests {
         // pruned after 30s idle
         s.tick(t0 + Duration::from_secs(32));
         assert!(s.transfers.is_empty());
+    }
+
+    #[test]
+    fn avg_mbps_finished_and_tiny_dt_and_finished_only() {
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        s.apply_event(progress(1, 50_000_000, 100_000_000), t0);
+        s.apply_event(
+            progress(1, 100_000_000, 100_000_000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(s.transfers[0].started, Some(t0));
+        assert!(s.transfers[0].avg_mbps().is_none(), "not finished yet");
+        s.apply_event(
+            Event::Finished {
+                transfer_id: 1,
+                direction: Direction::Outgoing,
+                target: "Peer".into(),
+                ok: true,
+                message: String::new(),
+            },
+            t0 + Duration::from_secs(2),
+        );
+        let avg = s.transfers[0].avg_mbps().expect("avg after finish");
+        assert!((avg - 50.0).abs() < 0.01, "avg {avg}");
+        assert_eq!(s.transfers[0].started, Some(t0), "start kept on update");
+
+        // dt < 0.05 s -> None
+        let mut s2 = AppState::new();
+        s2.apply_event(progress(2, 10_000_000, 10_000_000), t0);
+        s2.apply_event(
+            Event::Finished {
+                transfer_id: 2,
+                direction: Direction::Outgoing,
+                target: "Peer".into(),
+                ok: true,
+                message: String::new(),
+            },
+            t0 + Duration::from_millis(10),
+        );
+        assert!(s2.transfers[0].avg_mbps().is_none());
+
+        // Finished-only row (no Progress) -> started None -> avg None
+        let mut s3 = AppState::new();
+        s3.apply_event(
+            Event::Finished {
+                transfer_id: 3,
+                direction: Direction::Outgoing,
+                target: "Peer".into(),
+                ok: true,
+                message: String::new(),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(s3.transfers[0].started, None);
+        assert!(s3.transfers[0].avg_mbps().is_none());
     }
 
     #[test]

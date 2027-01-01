@@ -34,6 +34,14 @@ struct StoredDevice {
     auto_accept: bool,
 }
 
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -83,7 +91,7 @@ impl TrustedDevice {
             auth: auth.try_into().ok()?,
             last_addr: s
                 .last_addr
-                .and_then(|a| format!("{}:{}", a.ip, a.port).parse().ok()),
+                .and_then(|a| a.ip.parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, a.port))),
             added_at_secs: s.added_at_secs,
             auto_accept: s.auto_accept,
         })
@@ -104,7 +112,14 @@ impl TrustStore {
             if text.trim().is_empty() {
                 Vec::new()
             } else {
-                let stored: Vec<StoredDevice> = serde_json::from_str(&text).unwrap_or_default();
+                let stored: Vec<StoredDevice> = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let backup = config_dir.join(format!("trusted.json.corrupt.{}", now_secs()));
+                        let _ = std::fs::copy(&path, &backup);
+                        Vec::new()
+                    }
+                };
                 stored
                     .into_iter()
                     .filter_map(Self::from_stored_helper)
@@ -123,19 +138,15 @@ impl TrustStore {
         TrustedDevice::from_stored(s)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let stored: Vec<StoredDevice> = self
-            .devices
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|d| d.to_stored())
-            .collect();
+    fn save_locked(&self, devices: &[TrustedDevice]) -> Result<()> {
+        let stored: Vec<StoredDevice> = devices.iter().map(|d| d.to_stored()).collect();
         let text = serde_json::to_string_pretty(&stored)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        crate::identity::write_secret_file(&self.path, text.as_bytes())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let guard = self.devices.lock().unwrap();
+        self.save_locked(&guard)
     }
 
     pub fn upsert(&self, mut device: TrustedDevice) -> Result<()> {
@@ -146,25 +157,48 @@ impl TrustStore {
         } else {
             guard.push(device);
         }
-        drop(guard);
-        self.save()
+        self.save_locked(&guard)
+    }
+
+    /// Update only `name` and/or `last_addr` for an existing trusted device
+    /// without overwriting `auto_accept` or resurrecting a removed device.
+    pub fn update_peer_metadata(
+        &self,
+        device_id: &str,
+        new_name: Option<String>,
+        new_last_addr: Option<SocketAddr>,
+    ) -> Result<bool> {
+        let mut guard = self.devices.lock().unwrap();
+        let Some(existing) = guard.iter_mut().find(|d| d.device_id == device_id) else {
+            return Ok(false);
+        };
+        let mut dirty = false;
+        if let Some(name) = new_name {
+            if existing.name != name {
+                existing.name = name;
+                dirty = true;
+            }
+        }
+        if let Some(addr) = new_last_addr {
+            if existing.last_addr != Some(addr) {
+                existing.last_addr = Some(addr);
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save_locked(&guard)?;
+        }
+        Ok(dirty)
     }
 
     pub fn set_auto_accept(&self, device_id: &str, auto_accept: bool) -> Result<bool> {
-        let found = {
-            let mut guard = self.devices.lock().unwrap();
-            match guard.iter_mut().find(|d| d.device_id == device_id) {
-                Some(d) => {
-                    d.auto_accept = auto_accept;
-                    true
-                }
-                None => false,
-            }
+        let mut guard = self.devices.lock().unwrap();
+        let Some(d) = guard.iter_mut().find(|d| d.device_id == device_id) else {
+            return Ok(false);
         };
-        if found {
-            self.save()?;
-        }
-        Ok(found)
+        d.auto_accept = auto_accept;
+        self.save_locked(&guard)?;
+        Ok(true)
     }
 
     pub fn remove(&self, device_id: &str) -> Result<bool> {
@@ -172,9 +206,8 @@ impl TrustStore {
         let before = guard.len();
         guard.retain(|d| d.device_id != device_id);
         let removed = guard.len() != before;
-        drop(guard);
         if removed {
-            self.save()?;
+            self.save_locked(&guard)?;
         }
         Ok(removed)
     }
@@ -184,7 +217,7 @@ impl TrustStore {
             .lock()
             .unwrap()
             .iter()
-            .find(|d| &d.auth == auth)
+            .find(|d| ct_eq_32(&d.auth, auth))
             .cloned()
     }
 
@@ -275,5 +308,148 @@ mod tests {
         assert!(!store2.find_by_id("id1").unwrap().auto_accept);
         // unknown id -> false, no panic
         assert!(!store2.set_auto_accept("nope", true).unwrap());
+    }
+
+    #[test]
+    fn update_peer_metadata_preserves_auto_accept_and_does_not_resurrect_removed() {
+        let td = tempfile::tempdir().unwrap();
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        store
+            .upsert(TrustedDevice::new(
+                "id1".into(),
+                "Phone".into(),
+                [1u8; 32],
+                [2u8; 32],
+                None,
+            ))
+            .unwrap();
+        assert!(store.set_auto_accept("id1", true).unwrap());
+        let addr: SocketAddr = "192.168.1.42:47820".parse().unwrap();
+        assert!(store
+            .update_peer_metadata("id1", Some("My Phone".into()), Some(addr))
+            .unwrap());
+        // Repeating identical values returns false (no redundant write).
+        assert!(!store
+            .update_peer_metadata("id1", Some("My Phone".into()), Some(addr))
+            .unwrap());
+        let got = store.find_by_id("id1").unwrap();
+        assert_eq!(got.name, "My Phone");
+        assert_eq!(got.last_addr, Some(addr));
+        assert!(got.auto_accept);
+
+        // Removing the device prevents update_peer_metadata from resurrecting it.
+        assert!(store.remove("id1").unwrap());
+        assert!(!store
+            .update_peer_metadata("id1", Some("Ghost".into()), Some(addr))
+            .unwrap());
+        assert!(store.find_by_id("id1").is_none());
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_corrupt_or_lose_updates() {
+        use std::sync::Arc;
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(TrustStore::load_or_empty(td.path()).unwrap());
+        let handles: Vec<_> = (0u8..8)
+            .map(|i| {
+                let st = store.clone();
+                std::thread::spawn(move || {
+                    let id = format!("dev-{i}");
+                    st.upsert(TrustedDevice::new(
+                        id.clone(),
+                        format!("Dev {i}"),
+                        [i; 32],
+                        [i + 1; 32],
+                        None,
+                    ))
+                    .unwrap();
+                    let addr: SocketAddr = format!("192.168.1.{}:47820", 10 + i).parse().unwrap();
+                    st.update_peer_metadata(&id, Some(format!("Renamed {i}")), Some(addr))
+                        .unwrap();
+                    st.set_auto_accept(&id, i % 2 == 0).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reloaded = TrustStore::load_or_empty(td.path()).unwrap();
+        assert_eq!(reloaded.list().len(), 8);
+        for i in 0u8..8 {
+            let d = reloaded.find_by_id(&format!("dev-{i}")).unwrap();
+            assert_eq!(d.name, format!("Renamed {i}"));
+            assert_eq!(d.auto_accept, i % 2 == 0);
+        }
+    }
+
+    #[test]
+    fn corrupt_json_is_backed_up_before_recovery() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(td.path().join("trusted.json"), "{not-valid-json").unwrap();
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        assert!(store.list().is_empty());
+        let backups: Vec<_> = std::fs::read_dir(td.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("trusted.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{not-valid-json"
+        );
+    }
+
+    #[test]
+    fn ipv6_last_addr_roundtrip() {
+        let td = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "[2001:db8::1]:47820".parse().unwrap();
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        store
+            .upsert(TrustedDevice::new(
+                "v6".into(),
+                "V6".into(),
+                [3u8; 32],
+                [4u8; 32],
+                Some(addr),
+            ))
+            .unwrap();
+        let reloaded = TrustStore::load_or_empty(td.path()).unwrap();
+        assert_eq!(reloaded.find_by_id("v6").unwrap().last_addr, Some(addr));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_have_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let td = tempfile::tempdir().unwrap();
+        let _id = crate::identity::Identity::load_or_create(td.path()).unwrap();
+        let key_mode = std::fs::metadata(td.path().join("key.der"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        store
+            .upsert(TrustedDevice::new(
+                "id1".into(),
+                "One".into(),
+                [1u8; 32],
+                [2u8; 32],
+                None,
+            ))
+            .unwrap();
+        let trust_mode = std::fs::metadata(td.path().join("trusted.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(trust_mode, 0o600);
     }
 }

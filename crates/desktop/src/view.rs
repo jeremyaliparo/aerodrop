@@ -831,7 +831,7 @@ impl AeroApp {
             ThemeMode::Dark => icons::ICON_MOON,
             ThemeMode::Light => icons::ICON_SUN,
         };
-        let status_label = match &self.state.listening {
+        let status_label = match self.state.qr.as_ref().map(|q| q.addr).or(self.state.listening) {
             Some(addr) => format!("Ready · {addr}"),
             None => "Starting…".to_string(),
         };
@@ -930,6 +930,11 @@ impl AeroApp {
                     .child("Pair")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.qr_open = !this.qr_open;
+                        if this.qr_open {
+                            if let Some(h) = &this.handle {
+                                this.state.qr = Some(h.pairing_qr());
+                            }
+                        }
                         cx.notify();
                     })),
             )
@@ -1834,6 +1839,9 @@ impl AeroApp {
                             .text_xs()
                             .child("Show Pair QR")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(h) = &this.handle {
+                                    this.state.qr = Some(h.pairing_qr());
+                                }
                                 this.qr_open = true;
                                 cx.notify();
                             })),
@@ -2164,6 +2172,9 @@ impl AeroApp {
                             .text_xs()
                             .child("Pair QR")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(h) = &this.handle {
+                                    this.state.qr = Some(h.pairing_qr());
+                                }
                                 this.qr_open = true;
                                 cx.notify();
                             })),

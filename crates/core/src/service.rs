@@ -290,6 +290,108 @@ struct Shared {
     mdns_browse_handle: Mutex<Option<AbortHandle>>,
 }
 
+fn is_virtual_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "wsl", "hyper-v", "vethernet",
+        "utun", "tun", "tap", "wg", "tailscale", "zt", "nordlynx", "rmnet", "ccmni", "pdp",
+        "dummy", "loopback", "lo",
+    ]
+    .iter()
+    .any(|p| lower == *p || lower.starts_with(p) || lower.contains(p))
+}
+
+fn is_lan_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "wlan", "wi-fi", "wifi", "eth", "en", "wlp", "enp", "eno", "usb", "rndis",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p) || lower.contains(p))
+}
+
+fn is_cgnat(ip: std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64
+}
+
+fn is_link_local_v6(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn pick_best_lan_ip(ifaces: &[(String, IpAddr)], default_route: Option<IpAddr>) -> Option<IpAddr> {
+    ifaces
+        .iter()
+        .filter_map(|(name, ip)| {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return None;
+            }
+            let virtual_if = is_virtual_iface(name);
+            let lan_if = is_lan_iface(name);
+            let matches_default = default_route == Some(*ip);
+            let score = match ip {
+                IpAddr::V4(v4) => {
+                    if v4.is_link_local() {
+                        return None;
+                    }
+                    if virtual_if {
+                        100 + if matches_default { 50 } else { 0 }
+                    } else if v4.is_private() {
+                        let o = v4.octets();
+                        1000 + if matches_default { 200 } else { 0 }
+                            + if lan_if { 100 } else { 0 }
+                            + if o[0] == 192 && o[1] == 168 || o[0] == 10 {
+                                50
+                            } else {
+                                0
+                            }
+                    } else if is_cgnat(*v4) {
+                        400 + if matches_default { 100 } else { 0 }
+                    } else {
+                        600 + if matches_default { 200 } else { 0 } + if lan_if { 100 } else { 0 }
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if is_link_local_v6(*v6) {
+                        return None;
+                    }
+                    if virtual_if {
+                        50
+                    } else {
+                        200 + if lan_if { 50 } else { 0 }
+                    }
+                }
+            };
+            Some((score, *ip))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, ip)| ip)
+}
+
+fn udp_route_probe(target: &str) -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect(target).ok()?;
+    sock.local_addr()
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+fn detect_lan_ip() -> Option<IpAddr> {
+    let default_route = udp_route_probe("8.8.8.8:80");
+    if let Ok(addrs) = if_addrs::get_if_addrs() {
+        let pairs: Vec<(String, IpAddr)> = addrs
+            .into_iter()
+            .map(|iface| (iface.name, iface.addr.ip()))
+            .collect();
+        if let Some(ip) = pick_best_lan_ip(&pairs, default_route) {
+            return Some(ip);
+        }
+    }
+    default_route
+        .or_else(|| udp_route_probe("192.168.1.1:80"))
+        .or_else(|| udp_route_probe("10.0.0.1:80"))
+}
+
 impl Shared {
     fn emit(&self, ev: Event) {
         let _ = self.events.send(ev);
@@ -308,13 +410,13 @@ impl Shared {
             .unwrap_or_else(|| self.config.config_dir.join("downloads"))
     }
     fn advertise_ip(&self) -> IpAddr {
-        self.config.advertise_ip.unwrap_or_else(|| {
-            if self.addr.ip().is_unspecified() {
-                IpAddr::from([127, 0, 0, 1])
-            } else {
-                self.addr.ip()
-            }
-        })
+        if let Some(ip) = self.config.advertise_ip {
+            return ip;
+        }
+        if !self.addr.ip().is_unspecified() {
+            return self.addr.ip();
+        }
+        detect_lan_ip().unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]))
     }
     fn qr_info(&self) -> PairingQrInfo {
         let token = *self.pair_token.lock().unwrap();
@@ -853,27 +955,22 @@ async fn handle_hello<S>(
         .await;
         return;
     }
-    let mut trust_dirty = false;
-    if let Ok(clean_peer_name) = sanitize_device_name(&name) {
-        if dev.name != clean_peer_name {
-            dev.name = clean_peer_name;
-            trust_dirty = true;
-        }
+    let new_name = sanitize_device_name(&name).ok();
+    let new_addr = if listen_port > 0 {
+        peer_ip.map(|ip| SocketAddr::new(ip, listen_port))
+    } else {
+        None
+    };
+    if let Some(clean_peer_name) = &new_name {
+        dev.name = clean_peer_name.clone();
     }
-    if listen_port > 0 {
-        if let Some(ip) = peer_ip {
-            let addr_new = SocketAddr::new(ip, listen_port);
-            if dev.last_addr != Some(addr_new) {
-                dev.last_addr = Some(addr_new);
-                trust_dirty = true;
-            }
-        }
-    }
-    if trust_dirty {
-        if let Err(e) = shared.store.upsert(dev.clone()) {
-            shared.emit(Event::Error(format!("trusted store failed: {e:#}")));
-        }
-        shared.emit_trusted();
+    match shared
+        .store
+        .update_peer_metadata(&dev.device_id, new_name, new_addr)
+    {
+        Ok(true) => shared.emit_trusted(),
+        Ok(false) => {}
+        Err(e) => shared.emit(Event::Error(format!("trusted store failed: {e:#}"))),
     }
     // Busy gate (keyed on verified device_id and released by RAII guard).
     let is_busy = {
@@ -1532,12 +1629,17 @@ async fn refresh_peers_task(shared: Arc<Shared>) {
         return;
     }
 
-    // Step 3: Reconcile `shared.peers` without clobbering any newer verified mDNS entry.
-    let mut to_upsert: Vec<TrustedDevice> = Vec::new();
+    // Step 3: Reconcile `shared.peers` without clobbering any newer verified mDNS entry
+    // or resurrecting devices forgotten during the probe.
+    let mut to_update: Vec<(String, SocketAddr)> = Vec::new();
     let snapshot = {
         let mut peers = shared.peers.lock().unwrap();
-        for (mut dev, candidates, reachable_opt) in trusted_results {
+        for (dev, candidates, reachable_opt) in trusted_results {
             if let Some(reachable) = reachable_opt {
+                let Some(fresh) = shared.store.find_by_id(&dev.device_id) else {
+                    peers.retain(|p| p.device_id != dev.device_id);
+                    continue;
+                };
                 let mut addrs = Vec::with_capacity(candidates.len().max(1));
                 addrs.push(reachable);
                 for a in candidates {
@@ -1545,18 +1647,17 @@ async fn refresh_peers_task(shared: Arc<Shared>) {
                         addrs.push(a);
                     }
                 }
-                peers.retain(|p| p.device_id != dev.device_id);
+                peers.retain(|p| p.device_id != fresh.device_id);
                 peers.push(PeerInfo {
-                    device_id: dev.device_id.clone(),
-                    name: dev.name.clone(),
+                    device_id: fresh.device_id.clone(),
+                    name: fresh.name.clone(),
                     addr: reachable,
                     addrs,
-                    server_fp: Some(dev.server_fp),
+                    server_fp: Some(fresh.server_fp),
                     trusted: true,
                 });
-                if dev.last_addr != Some(reachable) {
-                    dev.last_addr = Some(reachable);
-                    to_upsert.push(dev);
+                if fresh.last_addr != Some(reachable) {
+                    to_update.push((fresh.device_id, reachable));
                 }
             } else {
                 peers.retain(|p| !(p.device_id == dev.device_id && candidates.contains(&p.addr)));
@@ -1571,8 +1672,11 @@ async fn refresh_peers_task(shared: Arc<Shared>) {
     };
 
     let mut trust_dirty = false;
-    for dev in to_upsert {
-        if shared.store.upsert(dev).is_ok() {
+    for (id, addr) in to_update {
+        if matches!(
+            shared.store.update_peer_metadata(&id, None, Some(addr)),
+            Ok(true)
+        ) {
             trust_dirty = true;
         }
     }
@@ -1580,6 +1684,7 @@ async fn refresh_peers_task(shared: Arc<Shared>) {
         shared.emit_trusted();
     }
     shared.emit(Event::Peers(snapshot));
+    shared.emit(Event::PairingQr(shared.qr_info()));
     shared.emit(Event::PeersRefreshed);
 }
 
@@ -1638,7 +1743,7 @@ fn spawn_mdns_browse(shared: Arc<Shared>, daemon: &mdns_sd::ServiceDaemon) -> Re
                     if sh.shutdown.load(Ordering::SeqCst) {
                         return;
                     }
-                    if let Some(mut dev) = sh.store.find_by_id(&id) {
+                    if let Some(dev) = sh.store.find_by_id(&id) {
                         let Some(reachable) =
                             probe_trusted_addrs(&addrs, dev.server_fp, TRUSTED_PROBE_TIMEOUT).await
                         else {
@@ -1651,28 +1756,25 @@ fn spawn_mdns_browse(shared: Arc<Shared>, daemon: &mdns_sd::ServiceDaemon) -> Re
                                 sorted_addrs.push(a);
                             }
                         }
-                        let mut trust_dirty = false;
-                        if let Ok(clean) = sanitize_device_name(&name) {
-                            if dev.name != clean {
-                                dev.name = clean;
-                                trust_dirty = true;
-                            }
-                        }
-                        if dev.last_addr != Some(reachable) {
-                            dev.last_addr = Some(reachable);
-                            trust_dirty = true;
-                        }
-                        let display_name = dev.name.clone();
-                        let server_fp = dev.server_fp;
-                        if trust_dirty && sh.store.upsert(dev).is_ok() {
+                        if matches!(
+                            sh.store.update_peer_metadata(
+                                &id,
+                                sanitize_device_name(&name).ok(),
+                                Some(reachable),
+                            ),
+                            Ok(true)
+                        ) {
                             sh.emit_trusted();
                         }
+                        let Some(fresh_dev) = sh.store.find_by_id(&id) else {
+                            return;
+                        };
                         let peer = PeerInfo {
                             device_id: id,
-                            name: display_name,
+                            name: fresh_dev.name,
                             addr: reachable,
                             addrs: sorted_addrs,
-                            server_fp: Some(server_fp),
+                            server_fp: Some(fresh_dev.server_fp),
                             trusted: true,
                         };
                         let snapshot = {
@@ -3493,5 +3595,33 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn pick_best_lan_ip_prefers_physical_lan_over_vpn_and_virtual() {
+        let wifi: IpAddr = "192.168.1.42".parse().unwrap();
+        let eth: IpAddr = "192.168.1.50".parse().unwrap();
+        let tailscale: IpAddr = "100.64.10.2".parse().unwrap();
+        let docker: IpAddr = "172.17.0.1".parse().unwrap();
+        let wsl: IpAddr = "172.24.16.1".parse().unwrap();
+        let link_local_v4: IpAddr = "169.254.1.5".parse().unwrap();
+        let link_local_v6: IpAddr = "fe80::1".parse().unwrap();
+
+        let ifaces = vec![
+            ("lo".into(), "127.0.0.1".parse().unwrap()),
+            ("docker0".into(), docker),
+            ("vEthernet (WSL)".into(), wsl),
+            ("tailscale0".into(), tailscale),
+            ("wlan0".into(), wifi),
+            ("eth0".into(), link_local_v4),
+            ("wlan0".into(), link_local_v6),
+        ];
+        // Even if default route goes through VPN/tunnel, prefer physical LAN.
+        assert_eq!(pick_best_lan_ip(&ifaces, Some(tailscale)), Some(wifi));
+        // Air-gapped / no default route still selects the physical LAN IP.
+        assert_eq!(pick_best_lan_ip(&ifaces, None), Some(wifi));
+        // Default route breaks ties between two physical LAN interfaces.
+        let dual = vec![("wlan0".into(), wifi), ("eth0".into(), eth)];
+        assert_eq!(pick_best_lan_ip(&dual, Some(eth)), Some(eth));
     }
 }

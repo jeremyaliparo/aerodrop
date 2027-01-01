@@ -119,14 +119,6 @@ fn main() -> Result<()> {
         cfg.bind = IpAddr::from([0, 0, 0, 0]);
         cfg.enable_mdns = true;
         cfg.downloads_dir = Some(thread_downloads);
-        // Advertise the primary LAN address in the pairing QR (not 127.0.0.1).
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect("8.8.8.8:80").is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    cfg.advertise_ip = Some(local.ip());
-                }
-            }
-        }
         match runtime.block_on(async move { Service::start(cfg, events_tx).await }) {
             Ok(h) => {
                 let _ = handle_tx.send(Ok(h));

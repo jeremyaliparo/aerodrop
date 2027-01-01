@@ -1,3 +1,6 @@
+// Release builds are GUI-subsystem so double-clicking the exe opens no console window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod state;
 

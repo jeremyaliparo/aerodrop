@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -74,6 +75,7 @@ pub struct PairingQrInfo {
 #[derive(Debug, Clone)]
 pub enum Event {
     Peers(Vec<PeerInfo>),
+    PeersRefreshed,
     Trusted(Vec<TrustedInfo>),
     PairingQr(PairingQrInfo),
     Offer {
@@ -214,6 +216,7 @@ enum Command {
         target: String,
         items: Vec<SendItem>,
     },
+    RefreshPeers,
 }
 
 struct Shared {
@@ -231,9 +234,11 @@ struct Shared {
     active: Mutex<Option<String>>,
     next_transfer: AtomicU64,
     peers: Mutex<Vec<PeerInfo>>,
+    refreshing: AtomicBool,
     shutdown: AtomicBool,
     abort_handles: Mutex<Vec<AbortHandle>>,
     mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
+    mdns_browse_handle: Mutex<Option<AbortHandle>>,
 }
 
 impl Shared {
@@ -434,8 +439,14 @@ impl ServiceHandle {
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.shared.peers.lock().unwrap().clone()
     }
+    pub fn refresh_peers(&self) {
+        let _ = self.cmd_tx.send(Command::RefreshPeers);
+    }
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.shared.mdns_browse_handle.lock().unwrap().take() {
+            h.abort();
+        }
         // Stop the mDNS daemon thread so it doesn't outlive the service.
         if let Some(daemon) = self.shared.mdns.lock().unwrap().take() {
             let _ = daemon.shutdown();
@@ -511,9 +522,11 @@ impl Service {
             active: Mutex::new(None),
             next_transfer: AtomicU64::new(1),
             peers: Mutex::new(Vec::new()),
+            refreshing: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             abort_handles: Mutex::new(Vec::new()),
             mdns: Mutex::new(None),
+            mdns_browse_handle: Mutex::new(None),
         });
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
         let handle = ServiceHandle {
@@ -547,6 +560,12 @@ impl Service {
                                 outbound_items(sh, target, items).await;
                             });
                         }
+                        Command::RefreshPeers => {
+                            let sh = shared.clone();
+                            tokio::spawn(async move {
+                                refresh_peers_task(sh).await;
+                            });
+                        }
                     }
                 }
             })
@@ -555,13 +574,9 @@ impl Service {
 
         if shared.config.enable_mdns {
             match mdns_task(shared.clone()) {
-                Ok((task, daemon)) => {
+                Ok((browse_handle, daemon)) => {
+                    *shared.mdns_browse_handle.lock().unwrap() = Some(browse_handle);
                     *shared.mdns.lock().unwrap() = Some(daemon);
-                    shared
-                        .abort_handles
-                        .lock()
-                        .unwrap()
-                        .push(task.abort_handle());
                 }
                 Err(e) => shared.emit(Event::Error(format!("mdns unavailable: {e:#}"))),
             }
@@ -1225,16 +1240,235 @@ async fn outbound_entries(
     }
 }
 
-// ---------------- mDNS (thin) ----------------
+// ---------------- reachability probing & mDNS ----------------
 
-fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_sd::ServiceDaemon)> {
-    use mdns_sd::{ServiceDaemon, ServiceEvent};
-    let daemon = ServiceDaemon::new().context("mdns daemon")?;
-    shared.register_mdns_service(&daemon)?;
+const TRUSTED_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const UNPAIRED_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Probe candidate addresses concurrently using TLS 1.3 pinned to `server_fp`.
+/// The remote `handle_conn` completes the handshake, reads EOF, and exits cleanly
+/// without entering the busy gate or emitting any event/offer.
+async fn probe_trusted_addrs(
+    candidates: &[SocketAddr],
+    server_fp: [u8; 32],
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let cfg = crate::tls::client_config(server_fp).ok()?;
+    let mut set = tokio::task::JoinSet::new();
+    for &addr in candidates.iter().take(4) {
+        let cfg = cfg.clone();
+        set.spawn(async move {
+            match tokio::time::timeout(timeout, crate::transfer::tls_client_with_cfg(addr, cfg))
+                .await
+            {
+                Ok(Ok(mut stream)) => {
+                    let _ = stream.shutdown().await;
+                    Some(addr)
+                }
+                _ => None,
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            set.abort_all();
+            return Some(winner);
+        }
+    }
+    None
+}
+
+async fn probe_tcp_addrs(candidates: &[SocketAddr], timeout: Duration) -> Option<SocketAddr> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for &addr in candidates.iter().take(4) {
+        set.spawn(async move {
+            match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+                Ok(Ok(_)) => Some(addr),
+                _ => None,
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            set.abort_all();
+            return Some(winner);
+        }
+    }
+    None
+}
+
+struct ResetBoolOnDrop<'a>(&'a AtomicBool);
+impl Drop for ResetBoolOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+async fn refresh_peers_task(shared: Arc<Shared>) {
+    if shared.refreshing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _reset = ResetBoolOnDrop(&shared.refreshing);
+
+    // Step 1: Ask mDNS to re-announce us and issue a fresh PTR browse query.
+    if shared.config.enable_mdns {
+        let daemon = shared.mdns.lock().unwrap().clone();
+        if let Some(daemon) = daemon {
+            let _ = shared.register_mdns_service(&daemon);
+            if let Some(prev) = shared.mdns_browse_handle.lock().unwrap().take() {
+                prev.abort();
+            }
+            let _ = daemon.stop_browse(MDNS_TYPE);
+            if let Ok(new_handle) = spawn_mdns_browse(shared.clone(), &daemon) {
+                *shared.mdns_browse_handle.lock().unwrap() = Some(new_handle);
+            }
+        }
+    }
+
+    // Step 2: Snapshot trusted devices & current peers, then probe in parallel.
+    let trusted_list = shared.store.list();
+    let prev_peers = shared.peers.lock().unwrap().clone();
+    let started = std::time::Instant::now();
+
+    let mut trusted_set = tokio::task::JoinSet::new();
+    for dev in trusted_list {
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        if let Some(p) = prev_peers.iter().find(|p| p.device_id == dev.device_id) {
+            for &a in &p.addrs {
+                if !candidates.contains(&a) {
+                    candidates.push(a);
+                }
+            }
+            if !candidates.contains(&p.addr) {
+                candidates.push(p.addr);
+            }
+        }
+        if let Some(last) = dev.last_addr {
+            if !candidates.contains(&last) {
+                candidates.push(last);
+            }
+        }
+        trusted_set.spawn(async move {
+            let reachable =
+                probe_trusted_addrs(&candidates, dev.server_fp, TRUSTED_PROBE_TIMEOUT).await;
+            (dev, candidates, reachable)
+        });
+    }
+
+    let trusted_ids: std::collections::HashSet<String> = shared
+        .store
+        .list()
+        .into_iter()
+        .map(|d| d.device_id)
+        .collect();
+    let mut unpaired_set = tokio::task::JoinSet::new();
+    for p in &prev_peers {
+        if trusted_ids.contains(&p.device_id) {
+            continue;
+        }
+        let id = p.device_id.clone();
+        let mut addrs = p.addrs.clone();
+        if !addrs.contains(&p.addr) {
+            addrs.push(p.addr);
+        }
+        unpaired_set.spawn(async move {
+            let reachable = probe_tcp_addrs(&addrs, UNPAIRED_PROBE_TIMEOUT).await;
+            (id, addrs, reachable)
+        });
+    }
+
+    let mut trusted_results = Vec::new();
+    let mut any_trusted_unreachable = false;
+    while let Some(res) = trusted_set.join_next().await {
+        if let Ok(item) = res {
+            if item.2.is_none() {
+                any_trusted_unreachable = true;
+            }
+            trusted_results.push(item);
+        }
+    }
+
+    let mut unpaired_results = Vec::new();
+    while let Some(res) = unpaired_set.join_next().await {
+        if let Ok(item) = res {
+            unpaired_results.push(item);
+        }
+    }
+
+    // Give fresh mDNS PTR replies a brief window when any trusted device wasn't directly reachable.
+    if shared.config.enable_mdns && any_trusted_unreachable {
+        let elapsed = started.elapsed();
+        let wait_window = Duration::from_millis(500);
+        if elapsed < wait_window {
+            tokio::time::sleep(wait_window - elapsed).await;
+        }
+    }
+
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return;
+    }
+
+    // Step 3: Reconcile `shared.peers` without clobbering any newer verified mDNS entry.
+    let mut to_upsert: Vec<TrustedDevice> = Vec::new();
+    let snapshot = {
+        let mut peers = shared.peers.lock().unwrap();
+        for (mut dev, candidates, reachable_opt) in trusted_results {
+            if let Some(reachable) = reachable_opt {
+                let mut addrs = Vec::with_capacity(candidates.len().max(1));
+                addrs.push(reachable);
+                for a in candidates {
+                    if a != reachable {
+                        addrs.push(a);
+                    }
+                }
+                peers.retain(|p| p.device_id != dev.device_id);
+                peers.push(PeerInfo {
+                    device_id: dev.device_id.clone(),
+                    name: dev.name.clone(),
+                    addr: reachable,
+                    addrs,
+                    server_fp: Some(dev.server_fp),
+                    trusted: true,
+                });
+                if dev.last_addr != Some(reachable) {
+                    dev.last_addr = Some(reachable);
+                    to_upsert.push(dev);
+                }
+            } else {
+                peers.retain(|p| !(p.device_id == dev.device_id && candidates.contains(&p.addr)));
+            }
+        }
+        for (id, probed_addrs, reachable_opt) in unpaired_results {
+            if reachable_opt.is_none() {
+                peers.retain(|p| !(p.device_id == id && probed_addrs.contains(&p.addr)));
+            }
+        }
+        peers.clone()
+    };
+
+    let mut trust_dirty = false;
+    for dev in to_upsert {
+        if shared.store.upsert(dev).is_ok() {
+            trust_dirty = true;
+        }
+    }
+    if trust_dirty {
+        shared.emit_trusted();
+    }
+    shared.emit(Event::Peers(snapshot));
+    shared.emit(Event::PeersRefreshed);
+}
+
+fn spawn_mdns_browse(shared: Arc<Shared>, daemon: &mdns_sd::ServiceDaemon) -> Result<AbortHandle> {
+    use mdns_sd::ServiceEvent;
     let receiver = daemon.browse(MDNS_TYPE).context("mdns browse")?;
-    let daemon2 = daemon.clone();
     let task = tokio::spawn(async move {
-        let _guard = daemon2;
         while let Ok(ev) = receiver.recv_async().await {
             if let ServiceEvent::ServiceRemoved(_, fullname) = &ev {
                 // fullname starts with the instance name (first 8 hex chars of device_id).
@@ -1243,8 +1477,9 @@ fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_s
                 let before = peers.len();
                 peers.retain(|p| !p.device_id.starts_with(instance) || instance.is_empty());
                 if peers.len() != before {
+                    let snapshot = peers.clone();
                     drop(peers);
-                    shared.emit(Event::Peers(shared.peers.lock().unwrap().clone()));
+                    shared.emit(Event::Peers(snapshot));
                 }
                 continue;
             }
@@ -1254,7 +1489,7 @@ fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_s
                     continue;
                 }
                 let name = info.get_property_val_str("n").unwrap_or("").to_string();
-                let fp = info
+                let fp: Option<[u8; 32]> = info
                     .get_property_val_str("fp")
                     .and_then(|h| hex::decode(h).ok())
                     .and_then(|v| v.try_into().ok());
@@ -1266,46 +1501,112 @@ fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_s
                     .collect();
                 // Sort IPv4 before IPv6 for reliable LAN/USB-tether racing.
                 addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
-                let Some(primary) = addrs
-                    .first()
-                    .copied()
-                    .or_else(|| info.get_addresses().iter().next().map(|ip| SocketAddr::new(*ip, info.get_port())))
-                else {
+                let Some(primary) = addrs.first().copied().or_else(|| {
+                    info.get_addresses()
+                        .iter()
+                        .next()
+                        .map(|ip| SocketAddr::new(*ip, info.get_port()))
+                }) else {
                     continue;
                 };
                 if addrs.is_empty() {
                     addrs.push(primary);
                 }
-                let trusted_dev = shared.store.find_by_id(&id);
-                let is_trusted = trusted_dev.is_some();
-                if let Some(mut dev) = trusted_dev {
-                    if let Ok(clean) = sanitize_device_name(&name) {
-                        if dev.name != clean {
-                            dev.name = clean;
-                            if shared.store.upsert(dev).is_ok() {
-                                shared.emit_trusted();
+
+                // Verify reachability off the mDNS receive loop so stale cached
+                // entries replayed on re-browse cannot resurrect offline devices.
+                let sh = shared.clone();
+                tokio::spawn(async move {
+                    if sh.shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(mut dev) = sh.store.find_by_id(&id) {
+                        let Some(reachable) =
+                            probe_trusted_addrs(&addrs, dev.server_fp, TRUSTED_PROBE_TIMEOUT).await
+                        else {
+                            return;
+                        };
+                        let mut sorted_addrs = Vec::with_capacity(addrs.len().max(1));
+                        sorted_addrs.push(reachable);
+                        for a in addrs {
+                            if a != reachable {
+                                sorted_addrs.push(a);
                             }
                         }
+                        let mut trust_dirty = false;
+                        if let Ok(clean) = sanitize_device_name(&name) {
+                            if dev.name != clean {
+                                dev.name = clean;
+                                trust_dirty = true;
+                            }
+                        }
+                        if dev.last_addr != Some(reachable) {
+                            dev.last_addr = Some(reachable);
+                            trust_dirty = true;
+                        }
+                        let display_name = dev.name.clone();
+                        let server_fp = dev.server_fp;
+                        if trust_dirty && sh.store.upsert(dev).is_ok() {
+                            sh.emit_trusted();
+                        }
+                        let peer = PeerInfo {
+                            device_id: id,
+                            name: display_name,
+                            addr: reachable,
+                            addrs: sorted_addrs,
+                            server_fp: Some(server_fp),
+                            trusted: true,
+                        };
+                        let snapshot = {
+                            let mut peers = sh.peers.lock().unwrap();
+                            peers.retain(|p| p.device_id != peer.device_id);
+                            peers.push(peer);
+                            peers.clone()
+                        };
+                        sh.emit(Event::Peers(snapshot));
+                    } else {
+                        let Some(reachable) =
+                            probe_tcp_addrs(&addrs, UNPAIRED_PROBE_TIMEOUT).await
+                        else {
+                            return;
+                        };
+                        let mut sorted_addrs = Vec::with_capacity(addrs.len().max(1));
+                        sorted_addrs.push(reachable);
+                        for a in addrs {
+                            if a != reachable {
+                                sorted_addrs.push(a);
+                            }
+                        }
+                        let is_trusted = sh.store.find_by_id(&id).is_some();
+                        let peer = PeerInfo {
+                            device_id: id,
+                            name,
+                            addr: reachable,
+                            addrs: sorted_addrs,
+                            server_fp: fp,
+                            trusted: is_trusted,
+                        };
+                        let snapshot = {
+                            let mut peers = sh.peers.lock().unwrap();
+                            peers.retain(|p| p.device_id != peer.device_id);
+                            peers.push(peer);
+                            peers.clone()
+                        };
+                        sh.emit(Event::Peers(snapshot));
                     }
-                }
-                let peer = PeerInfo {
-                    device_id: id,
-                    name,
-                    addr: primary,
-                    addrs,
-                    server_fp: fp,
-                    trusted: is_trusted,
-                };
-                {
-                    let mut peers = shared.peers.lock().unwrap();
-                    peers.retain(|p| p.device_id != peer.device_id);
-                    peers.push(peer);
-                }
-                shared.emit(Event::Peers(shared.peers.lock().unwrap().clone()));
+                });
             }
         }
     });
-    Ok((task, daemon))
+    Ok(task.abort_handle())
+}
+
+fn mdns_task(shared: Arc<Shared>) -> Result<(AbortHandle, mdns_sd::ServiceDaemon)> {
+    use mdns_sd::ServiceDaemon;
+    let daemon = ServiceDaemon::new().context("mdns daemon")?;
+    shared.register_mdns_service(&daemon)?;
+    let browse_handle = spawn_mdns_browse(shared, &daemon)?;
+    Ok((browse_handle, daemon))
 }
 
 #[cfg(test)]
@@ -1316,7 +1617,6 @@ mod tests {
     use crate::protocol::Entry;
     use crate::transfer::{pair, tls_client, HelloParams};
     use std::fs;
-    use tokio::io::AsyncWriteExt as _;
 
     struct Node {
         handle: ServiceHandle,
@@ -2671,5 +2971,64 @@ mod tests {
         assert_eq!(h2.device_name(), "Studio Rig");
         assert_eq!(h2.pairing_qr().name, "Studio Rig");
         h2.shutdown();
+    }
+
+    async fn wait_peers_refreshed(rx: &mut mpsc::UnboundedReceiver<Event>) {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, Event::PeersRefreshed) {
+                return;
+            }
+        }
+        panic!("event channel closed before PeersRefreshed");
+    }
+
+    #[tokio::test]
+    async fn refresh_peers_detects_online_offline_and_wrong_fingerprint() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let b = start_node("Bob", false).await;
+            let c = start_node("Carol", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+
+            // Initially peers is empty because mDNS is disabled.
+            assert!(a.handle.peers().is_empty());
+
+            // Refresh discovers Bob via TLS-pinned probe to last_addr.
+            a.handle.refresh_peers();
+            wait_peers_refreshed(&mut a.rx).await;
+            let peers = a.handle.peers();
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].device_id, b.handle.device_id());
+            assert!(peers[0].trusted);
+            assert_eq!(peers[0].addr.port(), b.handle.local_addr().port());
+
+            // Wrong fingerprint must fail TLS-pinned reachability check, matching fp succeeds.
+            let carol_addr = c.handle.local_addr();
+            let wrong_fp = [0xAAu8; 32];
+            assert_eq!(
+                probe_trusted_addrs(&[carol_addr], wrong_fp, Duration::from_secs(1)).await,
+                None
+            );
+            assert_eq!(
+                probe_trusted_addrs(&[carol_addr], c.handle.fingerprint(), Duration::from_secs(1))
+                    .await,
+                Some(carol_addr)
+            );
+
+            // Shut down Bob; refresh must mark Bob offline immediately.
+            b.handle.shutdown();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            a.handle.refresh_peers();
+            wait_peers_refreshed(&mut a.rx).await;
+            assert!(
+                a.handle.peers().is_empty(),
+                "shut-down peer must be removed after refresh"
+            );
+
+            c.handle.shutdown();
+            a.handle.shutdown();
+        })
+        .await
+        .unwrap();
     }
 }

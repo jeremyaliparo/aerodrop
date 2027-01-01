@@ -813,6 +813,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_refresh_pair_token(
     ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_refresh_peers(
+    ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_remove_trusted(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_respond_offer(
@@ -896,6 +898,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_refresh_pair_token(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_refresh_peers(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_remove_trusted(`ptr`: Long,`deviceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_respond_offer(`ptr`: Long,`transferId`: Long,`accept`: Byte,uniffi_out_err: Pointer, 
@@ -1065,6 +1069,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_refresh_pair_token() and 0xFFFF) != 20422) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_refresh_peers() and 0xFFFF) != 25263) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_remove_trusted() and 0xFFFF) != 10875) {
@@ -2277,6 +2284,8 @@ public interface FfiServiceInterface {
     
     fun `refreshPairToken`(): FfiPairingQr
     
+    fun `refreshPeers`()
+    
     fun `removeTrusted`(`deviceId`: kotlin.String)
     
     fun `respondOffer`(`transferId`: kotlin.ULong, `accept`: kotlin.Boolean)
@@ -2513,6 +2522,19 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
     }
     )
     }
+    
+
+    
+    @Throws(FfiException::class)override fun `refreshPeers`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_refresh_peers(
+        it,
+        _status)
+}
+    }
+    
     
 
     
@@ -3109,6 +3131,9 @@ sealed class FfiEvent {
         companion object
     }
     
+    object PeersRefreshed : FfiEvent()
+    
+    
     data class Trusted(
         val `devices`: List<uniffi.aerodrop_ffi.FfiTrustedInfo>) : FfiEvent()
         
@@ -3217,34 +3242,35 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
             1 -> FfiEvent.Peers(
                 FfiConverterSequenceTypeFfiPeerInfo.read(buf),
                 )
-            2 -> FfiEvent.Trusted(
+            2 -> FfiEvent.PeersRefreshed
+            3 -> FfiEvent.Trusted(
                 FfiConverterSequenceTypeFfiTrustedInfo.read(buf),
                 )
-            3 -> FfiEvent.PairingQr(
+            4 -> FfiEvent.PairingQr(
                 FfiConverterTypeFfiPairingQr.read(buf),
                 )
-            4 -> FfiEvent.Offer(
+            5 -> FfiEvent.Offer(
                 FfiConverterULong.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterSequenceTypeFfiEntry.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            5 -> FfiEvent.TransferStarted(
+            6 -> FfiEvent.TransferStarted(
                 FfiConverterULong.read(buf),
                 FfiConverterTypeFfiDirection.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterSequenceString.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            6 -> FfiEvent.Progress(
+            7 -> FfiEvent.Progress(
                 FfiConverterULong.read(buf),
                 FfiConverterTypeFfiDirection.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            7 -> FfiEvent.Finished(
+            8 -> FfiEvent.Finished(
                 FfiConverterULong.read(buf),
                 FfiConverterTypeFfiDirection.read(buf),
                 FfiConverterString.read(buf),
@@ -3252,10 +3278,10 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 FfiConverterString.read(buf),
                 FfiConverterSequenceString.read(buf),
                 )
-            8 -> FfiEvent.Paired(
+            9 -> FfiEvent.Paired(
                 FfiConverterTypeFfiTrustedInfo.read(buf),
                 )
-            9 -> FfiEvent.Error(
+            10 -> FfiEvent.Error(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -3268,6 +3294,12 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
             (
                 4UL
                 + FfiConverterSequenceTypeFfiPeerInfo.allocationSize(value.`peers`)
+            )
+        }
+        is FfiEvent.PeersRefreshed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
             )
         }
         is FfiEvent.Trusted -> {
@@ -3352,18 +3384,22 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 FfiConverterSequenceTypeFfiPeerInfo.write(value.`peers`, buf)
                 Unit
             }
-            is FfiEvent.Trusted -> {
+            is FfiEvent.PeersRefreshed -> {
                 buf.putInt(2)
+                Unit
+            }
+            is FfiEvent.Trusted -> {
+                buf.putInt(3)
                 FfiConverterSequenceTypeFfiTrustedInfo.write(value.`devices`, buf)
                 Unit
             }
             is FfiEvent.PairingQr -> {
-                buf.putInt(3)
+                buf.putInt(4)
                 FfiConverterTypeFfiPairingQr.write(value.`info`, buf)
                 Unit
             }
             is FfiEvent.Offer -> {
-                buf.putInt(4)
+                buf.putInt(5)
                 FfiConverterULong.write(value.`transferId`, buf)
                 FfiConverterString.write(value.`fromDeviceId`, buf)
                 FfiConverterString.write(value.`fromName`, buf)
@@ -3372,7 +3408,7 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 Unit
             }
             is FfiEvent.TransferStarted -> {
-                buf.putInt(5)
+                buf.putInt(6)
                 FfiConverterULong.write(value.`transferId`, buf)
                 FfiConverterTypeFfiDirection.write(value.`direction`, buf)
                 FfiConverterString.write(value.`target`, buf)
@@ -3381,7 +3417,7 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 Unit
             }
             is FfiEvent.Progress -> {
-                buf.putInt(6)
+                buf.putInt(7)
                 FfiConverterULong.write(value.`transferId`, buf)
                 FfiConverterTypeFfiDirection.write(value.`direction`, buf)
                 FfiConverterString.write(value.`target`, buf)
@@ -3390,7 +3426,7 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 Unit
             }
             is FfiEvent.Finished -> {
-                buf.putInt(7)
+                buf.putInt(8)
                 FfiConverterULong.write(value.`transferId`, buf)
                 FfiConverterTypeFfiDirection.write(value.`direction`, buf)
                 FfiConverterString.write(value.`target`, buf)
@@ -3400,12 +3436,12 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 Unit
             }
             is FfiEvent.Paired -> {
-                buf.putInt(8)
+                buf.putInt(9)
                 FfiConverterTypeFfiTrustedInfo.write(value.`device`, buf)
                 Unit
             }
             is FfiEvent.Error -> {
-                buf.putInt(9)
+                buf.putInt(10)
                 FfiConverterString.write(value.`message`, buf)
                 Unit
             }

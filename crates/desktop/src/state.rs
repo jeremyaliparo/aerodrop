@@ -362,6 +362,7 @@ impl AppState {
     pub fn apply_event(&mut self, ev: Event, now: Instant) {
         match ev {
             Event::Peers(peers) => self.peers = peers,
+            Event::PeersRefreshed => {}
             Event::Trusted(trusted) => self.trusted = trusted,
             Event::PairingQr(qr) => self.qr = Some(qr),
             Event::Paired(info) => {

@@ -441,6 +441,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         onlineIds = event.peers.map { it.deviceId }.toSet(),
                     )
                 }
+                is FfiEvent.PeersRefreshed -> s
                 is FfiEvent.Trusted -> {
                     shouldPushIdle = true
                     s.copy(trusted = event.devices)

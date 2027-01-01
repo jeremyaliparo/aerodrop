@@ -144,6 +144,7 @@ pub enum FfiEvent {
     Peers {
         peers: Vec<FfiPeerInfo>,
     },
+    PeersRefreshed,
     Trusted {
         devices: Vec<FfiTrustedInfo>,
     },
@@ -192,6 +193,7 @@ fn map_event(ev: Event) -> FfiEvent {
         Event::Peers(peers) => FfiEvent::Peers {
             peers: peers.into_iter().map(FfiPeerInfo::from).collect(),
         },
+        Event::PeersRefreshed => FfiEvent::PeersRefreshed,
         Event::Trusted(devices) => FfiEvent::Trusted {
             devices: devices.into_iter().map(FfiTrustedInfo::from).collect(),
         },
@@ -553,6 +555,11 @@ impl FfiService {
             .collect())
     }
 
+    pub fn refresh_peers(&self) -> Result<(), FfiError> {
+        self.handle()?.refresh_peers();
+        Ok(())
+    }
+
     pub fn remove_trusted(&self, device_id: String) -> Result<(), FfiError> {
         self.handle()?.remove_trusted(&device_id);
         Ok(())
@@ -798,5 +805,49 @@ mod tests {
         b.shutdown();
         b.shutdown(); // idempotent
         assert!(b.local_addr().is_err());
+    }
+
+    #[test]
+    fn refresh_peers_reports_online_then_offline() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let la = Arc::new(Collecting::default());
+        let lb = Arc::new(Collecting::default());
+        let a = FfiService::start(config("Alice", dir_a.path()), la.clone(), None).unwrap();
+        let b = FfiService::start(config("Bob", dir_b.path()), lb.clone(), None).unwrap();
+
+        let qr = a.pairing_qr().unwrap();
+        b.pair_with_uri(qr.uri).unwrap();
+        wait_for(&la.events, "Paired on A", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        wait_for(&lb.events, "Paired on B", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+
+        // Initially offline (mDNS disabled).
+        assert!(a.peers().unwrap().is_empty());
+
+        a.refresh_peers().unwrap();
+        wait_for(&la.events, "first PeersRefreshed", |e| {
+            matches!(e, FfiEvent::PeersRefreshed)
+        });
+        assert!(a
+            .peers()
+            .unwrap()
+            .iter()
+            .any(|p| p.device_id == b.device_id().unwrap() && p.trusted));
+
+        // Stop B, clear collected events, and refresh again.
+        b.shutdown();
+        std::thread::sleep(Duration::from_millis(50));
+        la.events.lock().unwrap().clear();
+        a.refresh_peers().unwrap();
+        wait_for(&la.events, "second PeersRefreshed", |e| {
+            matches!(e, FfiEvent::PeersRefreshed)
+        });
+        assert!(a.peers().unwrap().is_empty());
+
+        a.shutdown();
     }
 }

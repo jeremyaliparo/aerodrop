@@ -11,7 +11,7 @@ Fast, encrypted LAN file transfer between Windows, Linux, and Android.
 
 ## Quick Start
 
-1. Download `aerodrop-windows-x86_64.exe`, `aerodrop-linux-x86_64`, and/or `aerodrop-android-arm64-v8a.apk` from [Releases](https://github.com/jeremyaliparo/aerodrop/releases) (checksums in `SHA256SUMS.txt`).
+1. Download `aerodrop-windows-vX.Y.Z.exe`, `aerodrop-linux-vX.Y.Z`, and/or `aerodrop-android-vX.Y.Z.apk` from [Releases](https://github.com/jeremyaliparo/aerodrop/releases) (checksums in `SHA256SUMS-vX.Y.Z.txt`).
 2. Run `aerodrop` on desktop and allow TCP port `47820` on your local network.
 3. Open the Android app on the same Wi-Fi/LAN and scan the desktop QR code to pair.
 
@@ -75,13 +75,13 @@ aero-bench send --as ./bench-id --file ./path/to/file # send as a paired device
 ## Releases & Fast CI Builds
 
 - **Release-only builds** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) run **only when a GitHub Release is published** (or manually via `workflow_dispatch`). Normal commits, pushes, and PRs run **zero** builds.
-- Published release assets (6 files):
-  - `aerodrop-windows-x86_64.exe`
-  - `aero-bench-windows-x86_64.exe`
-  - `aerodrop-linux-x86_64`
-  - `aero-bench-linux-x86_64`
-  - `aerodrop-android-arm64-v8a.apk`
-  - `SHA256SUMS.txt`
+- Published release assets (6 files, suffixed with the release version tag):
+  - `aerodrop-windows-vX.Y.Z.exe`
+  - `aero-bench-windows-vX.Y.Z.exe`
+  - `aerodrop-linux-vX.Y.Z`
+  - `aero-bench-linux-vX.Y.Z`
+  - `aerodrop-android-vX.Y.Z.apk`
+  - `SHA256SUMS-vX.Y.Z.txt`
 - **Build speed optimizations:** fast `--release` profile by default (16 codegen units; opt into slower `--profile dist` via `workflow_dispatch` input `use_dist_profile`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` linker on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
 - **Drop-in faster runners:** set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (e.g., Blacksmith, WarpBuild, Depot, GitHub Larger Runners, or a self-hosted runner label) — or pass them as `workflow_dispatch` inputs — without editing the workflow YAML.
 - **Optional Android signing:** set repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (otherwise falls back to debug signing).

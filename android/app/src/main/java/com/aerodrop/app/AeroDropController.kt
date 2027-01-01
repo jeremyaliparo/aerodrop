@@ -122,7 +122,8 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                         downloadsDir = null,
                         port = 47820u,
                         enableMdns = true,
-                        streams = 4u,
+                        // 0 = core DEFAULT_STREAMS (24; tuned on real Wi-Fi).
+                        streams = 0u,
                     )
                     val svc = FfiService.start(cfg, this, this)
                     service = svc

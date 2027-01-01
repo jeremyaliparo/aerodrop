@@ -16,7 +16,11 @@ use tokio::task::JoinSet;
 
 pub const BLOCK_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_BLOCK_SIZE: u32 = 1024 * 1024;
-pub const DEFAULT_STREAMS: usize = 4;
+/// Default parallel data streams. On shared 5 GHz Wi-Fi each stream caps at
+/// ~5–9 MB/s, so aggregate scales with K: measured PC→phone K=4 23 MB/s →
+/// K=24 60–65 MB/s, phone→PC K=4 32 MB/s → K=24 58 MB/s (plateau 16–24,
+/// K=32 no further gain).
+pub const DEFAULT_STREAMS: usize = 24;
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
 pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
 

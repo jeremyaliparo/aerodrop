@@ -96,12 +96,21 @@ Gradle above.
 
 Every AeroDrop connection sets `TCP_NODELAY` and 4 MiB send/receive socket
 buffers (both directions, control + data streams), and the Android app holds
-a high-performance Wi-Fi lock while running — default OS buffers (~64 KB)
+a high-performance Wi-Fi lock while running - default OS buffers (~64 KB)
 otherwise cap throughput at roughly `buffers ÷ RTT` per stream regardless of
-link rate. If transfers still look slow, first check the link itself with
-`netsh wlan show interfaces` (radio type, band/channel, RX/TX rates, signal)
-on the PC, and share those numbers plus which direction is slow when
-reporting the issue.
+link rate.
+
+Transfers default to **24 parallel streams** (1 MiB blocks). On shared 5 GHz
+Wi-Fi each stream caps at ~5–9 MB/s, so aggregate scales with stream count:
+measured on a real phone/PC pair, PC→phone went K=4 23 MB/s → K=24 60–65 MB/s
+and phone→PC K=4 32 MB/s → K=24 58 MB/s (plateau at 16–24; K=32 gave no
+further gain). On loopback/wired links the `aero-bench selftest --sweep`
+bench (K=1/2/4/8 scaling) shows the same trend until the link saturates;
+use `aero-bench send --streams K` / `selftest --sweep --streams K` to re-tune
+on other links. If transfers still look slow, first check the link itself
+with `netsh wlan show interfaces` (radio type, band/channel, RX/TX rates,
+signal) on the PC, and share those numbers plus which direction is slow
+when reporting the issue.
 
 ## Bench / usage
 

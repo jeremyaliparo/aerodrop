@@ -68,6 +68,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -157,8 +158,9 @@ fun MainScreen(controller: AerodropController) {
     val context = LocalContext.current
     val activity = context as? Activity
 
-    var pendingDevice by remember { mutableStateOf<String?>(null) }
+    var pendingDevice by rememberSaveable { mutableStateOf<String?>(null) }
     var showPairSheet by remember { mutableStateOf(false) }
+    var manualUri by remember { mutableStateOf("") }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
     var forgetCandidate by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -168,7 +170,7 @@ fun MainScreen(controller: AerodropController) {
     ) { uris: List<Uri> ->
         val target = pendingDevice
         if (target != null && uris.isNotEmpty()) {
-            controller.sendUris(target, uris)
+            controller.sendUrisAsync(target, uris)
         }
         pendingDevice = null
     }
@@ -426,7 +428,7 @@ fun MainScreen(controller: AerodropController) {
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            "Open aerodrop on Windows, click Pair, and scan the QR code.",
+                            "Open aerodrop on your PC, click Pair, and scan the QR code.",
                             color = pal.textMuted,
                             fontSize = 13.sp,
                         )
@@ -693,6 +695,35 @@ fun MainScreen(controller: AerodropController) {
                     Spacer(Modifier.width(8.dp))
                     Text("Scan PC QR code", fontWeight = FontWeight.Medium)
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = manualUri,
+                        onValueChange = { manualUri = it },
+                        singleLine = true,
+                        placeholder = { Text("aerodrop://...", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = manualUri.trim()
+                            if (trimmed.isNotEmpty()) {
+                                controller.pairWithUri(trimmed)
+                                manualUri = ""
+                                showPairSheet = false
+                            }
+                        },
+                        enabled = manualUri.trim().startsWith("aerodrop://"),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
                 state.qr?.let { qr ->
                     Surface(
                         color = pal.subtle,
@@ -815,7 +846,10 @@ fun MainScreen(controller: AerodropController) {
             while (true) {
                 nowMs = System.currentTimeMillis()
                 val elapsed = ((nowMs - offer.receivedAtMs) / 1000L).coerceAtLeast(0L)
-                if (elapsed >= 60L) break
+                if (elapsed >= 60L) {
+                    controller.dismissExpiredOffer(offer.transferId)
+                    break
+                }
                 delay(250L)
             }
         }
@@ -980,7 +1014,13 @@ private fun ActiveTransferCard(
     pal: AeroPalette,
     onCancel: () -> Unit,
 ) {
-    val now = System.currentTimeMillis()
+    var now by remember(t.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(t.id) {
+        while (true) {
+            delay(1000L)
+            now = System.currentTimeMillis()
+        }
+    }
     val animatedFrac by animateFloatAsState(
         targetValue = t.fraction,
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessLow),

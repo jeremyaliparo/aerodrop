@@ -27,7 +27,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
@@ -91,6 +91,11 @@ jobs:
             $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
             Write-Host "Added $llvmBin to PATH"
           }
+
+      - name: Run Rust workspace tests
+        run: |
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows binaries
         env:
@@ -162,6 +167,9 @@ jobs:
           shared-key: "linux-release"
           save-if: "true"
           cache-on-failure: true
+
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace
 
       - name: Build Linux binaries
         env:
@@ -289,8 +297,15 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
             echo "Using release signing keystore from secrets."
           else
-            echo "ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing."
+            if [ "${{ github.event_name }}" = "release" ]; then
+              echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; release APK will use ephemeral debug signing."
+            else
+              echo "ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing."
+            fi
           fi
+
+      - name: Run Android JVM unit tests
+        run: gradle -p android :app:testDebugUnitTest -x buildRustLib --no-daemon --console=plain
 
       - name: Build release APK
         env:
@@ -336,6 +351,8 @@ jobs:
     name: Publish Release Assets
     runs-on: ubuntu-latest
     needs: [build-windows, build-linux, build-android]
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 

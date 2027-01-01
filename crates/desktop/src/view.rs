@@ -82,6 +82,7 @@ pub struct AeroApp {
     forget_confirm_id: Option<String>,
     offer_auto_accept: bool,
     offer_ticker_running: bool,
+    transfer_ticker_running: bool,
     toast_gen: u64,
     focus_handle: FocusHandle,
     _appearance_sub: Subscription,
@@ -165,7 +166,7 @@ impl AeroApp {
                 }
                 let updated = this.update(cx, |this, cx| {
                     let now = Instant::now();
-                    let had_toast = this.state.toast.as_ref().map(|(m, _)| m.clone());
+                    let had_toast_exp = this.state.toast.as_ref().map(|(_, exp)| *exp);
                     let had_offer = this.state.offer.is_some();
                     let mut saw_refresh = false;
                     for ev in batch {
@@ -176,13 +177,16 @@ impl AeroApp {
                     }
                     this.state.tick(now);
 
-                    let cur_toast = this.state.toast.as_ref().map(|(m, _)| m.clone());
-                    if cur_toast.is_some() && (cur_toast != had_toast || saw_refresh) {
+                    let cur_toast_exp = this.state.toast.as_ref().map(|(_, exp)| *exp);
+                    if cur_toast_exp.is_some() && (cur_toast_exp != had_toast_exp || saw_refresh) {
                         this.schedule_toast_expiry(cx);
                     }
                     if this.state.offer.is_some() && !had_offer {
                         this.offer_auto_accept = false;
                         this.ensure_offer_ticker(cx);
+                    }
+                    if this.state.transfers.iter().any(|t| t.finished.is_none()) {
+                        this.ensure_transfer_ticker(cx);
                     }
                     cx.notify();
                 });
@@ -217,6 +221,7 @@ impl AeroApp {
             forget_confirm_id: None,
             offer_auto_accept: false,
             offer_ticker_running: false,
+            transfer_ticker_running: false,
             toast_gen: 0,
             focus_handle,
             _appearance_sub: appearance_sub,
@@ -269,6 +274,33 @@ impl AeroApp {
                     cx.notify();
                 }
             });
+        })
+        .detach();
+    }
+
+    /// Runs a 1 s ticker ONLY while at least one transfer is active so stalled
+    /// throughput figures decay cleanly to 0 MB/s.
+    fn ensure_transfer_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.transfer_ticker_running {
+            return;
+        }
+        self.transfer_ticker_running = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let has_active = this.state.transfers.iter().any(|t| t.finished.is_none());
+                    if !has_active {
+                        this.transfer_ticker_running = false;
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
         })
         .detach();
     }
@@ -390,7 +422,10 @@ impl AeroApp {
         if qr.uri == self.qr_uri_cached && self.qr_image.is_some() {
             return;
         }
-        let Ok(code) = qrcode::QrCode::new(qr.uri.as_bytes()) else {
+        let Ok(code) = qrcode::QrCode::with_error_correction_level(
+            qr.uri.as_bytes(),
+            qrcode::EcLevel::H,
+        ) else {
             return;
         };
         let rendered = code
@@ -541,10 +576,8 @@ impl AeroApp {
                     cx.notify();
                 }
             }
-            "enter" => {
-                if self.state.offer.is_some() {
-                    self.respond_offer(true, cx);
-                }
+            "enter" if self.state.offer.is_some() => {
+                self.respond_offer(true, cx);
             }
             _ => {}
         }
@@ -614,7 +647,11 @@ impl Render for AeroApp {
             .flex_col()
             .bg(pal.bg_canvas)
             .text_color(pal.text_primary)
-            .font_family("Segoe UI")
+            .font_family(if cfg!(target_os = "windows") {
+                "Segoe UI"
+            } else {
+                "sans-serif"
+            })
             .text_sm();
 
         // 44px seamless custom titlebar with native Win11 drag & Snap Layouts control areas.
@@ -713,11 +750,7 @@ impl Render for AeroApp {
                         .gap_2()
                         .child(format!(
                             "Saving to {}  ·  {} paired  ·",
-                            if cfg!(target_os = "windows") {
-                                "Downloads\\aerodrop"
-                            } else {
-                                "Downloads/aerodrop"
-                            },
+                            self.downloads.display(),
                             self.state.trusted.len()
                         ))
                         .child(
@@ -1373,7 +1406,7 @@ impl AeroApp {
                     .justify_between()
                     .text_xs()
                     .text_color(pal.text_secondary)
-                    .child("Cipher: AES-128-GCM")
+                    .child("TLS 1.3 · Pinned SHA-256")
                     .child("Inline ≤2 MiB · LZ4")
                     .child("24-stream · BLAKE3"),
             );
@@ -1718,7 +1751,14 @@ impl AeroApp {
             );
         }
 
-        card(pal).flex_1().min_h_0().child(col)
+        card(pal).flex_1().min_h_0().flex().flex_col().child(
+            div()
+                .id("flight-deck-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(col),
+        )
     }
 
     fn devices_card(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -2073,7 +2113,7 @@ impl AeroApp {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if confirming_forget {
-                                        rgb(0xFFFFFF).into()
+                                        rgb(0xFFFFFF)
                                     } else {
                                         pal.status_danger
                                     })
@@ -2184,7 +2224,14 @@ impl AeroApp {
             col = col.child(nsec);
         }
 
-        card(pal).flex_1().min_h_0().child(col)
+        card(pal).flex_1().min_h_0().flex().flex_col().child(
+            div()
+                .id("devices-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(col),
+        )
     }
 
     fn qr_popover(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {

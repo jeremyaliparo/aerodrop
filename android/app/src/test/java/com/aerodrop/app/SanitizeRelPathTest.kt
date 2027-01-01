@@ -30,16 +30,19 @@ class SanitizeRelPathTest {
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("a<b") }
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("a:b") }
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("a?b") }
-        assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("ab") }
+        assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("a\u0001b") }
     }
 
     @Test
     fun rejects_reserved_and_trailing() {
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("CON") }
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("con.txt") }
+        assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("CON .txt") }
+        assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("NUL  .dat") }
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("dir/LPT1.dat") }
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("x.") }
         assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("x ") }
+        assertThrows(IllegalArgumentException::class.java) { sanitizeRelPath("é".repeat(130)) }
     }
 
     @Test

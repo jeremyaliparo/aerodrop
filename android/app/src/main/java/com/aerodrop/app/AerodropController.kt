@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import java.util.concurrent.atomic.AtomicReference
 import uniffi.aerodrop_ffi.FfiEntry
 import uniffi.aerodrop_ffi.FfiEvent
 import uniffi.aerodrop_ffi.FfiEventListener
@@ -138,8 +140,8 @@ fun sanitizeRelPath(relPath: String): List<String> {
         require(part != "." && part != "..") { "dot component: $part" }
         require(!part.endsWith('.') && !part.endsWith(' ')) { "trailing dot/space: $part" }
         require(part.none { it in "<>:\"|?*" }) { "invalid char in component: $part" }
-        require(part.length <= 255) { "component too long: $part" }
-        val base = part.substringBefore('.').uppercase()
+        require(part.toByteArray(Charsets.UTF_8).size <= 255) { "component too long: $part" }
+        val base = part.substringBefore('.').trimEnd(' ').uppercase()
         require(base !in WINDOWS_RESERVED) { "reserved name: $part" }
     }
     return parts
@@ -204,8 +206,8 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     private val openUris = ConcurrentHashMap<ULong, Triple<Uri, String, String>>()
     private val openLegacyFiles = ConcurrentHashMap<ULong, LegacyOpenEntry>()
     private val legacyOpenLock = Any()
-    @Volatile
-    private var lastCommittedMeta: Triple<Uri, String, String>? = null
+    private val lastCommittedMeta = AtomicReference<Triple<Uri, String, String>?>(null)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var lastNotifUpdateMs = 0L
 
     private val lockSync = Any()
@@ -514,6 +516,13 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         }
     }
 
+    fun dismissExpiredOffer(transferId: ULong) {
+        _state.update { s ->
+            if (s.offer?.transferId == transferId) s.copy(offer = null) else s
+        }
+        TransferService.dismissOffer(appContext)
+    }
+
     fun openDownloaded(context: Context, item: ActivityItem) {
         val uri = item.uri ?: return
         runCatching {
@@ -525,6 +534,24 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         }.onFailure {
             toast("No app available to open ${summarizeFiles(item.files)}")
         }
+    }
+
+    fun sendUrisAsync(deviceId: String, uris: List<Uri>, onResult: ((Boolean) -> Unit)? = null) {
+        Thread {
+            val ok = sendUris(deviceId, uris)
+            if (onResult != null) {
+                mainHandler.post { onResult(ok) }
+            }
+        }.start()
+    }
+
+    private fun sanitizeSendDisplayName(raw: String): String {
+        val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = leaf
+            .map { ch -> if (ch.code < 32 || ch.code == 127 || ch in "<>:\"|?*") '_' else ch }
+            .joinToString("")
+            .trimEnd('.', ' ')
+        return cleaned.ifBlank { "file" }
     }
 
     fun sendUris(deviceId: String, uris: List<Uri>): Boolean {
@@ -549,17 +576,17 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         if (si >= 0 && !c.isNull(si)) querySize = c.getLong(si)
                     }
                 }
-                val displayName = name ?: uri.lastPathSegment ?: "file"
+                val displayName = sanitizeSendDisplayName(name ?: uri.lastPathSegment ?: "file")
                 val pfd = resolver.openFileDescriptor(uri, "r")
                     ?: throw IllegalArgumentException("cannot open $displayName")
                 // vivo/Android 17 returns bogus pfd.statSize for MediaStore downloads URIs; SIZE column is authoritative.
                 val statSize = pfd.statSize
                 val size = when {
-                    querySize != null && querySize > 0 -> querySize
-                    statSize > 0 -> statSize
+                    querySize != null && querySize >= 0L -> querySize
+                    statSize >= 0L -> statSize
                     else -> {
                         pfd.close()
-                        throw IllegalArgumentException("empty or unavailable file: $displayName")
+                        throw IllegalArgumentException("unavailable file size: $displayName")
                     }
                 }
                 val fd = pfd.detachFd()
@@ -593,20 +620,22 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     // ---- FfiEventListener ----
     override fun onEvent(event: FfiEvent) {
         val now = System.currentTimeMillis()
-        var finishedNotif: (() -> Unit)? = null
-        var offerToNotify: UiOffer? = null
-        var shouldPushIdle = false
-        _state.update { s ->
+        val committedMeta = if (
+            event is FfiEvent.Finished &&
+            event.ok &&
+            event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
+        ) {
+            lastCommittedMeta.getAndSet(null)
+        } else {
+            null
+        }
+        val after = _state.updateAndGet { s ->
             when (event) {
-                is FfiEvent.Peers -> {
-                    shouldPushIdle = true
-                    s.copy(
-                        peers = event.peers,
-                        onlineIds = event.peers.map { it.deviceId }.toSet(),
-                    )
-                }
+                is FfiEvent.Peers -> s.copy(
+                    peers = event.peers,
+                    onlineIds = event.peers.map { it.deviceId }.toSet(),
+                )
                 is FfiEvent.PeersRefreshed -> {
-                    shouldPushIdle = true
                     if (s.refreshingPeers) {
                         val onlineCount = s.trusted.count { s.onlineIds.contains(it.deviceId) }
                         val msg = if (s.trusted.isEmpty()) {
@@ -619,22 +648,14 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         s.copy(refreshingPeers = false)
                     }
                 }
-                is FfiEvent.Trusted -> {
-                    shouldPushIdle = true
-                    s.copy(trusted = event.devices)
-                }
-                is FfiEvent.PairingQr -> {
-                    shouldPushIdle = true
-                    s.copy(qr = event.info)
-                }
-                is FfiEvent.Offer -> {
-                    val offer = UiOffer(
+                is FfiEvent.Trusted -> s.copy(trusted = event.devices)
+                is FfiEvent.PairingQr -> s.copy(qr = event.info)
+                is FfiEvent.Offer -> s.copy(
+                    offer = UiOffer(
                         event.transferId, event.fromDeviceId, event.fromName,
                         event.entries, event.totalBytes, receivedAtMs = now,
-                    )
-                    offerToNotify = offer
-                    s.copy(offer = offer)
-                }
+                    ),
+                )
                 is FfiEvent.TransferStarted -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
                     val targetLabel =
@@ -654,7 +675,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     }
                     val list = if (idx >= 0) s.transfers.toMutableList().also { it[idx] = row }
                     else s.transfers + row
-                    refreshTransferWakeLock(true)
                     s.copy(transfers = list.takeLast(8))
                 }
                 is FfiEvent.Progress -> {
@@ -677,20 +697,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     val updated = tempRow.copy(sparkSamples = spark)
                     val list = if (idx >= 0) s.transfers.toMutableList().also { it[idx] = updated }
                     else s.transfers + updated
-                    refreshTransferWakeLock(true)
-
-                    // Throttle foreground notification updates to ~2 Hz.
-                    if (now - lastNotifUpdateMs >= 500L) {
-                        lastNotifUpdateMs = now
-                        val pct = (updated.fraction * 100f).toInt()
-                        val title = "${if (incoming) "↓ Receiving from" else "↑ Sending to"} $targetLabel"
-                        val sub = "${fmtBytes(updated.bytes)} / ${fmtBytes(updated.total)}"
-                        val etaPart = updated.etaSecs(now)?.let {
-                            if (it >= 1.0) String.format(java.util.Locale.US, " · %.0fs left", it) else " · Finishing…"
-                        } ?: ""
-                        val detail = String.format(java.util.Locale.US, "%d%% · %.1f MB/s%s", pct, spd, etaPart)
-                        TransferService.updateProgress(appContext, updated.id, title, sub, detail, pct)
-                    }
                     s.copy(transfers = list.takeLast(8))
                 }
                 is FfiEvent.Finished -> {
@@ -716,17 +722,6 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     )
                     val list = if (idx >= 0) s.transfers.toMutableList().also { it[idx] = done }
                     else s.transfers + done
-                    val capped = list.takeLast(8)
-                    val stillActive = capped.any { it.finished == null }
-                    refreshTransferWakeLock(stillActive)
-                    if (!stillActive) {
-                        shouldPushIdle = true
-                    }
-                    val meta = if (event.ok && incoming) {
-                        val m = lastCommittedMeta
-                        lastCommittedMeta = null
-                        m
-                    } else null
                     val item = ActivityItem(
                         incoming = incoming,
                         target = targetLabel,
@@ -736,40 +731,16 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         ok = event.ok,
                         cancelled = cancelled,
                         message = event.message,
-                        uri = meta?.first,
-                        mime = meta?.third ?: "*/*",
+                        uri = committedMeta?.first,
+                        mime = committedMeta?.third ?: "*/*",
                     )
-                    val summary = summarizeFiles(finalFiles)
-                    if (event.ok && incoming) {
-                        val avgStr = avg?.let { String.format(java.util.Locale.US, " · %.1f MB/s avg", it) } ?: ""
-                        finishedNotif = {
-                            TransferService.showFinishedNotification(
-                                appContext,
-                                ok = true,
-                                title = "Received from $targetLabel",
-                                content = "$summary · ${fmtBytes(finalBytes)}$avgStr",
-                                openUri = item.uri,
-                                mime = item.mime,
-                            )
-                        }
-                    } else if (!event.ok && !cancelled) {
-                        finishedNotif = {
-                            TransferService.showFinishedNotification(
-                                appContext,
-                                ok = false,
-                                title = "Transfer failed · $targetLabel",
-                                content = "$summary · ${event.message.ifBlank { "Transfer interrupted" }}",
-                            )
-                        }
-                    }
                     s.copy(
-                        transfers = capped,
+                        transfers = list.takeLast(8),
                         recentActivity = (listOf(item) + s.recentActivity).take(15),
                     )
                 }
                 is FfiEvent.Paired -> {
                     val trusted = s.trusted.filter { it.deviceId != event.device.deviceId } + event.device
-                    shouldPushIdle = true
                     s.copy(
                         trusted = trusted,
                         toast = "${event.device.name} paired",
@@ -779,10 +750,66 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 is FfiEvent.Error -> s.copy(toast = event.message, toastAt = now)
             }
         }
-        offerToNotify?.let { TransferService.showOfferNotification(appContext, it) }
-        finishedNotif?.invoke()
-        if (shouldPushIdle) {
-            pushIdleNotification(_state.value)
+
+        // Perform all side effects strictly after the CAS state update succeeds.
+        when (event) {
+            is FfiEvent.Peers,
+            is FfiEvent.PeersRefreshed,
+            is FfiEvent.Trusted,
+            is FfiEvent.PairingQr,
+            is FfiEvent.Paired,
+            -> pushIdleNotification(after)
+            is FfiEvent.Offer -> after.offer?.let { TransferService.showOfferNotification(appContext, it) }
+            is FfiEvent.TransferStarted -> refreshTransferWakeLock(true)
+            is FfiEvent.Progress -> {
+                refreshTransferWakeLock(true)
+                val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
+                val updated = after.transfers.firstOrNull { it.id == event.transferId && it.incoming == incoming }
+                if (updated != null && now - lastNotifUpdateMs >= 500L) {
+                    lastNotifUpdateMs = now
+                    val pct = (updated.fraction * 100f).toInt()
+                    val title = "${if (incoming) "↓ Receiving from" else "↑ Sending to"} ${updated.target}"
+                    val sub = "${fmtBytes(updated.bytes)} / ${fmtBytes(updated.total)}"
+                    val spd = updated.speedMbps(now)
+                    val etaPart = updated.etaSecs(now)?.let {
+                        if (it >= 1.0) String.format(java.util.Locale.US, " · %.0fs left", it) else " · Finishing…"
+                    } ?: ""
+                    val detail = String.format(java.util.Locale.US, "%d%% · %.1f MB/s%s", pct, spd, etaPart)
+                    TransferService.updateProgress(appContext, updated.id, title, sub, detail, pct)
+                }
+            }
+            is FfiEvent.Finished -> {
+                val stillActive = after.transfers.any { it.finished == null }
+                refreshTransferWakeLock(stillActive)
+                val item = after.recentActivity.firstOrNull()
+                if (item != null) {
+                    val summary = summarizeFiles(item.files)
+                    if (event.ok && item.incoming) {
+                        val avgStr = item.avgMbps?.let {
+                            String.format(java.util.Locale.US, " · %.1f MB/s avg", it)
+                        } ?: ""
+                        TransferService.showFinishedNotification(
+                            appContext,
+                            ok = true,
+                            title = "Received from ${item.target}",
+                            content = "$summary · ${fmtBytes(item.size)}$avgStr",
+                            openUri = item.uri,
+                            mime = item.mime,
+                        )
+                    } else if (!event.ok && !item.cancelled) {
+                        TransferService.showFinishedNotification(
+                            appContext,
+                            ok = false,
+                            title = "Transfer failed · ${item.target}",
+                            content = "$summary · ${event.message.ifBlank { "Transfer interrupted" }}",
+                        )
+                    }
+                }
+                if (!stillActive) {
+                    pushIdleNotification(after)
+                }
+            }
+            is FfiEvent.Error -> {}
         }
     }
 
@@ -879,7 +906,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             if (updated <= 0) {
                 throw FfiException.Msg("MediaStore commit failed for $fileId")
             }
-            lastCommittedMeta = meta
+            lastCommittedMeta.set(meta)
             openUris.remove(fileId)
         } else {
             val entry = openLegacyFiles.remove(fileId)

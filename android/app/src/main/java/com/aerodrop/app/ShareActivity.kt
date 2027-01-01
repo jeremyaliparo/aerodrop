@@ -38,7 +38,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 class ShareActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
@@ -62,13 +64,17 @@ class ShareActivity : ComponentActivity() {
             return
         }
 
-        val totalSize = computeTotalSize(uris)
-
         setContent {
             val state by controller.state.collectAsState()
             AerodropTheme(themeMode = state.themeMode) {
                 val pal = LocalAeroPalette.current
                 var sentToName by remember { mutableStateOf<String?>(null) }
+                var sending by remember { mutableStateOf(false) }
+                var totalSize by remember { mutableStateOf(0uL) }
+
+                LaunchedEffect(uris) {
+                    totalSize = withContext(Dispatchers.IO) { computeTotalSize(uris) }
+                }
 
                 LaunchedEffect(sentToName) {
                     if (sentToName != null) {
@@ -171,11 +177,14 @@ class ShareActivity : ComponentActivity() {
                                     border = BorderStroke(1.dp, if (online) pal.borderStrong else pal.borderSubtle),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable {
-                                            if (controller.sendUris(dev.deviceId, uris)) {
-                                                sentToName = dev.name
-                                            } else {
-                                                finish()
+                                        .clickable(enabled = !sending) {
+                                            sending = true
+                                            controller.sendUrisAsync(dev.deviceId, uris) { ok ->
+                                                if (ok) {
+                                                    sentToName = dev.name
+                                                } else {
+                                                    finish()
+                                                }
                                             }
                                         },
                                 ) {

@@ -180,7 +180,7 @@ fn main() -> Result<()> {
 
     if let Ok(mut guard) = slot_after.lock() {
         if let Some(h) = guard.take() {
-            h.shutdown();
+            h.shutdown_and_wait(std::time::Duration::from_secs(2));
         }
     }
     let _ = std::io::stdout().flush();

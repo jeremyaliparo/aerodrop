@@ -88,7 +88,7 @@ tasks.register<Exec>("buildRustLib") {
     val cargoNdkArgs = listOf(
         "cargo", "ndk", "-t", "arm64-v8a",
         "-o", "android/app/src/main/jniLibs",
-        "build"
+        "build", "--locked"
     ) + profileArgs + listOf("-p", "aerodrop-ffi")
     val isWindows = System.getProperty("os.name").lowercase().contains("windows")
     val userProfile = System.getenv("USERPROFILE")

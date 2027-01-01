@@ -84,6 +84,19 @@ cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p aerodr
 C:\tools\gradle-8.14.3\bin\gradle.bat -p android :app:assembleRelease
 ```
 
+## Repo hygiene / build outputs
+
+The repo holds sources plus `dist\` only (~23 MB total). Rust build
+artifacts live outside the repo in the shared `..\.cargo-target` cache
+(main checkout and all worktrees share it — keep it for fast builds).
+`android\app\build`, `android\.gradle`, `android\.kotlin`, and
+`android\app\src\main\jniLibs` are generated and gitignored — delete
+them anytime; a rebuild recreates them. Rebuild with
+`cargo build --release -p aerodrop-desktop` (outputs land in
+`..\.cargo-target\release\`) and
+`gradle.bat -p android :app:assembleRelease` (APK in
+`android\app\build\outputs\`).
+
 ## Desktop app (Windows)
 
 ```

@@ -1,18 +1,18 @@
 # aerodrop
 
-Fast, encrypted LAN file transfer between Windows and Android.
+Fast, encrypted LAN file transfer between Windows, Linux, and Android.
 
 ## Features
 
 - **Hyper-Drop v4 protocol** — 24 striped TCP streams (1 MiB blocks), inline fast-path for transfers ≤ 2 MiB, adaptive LZ4 compression, and block-level resume (backward-compatible with v3).
 - **Security & integrity** — TLS 1.3 (`rustls`), per-device self-signed certs, QR-code pairing with fingerprint pinning, per-block BLAKE3 verification, safe path sanitization, and never-overwrite naming.
-- **Native clients, shared Rust core** — Windows GPUI desktop app and Android Jetpack Compose app connected via UniFFI.
+- **Native clients, shared Rust core** — Windows & Linux GPUI desktop app and Android Jetpack Compose app connected via UniFFI.
 - **LAN ergonomics** — mDNS discovery (`_aerodrop._tcp`), pause/resume/cancel, per-device auto-accept, custom device names, and Android share-sheet sending.
 
 ## Quick Start
 
-1. Download `aerodrop-windows-x86_64.exe` and `aerodrop-android-arm64-v8a.apk` from [Releases](https://github.com/jeremyaliparo/aerodrop/releases) (checksums in `SHA256SUMS.txt`).
-2. Run `aerodrop` on Windows and allow TCP port `47820` on Private networks.
+1. Download `aerodrop-windows-x86_64.exe`, `aerodrop-linux-x86_64`, and/or `aerodrop-android-arm64-v8a.apk` from [Releases](https://github.com/jeremyaliparo/aerodrop/releases) (checksums in `SHA256SUMS.txt`).
+2. Run `aerodrop` on desktop and allow TCP port `47820` on your local network.
 3. Open the Android app on the same Wi-Fi/LAN and scan the desktop QR code to pair.
 
 Received files are saved to `Downloads/aerodrop`.
@@ -72,8 +72,16 @@ aero-bench pair --uri <aerodrop://...> --identity-dir ./bench-id
 aero-bench send --as ./bench-id --file ./path/to/file # send as a paired device
 ```
 
-## CI & Releases
+## Releases & Fast CI Builds
 
-- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes to `main` and pull requests across Linux, Windows, and Android.
-- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) runs on `v*` tags (and manual dispatch), building `--profile dist` Windows binaries (`aerodrop-windows-x86_64.exe`, `aero-bench-windows-x86_64.exe`), `aerodrop-android-arm64-v8a.apk`, and `SHA256SUMS.txt`.
-- To sign release APKs with a custom keystore, configure optional repository secrets: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` (otherwise falls back to debug signing).
+- **Release-only builds** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) run **only when a GitHub Release is published** (or manually via `workflow_dispatch`). Normal commits, pushes, and PRs run **zero** builds.
+- Published release assets (6 files):
+  - `aerodrop-windows-x86_64.exe`
+  - `aero-bench-windows-x86_64.exe`
+  - `aerodrop-linux-x86_64`
+  - `aero-bench-linux-x86_64`
+  - `aerodrop-android-arm64-v8a.apk`
+  - `SHA256SUMS.txt`
+- **Build speed optimizations:** fast `--release` profile by default (16 codegen units; opt into slower `--profile dist` via `workflow_dispatch` input `use_dist_profile`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` linker on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
+- **Drop-in faster runners:** set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (e.g., Blacksmith, WarpBuild, Depot, GitHub Larger Runners, or a self-hosted runner label) — or pass them as `workflow_dispatch` inputs — without editing the workflow YAML.
+- **Optional Android signing:** set repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (otherwise falls back to debug signing).

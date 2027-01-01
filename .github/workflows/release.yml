@@ -1,64 +1,201 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag to upload/create a GitHub Release (leave blank for artifact-only dry run)"
+        required: false
+        default: ""
+        type: string
+      use_dist_profile:
+        description: "Use slower minimum-size --profile dist (LTO + 1 CGU) instead of fast --release"
+        required: false
+        default: false
+        type: boolean
+      linux_runner:
+        description: "Optional runner label override for Linux & Android jobs (falls back to LINUX_RUNNER var, then ubuntu-latest)"
+        required: false
+        default: ""
+        type: string
+      windows_runner:
+        description: "Optional runner label override for Windows job (falls back to WINDOWS_RUNNER var, then windows-latest)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   build-windows:
-    name: Build Windows (dist)
-    runs-on: windows-latest
+    name: Build Windows (x86_64)
+    runs-on: ${{ inputs.windows_runner || vars.WINDOWS_RUNNER || 'windows-latest' }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Locate Windows SDK fxc.exe and LLVM windres
-        shell: pwsh
+      - name: Exclude build paths from Windows Defender
         run: |
-          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "fxc.exe" -Recurse -ErrorAction SilentlyContinue |
+          try {
+            $paths = @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup")
+            foreach ($p in $paths) {
+              if ($p -and (Test-Path $p)) {
+                Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+                Write-Host "Excluded from Defender: $p"
+              }
+            }
+          } catch {
+            Write-Host "Skipping Defender exclusions: $($_.Exception.Message)"
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-release"
+          save-if: "true"
+          cache-on-failure: true
+
+      - name: Locate Windows SDK tools (fxc.exe / rc.exe) and LLVM
+        run: |
+          $kitsBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $fxc = Get-ChildItem -Path $kitsBin -Filter "fxc.exe" -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -like "*\x64\fxc.exe" } |
             Sort-Object FullName -Descending |
             Select-Object -First 1
           if (-not $fxc) {
-            throw "Could not locate x64 fxc.exe in Windows Kits"
+            throw "Could not locate x64 fxc.exe in $kitsBin"
           }
+          $sdkDir = Split-Path $fxc.FullName -Parent
           "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $sdkDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "Using GPUI_FXC_PATH=$($fxc.FullName)"
+          Write-Host "Added SDK x64 bin to PATH: $sdkDir"
+
           $llvmBin = "C:\Program Files\LLVM\bin"
           if (Test-Path $llvmBin) {
             $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
             Write-Host "Added $llvmBin to PATH"
           }
 
-      - name: Build Windows binaries (dist profile)
-        run: cargo build --profile dist -p aerodrop-desktop -p aerodrop-bench
+      - name: Build Windows binaries
+        env:
+          USE_DIST_PROFILE: ${{ inputs.use_dist_profile || false }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/DEBUG:NONE"
+        run: |
+          if ($env:USE_DIST_PROFILE -eq "true") {
+            $profileArgs = @("--profile", "dist")
+            $profileDir = "dist"
+          } else {
+            $profileArgs = @("--release")
+            $profileDir = "release"
+          }
+          Write-Host "Building Windows binaries with profile: $profileDir"
+          cargo build --locked @profileArgs -p aerodrop-desktop -p aerodrop-bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PROFILE_DIR=$profileDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Stage release assets
-        shell: pwsh
+      - name: Smoke test Windows binaries
+        run: |
+          & ".\target\$env:PROFILE_DIR\aerodrop.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\target\$env:PROFILE_DIR\aero-bench.exe" selftest --incompressible --bytes 1048576
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows release assets
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item target\dist\aerodrop.exe release-assets\aerodrop-windows-x86_64.exe
-          Copy-Item target\dist\aero-bench.exe release-assets\aero-bench-windows-x86_64.exe
+          Copy-Item "target\$env:PROFILE_DIR\aerodrop.exe" release-assets\aerodrop-windows-x86_64.exe
+          Copy-Item "target\$env:PROFILE_DIR\aero-bench.exe" release-assets\aero-bench-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-assets
           path: release-assets/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ${{ inputs.linux_runner || vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GPUI Linux deps and mold linker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            mold \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-release"
+          save-if: "true"
+          cache-on-failure: true
+
+      - name: Build Linux binaries
+        env:
+          USE_DIST_PROFILE: ${{ inputs.use_dist_profile || false }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          if [ "$USE_DIST_PROFILE" = "true" ]; then
+            PROFILE_ARGS=(--profile dist)
+            PROFILE_DIR="dist"
+          else
+            PROFILE_ARGS=(--release)
+            PROFILE_DIR="release"
+          fi
+          echo "Building Linux binaries with profile: $PROFILE_DIR"
+          cargo build --locked "${PROFILE_ARGS[@]}" -p aerodrop-desktop -p aerodrop-bench
+          echo "PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"
+
+      - name: Smoke test Linux binaries
+        run: |
+          "./target/${PROFILE_DIR}/aerodrop" --version
+          "./target/${PROFILE_DIR}/aero-bench" selftest --incompressible --bytes 1048576
+
+      - name: Stage Linux release assets
+        run: |
+          mkdir -p release-assets
+          cp "target/${PROFILE_DIR}/aerodrop" release-assets/aerodrop-linux-x86_64
+          cp "target/${PROFILE_DIR}/aero-bench" release-assets/aero-bench-linux-x86_64
+          chmod +x release-assets/aerodrop-linux-x86_64 release-assets/aero-bench-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: release-assets/*
+          if-no-files-found: error
 
   build-android:
-    name: Build Android (dist)
-    runs-on: ubuntu-latest
+    name: Build Android (arm64-v8a)
+    runs-on: ${{ inputs.linux_runner || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -72,6 +209,10 @@ jobs:
           targets: aarch64-linux-android
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "android-release"
+          save-if: "true"
+          cache-on-failure: true
 
       - name: Install cargo-ndk v4.1.2
         run: |
@@ -81,9 +222,34 @@ jobs:
             | tar -xzf - --strip-components=1 -C "$CARGO_BIN_DIR"
           cargo ndk --version
 
-      - name: Install Android SDK packages
+      - name: Locate Android SDK root
+        id: sdk
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Cache Android SDK & NDK components
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.sdk.outputs.root }}/platforms/android-36
+            ${{ steps.sdk.outputs.root }}/build-tools/36.0.0
+            ${{ steps.sdk.outputs.root }}/ndk/28.2.13676358
+          key: android-sdk-36-ndk-28.2.13676358
+
+      - name: Install missing Android SDK packages
+        run: |
+          SDK_ROOT="${ANDROID_HOME}"
+          missing=()
+          [ -d "$SDK_ROOT/platforms/android-36" ] || missing+=("platforms;android-36")
+          [ -d "$SDK_ROOT/build-tools/36.0.0" ] || missing+=("build-tools;36.0.0")
+          [ -d "$SDK_ROOT/ndk/28.2.13676358" ] || missing+=("ndk;28.2.13676358")
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "All Android SDK/NDK components already present."
+            exit 0
+          fi
           SDKMANAGER=""
           if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
@@ -94,13 +260,11 @@ jobs:
             echo "sdkmanager not found under $SDK_ROOT" >&2
             exit 1
           fi
-          echo "Using sdkmanager: $SDKMANAGER"
+          echo "Installing missing SDK packages via $SDKMANAGER: ${missing[*]}"
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
           set -o pipefail
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "${missing[@]}"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -111,21 +275,29 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Using release signing keystore from secrets."
           else
             echo "ANDROID_KEYSTORE_BASE64 not set; falling back to debug signing."
           fi
 
-      - name: Build release APK (dist Rust profile)
+      - name: Build release APK
         env:
-          CARGO_PROFILE: dist
+          USE_DIST_PROFILE: ${{ inputs.use_dist_profile || false }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle -p android :app:assembleRelease --console=plain
+        run: |
+          if [ "$USE_DIST_PROFILE" = "true" ]; then
+            export CARGO_PROFILE="dist"
+          else
+            export CARGO_PROFILE="release"
+          fi
+          echo "Building Android APK with Rust profile: $CARGO_PROFILE"
+          gradle -p android :app:assembleRelease --no-daemon --console=plain
 
-      - name: Stage release assets
+      - name: Stage Android release asset
         run: |
           mkdir -p release-assets
           cp android/app/build/outputs/apk/release/app-release.apk release-assets/aerodrop-android-arm64-v8a.apk
@@ -134,11 +306,12 @@ jobs:
         with:
           name: android-assets
           path: release-assets/*
+          if-no-files-found: error
 
   publish:
-    name: Publish Release
+    name: Publish Release Assets
     runs-on: ubuntu-latest
-    needs: [build-windows, build-android]
+    needs: [build-windows, build-linux, build-android]
     steps:
       - uses: actions/checkout@v4
 
@@ -150,15 +323,25 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           cd dist
-          sha256sum aerodrop-windows-x86_64.exe aero-bench-windows-x86_64.exe aerodrop-android-arm64-v8a.apk > SHA256SUMS.txt
+          sha256sum \
+            aerodrop-windows-x86_64.exe \
+            aero-bench-windows-x86_64.exe \
+            aerodrop-linux-x86_64 \
+            aero-bench-linux-x86_64 \
+            aerodrop-android-arm64-v8a.apk \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload to GitHub Release or dry-run bundle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          if [ -z "$TAG" ]; then
+            echo "UPLOAD_BUNDLE=true" >> "$GITHUB_ENV"
+            echo "No release tag specified; uploading release-bundle workflow artifact."
+            exit 0
+          fi
           TAG_VER="${TAG#v}"
           CARGO_VER=$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)
           if [ -n "$CARGO_VER" ] && [ "$TAG_VER" != "$CARGO_VER" ]; then
@@ -175,10 +358,12 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "$TAG" --generate-notes "${extra[@]}"
           fi
+          echo "UPLOAD_BUNDLE=false" >> "$GITHUB_ENV"
 
-      - name: Upload combined bundle (manual dispatch)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+      - name: Upload combined bundle (manual dry run)
+        if: env.UPLOAD_BUNDLE == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: release-bundle
           path: dist/*
+          if-no-files-found: error

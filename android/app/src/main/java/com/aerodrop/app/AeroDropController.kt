@@ -127,7 +127,18 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                     )
                     val svc = FfiService.start(cfg, this, this)
                     service = svc
-                    _state.update { it.copy(qr = runCatching { svc.pairingQr() }.getOrNull()) }
+                    val snapTrusted =
+                        runCatching { svc.trusted() }.getOrDefault(emptyList<FfiTrustedInfo>())
+                    val snapPeers =
+                        runCatching { svc.peers() }.getOrDefault(emptyList<FfiPeerInfo>())
+                    _state.update {
+                        it.copy(
+                            qr = runCatching { svc.pairingQr() }.getOrNull(),
+                            trusted = snapTrusted,
+                            peers = snapPeers,
+                            onlineIds = snapPeers.map { p -> p.deviceId }.toSet(),
+                        )
+                    }
                 } catch (e: Exception) {
                     synchronized(startLock) { startRequested = false }
                     toast("Failed to start AeroDrop service: ${e.message}")

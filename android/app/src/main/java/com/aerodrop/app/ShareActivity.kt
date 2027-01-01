@@ -64,8 +64,9 @@ class ShareActivity : ComponentActivity() {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    controller.sendUris(dev.deviceId, uris)
-                                    toast("Sending ${uris.size} file(s) to ${dev.name}…")
+                                    if (controller.sendUris(dev.deviceId, uris)) {
+                                        toast("Sending ${uris.size} file(s) to ${dev.name}…")
+                                    }
                                     finish()
                                 },
                         ) {

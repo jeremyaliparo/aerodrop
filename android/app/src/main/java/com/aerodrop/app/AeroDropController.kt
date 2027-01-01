@@ -171,8 +171,8 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
         }
     }
 
-    fun sendUris(deviceId: String, uris: List<Uri>) {
-        val svc = service ?: run { toast("Starting…"); return }
+    fun sendUris(deviceId: String, uris: List<Uri>): Boolean {
+        val svc = service ?: run { toast("Starting…"); return false }
         val items = mutableListOf<FfiSendItem>()
         val detached = mutableListOf<Int>()
         var handedOff = false
@@ -212,6 +212,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
             }
             handedOff = true
             svc.sendItems(deviceId, items)
+            return true
         } catch (e: Exception) {
             // Only close fds if sendItems was never invoked: once invoked,
             // Rust owns all fds and closes them on its error paths.
@@ -224,6 +225,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                 }
             }
             toast("Send failed: ${e.message}")
+            return false
         }
     }
 
@@ -252,9 +254,11 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                 )
                 is FfiEvent.Progress -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
+                    val targetLabel =
+                        s.trusted.firstOrNull { it.deviceId == event.target }?.name ?: event.target
                     val idx = s.transfers.indexOfFirst { it.id == event.transferId && it.incoming == incoming }
                     val row = if (idx >= 0) s.transfers[idx] else UiTransfer(
-                        event.transferId, incoming, event.target,
+                        event.transferId, incoming, targetLabel,
                     )
                     val samples = (row.samples + (now to event.bytes))
                         .filter { now - it.first <= 2000 }
@@ -265,9 +269,11 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                 }
                 is FfiEvent.Finished -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
+                    val targetLabel =
+                        s.trusted.firstOrNull { it.deviceId == event.target }?.name ?: event.target
                     val idx = s.transfers.indexOfFirst { it.id == event.transferId && it.incoming == incoming }
                     val row = if (idx >= 0) s.transfers[idx] else UiTransfer(
-                        event.transferId, incoming, event.target,
+                        event.transferId, incoming, targetLabel,
                     )
                     val done = row.copy(
                         bytes = if (event.ok && row.total > 0uL) row.total else row.bytes,

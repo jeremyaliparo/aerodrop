@@ -1,14 +1,20 @@
 // Release builds are GUI-subsystem so double-clicking the exe opens no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
+mod motion;
 mod state;
+mod theme;
 mod view;
+mod widgets;
 
 use aerodrop_core::service::{Event, Service, ServiceConfig, ServiceHandle};
 use anyhow::Result;
 use clap::Parser;
 use gpui::prelude::*;
-use gpui::{px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    px, size, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+};
 use gpui_platform::application;
 use std::io::Write as _;
 use std::net::IpAddr;
@@ -19,7 +25,7 @@ use tokio::sync::mpsc;
 #[derive(Parser, Debug)]
 #[command(name = "aerodrop", version, about = "aerodrop desktop")]
 struct Opts {
-    /// Config directory (identity, trusted devices, downloads).
+    /// Config directory (identity, trusted devices, downloads, UI prefs).
     #[arg(long)]
     config_dir: Option<PathBuf>,
     /// Print the pairing URI to stdout once, then keep running.
@@ -117,29 +123,38 @@ fn main() -> Result<()> {
     let demo_queue = opts.demo_queue.clone();
     let app_name = name.clone();
     let slot_after = handle_slot.clone();
+    let ui_config_dir = config_dir.clone();
 
     application().run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(920.), px(640.)), cx);
+        let prefs = theme::UiPrefs::load(&ui_config_dir);
+        cx.set_window_appearance(prefs.theme.window_appearance_override());
+
+        let bounds = Bounds::centered(None, size(px(980.), px(660.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(780.), px(560.))),
+                window_min_size: Some(size(px(800.), px(560.))),
+                window_background: WindowBackgroundAppearance::MicaBackdrop,
                 titlebar: Some(TitlebarOptions {
                     title: Some("aerodrop".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            move |_, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
                     view::AeroApp::new(
                         handle_rx,
                         handle_slot.clone(),
                         events_rx,
                         app_name.clone(),
+                        ui_config_dir.clone(),
                         downloads.clone(),
                         print_pairing_uri,
                         demo_queue.clone(),
+                        prefs.theme,
+                        window,
                         cx,
                     )
                 })

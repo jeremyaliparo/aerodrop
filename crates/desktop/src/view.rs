@@ -1,28 +1,21 @@
-use crate::state::{AppState, OfferInfo};
+use crate::icons;
+use crate::motion;
+use crate::state::{summarize_files, AppState, FileKind, OfferInfo, ToastKind};
+use crate::theme::{Palette, ThemeMode, UiPrefs};
+use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
 use gpui::prelude::*;
 use gpui::{
-    div, img, relative, rgb, Context, Div, ExternalPaths, FontWeight, Image, ImageFormat, Window,
+    div, img, linear_color_stop, linear_gradient, px, relative, rgb, svg, uniform_list,
+    AnimationExt as _, ClipboardEntry, ClipboardItem, Context, Div, ExternalPaths, FocusHandle,
+    FontWeight, Image, ImageFormat, KeyDownEvent, SpringAnimation, Subscription, Window,
+    WindowControlArea,
 };
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-
-const BG: u32 = 0xF4F6FB;
-const CARD: u32 = 0xFFFFFF;
-const BORDER: u32 = 0xE2E6EF;
-const TEXT: u32 = 0x1B1F2A;
-const MUTED: u32 = 0x475569;
-const AMBER: u32 = 0xB45309;
-const ACCENT: u32 = 0x2563EB;
-const ACCENT_HOVER: u32 = 0x1D4ED8;
-const GREEN: u32 = 0x16A34A;
-const OFFLINE: u32 = 0xDC2626;
-const DISABLED_BG: u32 = 0xF3F4F6;
-const DISABLED_TEXT: u32 = 0x6B7280;
-const TRACK: u32 = 0xE5E9F2;
 
 pub fn fmt_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -39,20 +32,59 @@ pub fn fmt_bytes(n: u64) -> String {
     }
 }
 
+fn infer_device_icon(name: &str) -> &'static [u8] {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("tab") || lower.contains("ipad") || lower.contains("pad") {
+        icons::ICON_TABLET
+    } else if lower.contains("pc")
+        || lower.contains("desk")
+        || lower.contains("laptop")
+        || lower.contains("book")
+        || lower.contains("thinkpad")
+        || lower.contains("windows")
+    {
+        icons::ICON_LAPTOP
+    } else {
+        icons::ICON_PHONE
+    }
+}
+
+fn file_kind_icon(kind: FileKind) -> &'static [u8] {
+    match kind {
+        FileKind::Folder => icons::ICON_FOLDER,
+        FileKind::Image => icons::ICON_IMAGE,
+        FileKind::Video => icons::ICON_VIDEO,
+        FileKind::Archive => icons::ICON_ARCHIVE,
+        FileKind::File => icons::ICON_FILE,
+    }
+}
+
 pub struct AeroApp {
     state: AppState,
     handle: Option<ServiceHandle>,
     handle_slot: Arc<Mutex<Option<ServiceHandle>>>,
-    handle_rx: Option<std::sync::mpsc::Receiver<Result<ServiceHandle, String>>>,
-    events_rx: mpsc::UnboundedReceiver<Event>,
     device_name: String,
+    default_device_name: String,
+    config_dir: PathBuf,
     downloads: PathBuf,
-    listening_addr: Option<String>,
     print_pairing_uri: bool,
     printed_uri: bool,
     startup_error: Option<String>,
     qr_image: Option<Arc<Image>>,
     qr_uri_cached: String,
+    brand_image: Arc<Image>,
+    theme_mode: ThemeMode,
+    qr_open: bool,
+    rename_open: bool,
+    rename_draft: String,
+    rename_error: Option<String>,
+    telemetry_open: bool,
+    forget_confirm_id: Option<String>,
+    offer_auto_accept: bool,
+    offer_ticker_running: bool,
+    toast_gen: u64,
+    focus_handle: FocusHandle,
+    _appearance_sub: Subscription,
 }
 
 impl AeroApp {
@@ -60,88 +92,279 @@ impl AeroApp {
     pub fn new(
         handle_rx: std::sync::mpsc::Receiver<Result<ServiceHandle, String>>,
         handle_slot: Arc<Mutex<Option<ServiceHandle>>>,
-        events_rx: mpsc::UnboundedReceiver<Event>,
+        mut events_rx: mpsc::UnboundedReceiver<Event>,
         device_name: String,
+        config_dir: PathBuf,
         downloads: PathBuf,
         print_pairing_uri: bool,
         demo_queue: Vec<PathBuf>,
+        theme_mode: ThemeMode,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = AppState::new();
         if !demo_queue.is_empty() {
             state.add_paths(demo_queue);
         }
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(60))
+
+        let brand_image = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            icons::BRAND_PNG.to_vec(),
+        ));
+        let focus_handle = cx.focus_handle();
+
+        // Live OS Dark/Light mode tracking.
+        let weak_self = cx.entity().downgrade();
+        let appearance_sub = window.observe_window_appearance(move |_, cx| {
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        });
+
+        // Zero-idle startup handoff: wakes once when the Tokio service finishes starting.
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { handle_rx.recv() })
                 .await;
-            let updated = this.update(cx, |this, cx| {
-                this.poll_all();
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(h)) => {
+                        this.state.listening = Some(h.local_addr());
+                        this.device_name = h.device_name();
+                        this.state.trusted = h.trusted();
+                        this.state.peers = h.peers();
+                        this.state.qr = Some(h.pairing_qr());
+                        if this.print_pairing_uri && !this.printed_uri {
+                            println!("pairing_uri={}", h.pairing_qr().uri);
+                            let _ = std::io::stdout().flush();
+                            this.printed_uri = true;
+                        }
+                        if let Ok(mut slot) = this.handle_slot.lock() {
+                            *slot = Some(h.clone());
+                        }
+                        this.handle = Some(h);
+                    }
+                    Ok(Err(e)) => this.startup_error = Some(e),
+                    Err(_) => {
+                        if this.handle.is_none() && this.startup_error.is_none() {
+                            this.startup_error =
+                                Some("service background thread died".to_string());
+                        }
+                    }
+                }
                 cx.notify();
             });
-            if updated.is_err() {
-                break;
+        })
+        .detach();
+
+        // Zero-idle event-driven loop: sleeps at 0% CPU until aerodrop-core emits an Event.
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = events_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(ev) = events_rx.try_recv() {
+                    batch.push(ev);
+                }
+                let updated = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    let had_toast = this.state.toast.as_ref().map(|(m, _)| m.clone());
+                    let had_offer = this.state.offer.is_some();
+                    for ev in batch {
+                        this.state.apply_event(ev, now);
+                    }
+                    this.state.tick(now);
+
+                    let cur_toast = this.state.toast.as_ref().map(|(m, _)| m.clone());
+                    if cur_toast.is_some() && cur_toast != had_toast {
+                        this.schedule_toast_expiry(cx);
+                    }
+                    if this.state.offer.is_some() && !had_offer {
+                        this.offer_auto_accept = false;
+                        this.ensure_offer_ticker(cx);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
             }
         })
         .detach();
+
+        let default_device_name = device_name.clone();
         Self {
             state,
             handle: None,
             handle_slot,
-            handle_rx: Some(handle_rx),
-            events_rx,
             device_name,
+            default_device_name,
+            config_dir,
             downloads,
-            listening_addr: None,
             print_pairing_uri,
             printed_uri: false,
             startup_error: None,
             qr_image: None,
             qr_uri_cached: String::new(),
+            brand_image,
+            theme_mode,
+            qr_open: false,
+            rename_open: false,
+            rename_draft: String::new(),
+            rename_error: None,
+            telemetry_open: false,
+            forget_confirm_id: None,
+            offer_auto_accept: false,
+            offer_ticker_running: false,
+            toast_gen: 0,
+            focus_handle,
+            _appearance_sub: appearance_sub,
         }
     }
 
-    fn toast(&mut self, msg: String) {
-        self.state.toast(msg, Instant::now());
+    fn palette(&self, window: &Window) -> Palette {
+        Palette::for_mode(self.theme_mode, window.appearance())
     }
 
-    fn poll_all(&mut self) {
-        if let Some(rx) = self.handle_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(h)) => {
-                    self.listening_addr = Some(h.local_addr().to_string());
-                    self.state.listening = Some(h.local_addr());
-                    self.state.trusted = h.trusted();
-                    self.state.peers = h.peers();
-                    self.state.qr = Some(h.pairing_qr());
-                    if self.print_pairing_uri && !self.printed_uri {
-                        println!("pairing_uri={}", h.pairing_qr().uri);
-                        let _ = std::io::stdout().flush();
-                        self.printed_uri = true;
+    fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.next();
+        UiPrefs {
+            theme: self.theme_mode,
+        }
+        .save(&self.config_dir);
+        cx.set_window_appearance(self.theme_mode.window_appearance_override());
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
+        self.state.toast_with_kind(msg.into(), kind, Instant::now());
+        self.schedule_toast_expiry(cx);
+        cx.notify();
+    }
+
+    fn schedule_toast_expiry(&mut self, cx: &mut Context<Self>) {
+        self.toast_gen += 1;
+        let gen = self.toast_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_gen == gen {
+                    this.state.toast = None;
+                    this.state.toast_kind = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a 1 s countdown ticker ONLY while an incoming offer modal is visible.
+    fn ensure_offer_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.offer_ticker_running {
+            return;
+        }
+        self.offer_ticker_running = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let Some(offer) = &this.state.offer else {
+                        this.offer_ticker_running = false;
+                        return false;
+                    };
+                    if offer.remaining_secs(Instant::now()) == 0 {
+                        this.state.clear_offer();
+                        this.offer_ticker_running = false;
+                        cx.notify();
+                        return false;
                     }
-                    if let Ok(mut slot) = self.handle_slot.lock() {
-                        *slot = Some(h.clone());
-                    }
-                    self.handle = Some(h);
-                }
-                Ok(Err(e)) => {
-                    self.startup_error = Some(e);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.handle_rx = Some(rx);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if self.handle.is_none() && self.startup_error.is_none() {
-                        self.startup_error = Some("service background thread died".to_string());
-                    }
-                }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
             }
+        })
+        .detach();
+    }
+
+    fn queue_paths_async(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
         }
-        let now = Instant::now();
-        while let Ok(ev) = self.events_rx.try_recv() {
-            self.state.apply_event(ev, now);
+        let pending_dirs = self.state.add_paths_fast(paths);
+        if !pending_dirs.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let measured = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pending_dirs
+                            .into_iter()
+                            .map(|(id, p)| (id, crate::state::dir_size(&p)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    for (id, sz) in measured {
+                        this.state.set_item_size(id, sz);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
-        self.state.tick(now);
+        cx.notify();
+    }
+
+    fn pick_files_async(&mut self, send_to: Option<String>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new().pick_files().await;
+            let Some(handles) = picked else { return };
+            let paths: Vec<PathBuf> = handles.into_iter().map(|h| h.path().to_path_buf()).collect();
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(target_id) = send_to {
+                    match &this.handle {
+                        Some(h) => h.send_files(target_id, paths),
+                        None => this.show_toast("Service still starting…", ToastKind::Warning, cx),
+                    }
+                } else {
+                    this.queue_paths_async(paths, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pick_folder_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new().pick_folder().await;
+            let Some(folder) = picked else { return };
+            let path = folder.path().to_path_buf();
+            let _ = this.update(cx, |this, cx| {
+                this.queue_paths_async(vec![path], cx);
+            });
+        })
+        .detach();
+    }
+
+    fn respond_offer(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let Some(offer) = self.state.offer.clone() else {
+            return;
+        };
+        let auto_opt = self.offer_auto_accept;
+        match &self.handle {
+            Some(h) => {
+                if accept && auto_opt {
+                    let _ = h.set_auto_accept(&offer.from_device_id, true);
+                }
+                h.respond_offer(offer.transfer_id, accept);
+                self.state.clear_offer();
+                self.offer_auto_accept = false;
+            }
+            None => self.show_toast("Service still starting…", ToastKind::Warning, cx),
+        }
+        cx.notify();
     }
 
     fn ensure_qr_image(&mut self) {
@@ -169,229 +392,382 @@ impl AeroApp {
             self.qr_uri_cached = qr.uri.clone();
         }
     }
+
+    fn save_device_name(&mut self, cx: &mut Context<Self>) {
+        let draft = self.rename_draft.trim().to_string();
+        if draft.is_empty() {
+            self.rename_error = Some("Name cannot be empty".to_string());
+            cx.notify();
+            return;
+        }
+        match &self.handle {
+            Some(h) => match h.set_device_name(draft) {
+                Ok(saved) => {
+                    self.device_name = saved.clone();
+                    self.rename_open = false;
+                    self.rename_error = None;
+                    self.show_toast(format!("Renamed to {saved}"), ToastKind::Success, cx);
+                }
+                Err(e) => {
+                    self.rename_error = Some(e.to_string());
+                    cx.notify();
+                }
+            },
+            None => {
+                self.rename_error = Some("Service is still starting…".to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if self.rename_open {
+            if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        for ch in text.chars() {
+                            if !ch.is_control() && self.rename_draft.chars().count() < 48 {
+                                self.rename_draft.push(ch);
+                            }
+                        }
+                        self.rename_error = None;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => {
+                    self.rename_open = false;
+                    self.rename_error = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    self.save_device_name(cx);
+                }
+                "backspace" => {
+                    if ks.modifiers.control {
+                        self.rename_draft.clear();
+                    } else {
+                        self.rename_draft.pop();
+                    }
+                    self.rename_error = None;
+                    cx.notify();
+                }
+                _ => {
+                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                        if let Some(ch_str) = &ks.key_char {
+                            for ch in ch_str.chars() {
+                                if !ch.is_control() && self.rename_draft.chars().count() < 48 {
+                                    self.rename_draft.push(ch);
+                                }
+                            }
+                            self.rename_error = None;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if ks.modifiers.control {
+            match ks.key.as_str() {
+                "o" | "O" => {
+                    self.pick_files_async(None, cx);
+                    return;
+                }
+                "d" | "D" => {
+                    self.pick_folder_async(cx);
+                    return;
+                }
+                "v" | "V" => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        let mut paths = Vec::new();
+                        for entry in item.entries() {
+                            if let ClipboardEntry::ExternalPaths(ext) = entry {
+                                paths.extend(ext.0.iter().cloned());
+                            }
+                        }
+                        if !paths.is_empty() {
+                            let count = paths.len();
+                            self.queue_paths_async(paths, cx);
+                            self.show_toast(
+                                format!("Pasted {count} item(s) from clipboard"),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match ks.key.as_str() {
+            "escape" => {
+                if self.state.offer.is_some() {
+                    self.respond_offer(false, cx);
+                } else if self.qr_open {
+                    self.qr_open = false;
+                    cx.notify();
+                } else if self.forget_confirm_id.is_some() {
+                    self.forget_confirm_id = None;
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                if self.state.offer.is_some() {
+                    self.respond_offer(true, cx);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-fn card() -> Div {
+fn card(pal: Palette) -> Div {
     div()
-        .rounded_xl()
+        .rounded_2xl()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
-        .p_5()
+        .border_color(pal.border_subtle)
+        .bg(pal.bg_surface)
+        .p_4()
 }
 
-fn heading(text: &str) -> Div {
-    div()
-        .text_lg()
-        .font_weight(FontWeight::SEMIBOLD)
-        .mb_2()
-        .child(text.to_string())
-}
-
-fn primary_btnbase(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+fn primary_btn(id: impl Into<gpui::ElementId>, pal: Palette) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .cursor_pointer()
         .rounded_lg()
-        .bg(rgb(ACCENT))
-        .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-        .px_4()
-        .py_2()
+        .bg(pal.accent_primary)
+        .hover(move |s| s.bg(pal.accent_hover))
+        .px_3()
+        .py(px(6.))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(0xFFFFFF))
+        .flex()
+        .items_center()
+        .gap_1p5()
 }
 
-fn secondary_base(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
+fn secondary_btn(id: impl Into<gpui::ElementId>, pal: Palette) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .cursor_pointer()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(0xFFFFFF))
-        .hover(|s| s.bg(rgb(0xEEF1F7)))
-        .px_4()
-        .py_2()
-        .text_color(rgb(TEXT))
+        .border_color(pal.border_subtle)
+        .bg(pal.bg_subtle)
+        .hover(move |s| s.bg(pal.bg_hover).border_color(pal.border_strong))
+        .px_3()
+        .py(px(6.))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.text_primary)
+        .flex()
+        .items_center()
+        .gap_1p5()
 }
 
 impl Render for AeroApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_qr_image();
+        let pal = self.palette(window);
 
         let mut root = div()
+            .id("aero-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.queue_paths_async(paths.0.iter().cloned().collect(), cx);
+            }))
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(pal.bg_canvas)
+            .text_color(pal.text_primary)
             .font_family("Segoe UI")
-            .text_base();
+            .text_sm();
 
-        // Header
-        root = root.child(
-            div()
-                .px_6()
-                .pt_5()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_end()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("aerodrop"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child(format!("Fast LAN transfers from {}", self.device_name)),
-                ),
-        );
+        // 44px seamless custom titlebar with native Win11 drag & Snap Layouts control areas.
+        root = root.child(self.titlebar(pal, cx));
 
         if let Some(err) = &self.startup_error {
-            root =
-                root.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .child(
-                            card().w(gpui::px(520.)).child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Couldn't start aerodrop"),
-                                    )
-                                    .child(format!("{err} — is another instance running?"))
-                                    .child(div().text_color(rgb(MUTED)).child(
-                                        "Close the other instance, then relaunch aerodrop.",
-                                    )),
-                            ),
+            root = root.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(
+                        card(pal).w(px(480.)).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.status_danger)
+                                        .child("Couldn't start aerodrop"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(pal.text_primary)
+                                        .child(format!("{err} — is another instance running?")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.text_muted)
+                                        .child("Close the other instance, then relaunch aerodrop."),
+                                ),
                         ),
-                );
+                    ),
+            );
             return root;
         }
 
-        // Body columns
+        // Main asymmetric two-column stage (62% Drop Canvas + Flight Deck / 38% Devices Radar).
         let left = div()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(self.send_card(cx))
-            .child(self.transfers_card(cx));
+            .gap_3p5()
+            .child(self.send_card(pal, cx))
+            .child(self.flight_deck_card(pal, cx));
+
         let right = div()
-            .w(gpui::px(400.))
+            .w(px(340.))
+            .flex_none()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(self.devices_card(cx))
-            .child(self.pairing_card(cx));
+            .gap_3p5()
+            .child(self.devices_card(pal, cx));
+
         root = root.child(
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_row()
-                .gap_4()
-                .px_6()
+                .gap_3p5()
+                .px_5()
                 .py_4()
                 .child(left)
                 .child(right),
         );
 
-        // Status bar
-        let mut status = div()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(CARD))
-            .px_4()
-            .py_2()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .text_sm();
-        let listening_text = "Listening on your network".to_string();
-        status = status.child(listening_text);
-        status = status.child(div().text_color(rgb(MUTED)).child(format!(
-            "Downloads · {} paired device(s)",
-            self.state.trusted.len()
-        )));
-        let downloads_path = self.downloads.clone();
-        status = status.child(
+        // Minimal bottom status strip with clickable device-rename pill.
+        let dev_name_label = self.device_name.clone();
+        root = root.child(
             div()
-                .id("open-downloads")
-                .cursor_pointer()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(0xFFFFFF))
-                .hover(|s| s.bg(rgb(0xEEF1F7)))
-                .px_3()
-                .py_1()
-                .child("Open folder")
-                .on_click(cx.listener(move |_, _, _, _| {
-                    open_folder(&downloads_path);
-                })),
+                .px_5()
+                .py_2()
+                .border_t_1()
+                .border_color(pal.titlebar_border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(pal.text_muted)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(format!(
+                            "Saving to Downloads\\aerodrop  ·  {} paired  ·",
+                            self.state.trusted.len()
+                        ))
+                        .child(
+                            div()
+                                .id("rename-device-pill")
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(pal.border_subtle)
+                                .bg(pal.bg_subtle)
+                                .hover(move |s| s.border_color(pal.border_strong).bg(pal.bg_hover))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .text_color(pal.text_primary)
+                                .child(dev_name_label)
+                                .child(
+                                    svg()
+                                        .data(icons::ICON_EDIT)
+                                        .size(px(11.))
+                                        .text_color(pal.text_muted),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.rename_draft = this.device_name.clone();
+                                    this.rename_error = None;
+                                    this.rename_open = true;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child("Ctrl+O files  ·  Ctrl+D folder  ·  Ctrl+V paste  ·  Esc close"),
         );
-        root = root.child(status);
 
-        // Toast overlay: absolutely positioned so it never shifts the layout.
+        // Floating pill toast overlay (zero layout shift).
         if let Some((msg, _)) = &self.state.toast {
+            let dot_color = match self.state.toast_kind.unwrap_or(ToastKind::Info) {
+                ToastKind::Success => pal.status_online,
+                ToastKind::Warning => pal.status_warning,
+                ToastKind::Error => pal.status_danger,
+                ToastKind::Info => pal.accent_primary,
+            };
             let msg = msg.clone();
             root = root.child(
                 div()
                     .absolute()
-                    .top(gpui::px(84.))
+                    .top(px(54.))
                     .left_0()
                     .right_0()
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .rounded_xl()
+                            .rounded_full()
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(0xFFFBEB))
+                            .border_color(pal.border_strong)
+                            .bg(pal.bg_elevated)
                             .px_4()
-                            .py_2()
+                            .py(px(7.))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
-                            .child(msg)
+                            .gap_2p5()
+                            .shadow_lg()
+                            .child(div().size(px(8.)).rounded_full().bg(dot_color).flex_none())
+                            .child(div().text_xs().text_color(pal.text_primary).child(msg))
                             .child(
                                 div()
                                     .id("toast-dismiss")
                                     .cursor_pointer()
-                                    .text_color(rgb(MUTED))
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .hover(move |s| s.text_color(pal.text_primary))
                                     .child("Dismiss")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.toast = None;
+                                        this.state.toast_kind = None;
                                         cx.notify();
                                     })),
                             ),
@@ -399,9 +775,19 @@ impl Render for AeroApp {
             );
         }
 
-        // Offer modal overlay
+        // On-demand Pair QR popover overlay.
+        if self.qr_open {
+            root = root.child(self.qr_popover(pal, cx));
+        }
+
+        // Rename own device modal overlay.
+        if self.rename_open {
+            root = root.child(self.rename_modal(pal, cx));
+        }
+
+        // Incoming transfer offer modal overlay with live 60 s countdown ring.
         if let Some(offer) = self.state.offer.clone() {
-            root = root.child(modal_overlay(offer, cx));
+            root = root.child(self.offer_modal(offer, pal, cx));
         }
 
         root
@@ -409,74 +795,274 @@ impl Render for AeroApp {
 }
 
 impl AeroApp {
-    fn send_card(&mut self, cx: &mut Context<Self>) -> Div {
-        let queue: Vec<_> = self.state.queue.clone();
-        let total = self.state.queue_total();
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("Send files"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("1 Add files  ·  2 Pick a device  ·  3 Send"),
-            )
-            .child(
-                div()
-                    .id("dropzone")
-                    .rounded_lg()
-                    .border_1()
-                    .border_dashed()
-                    .border_color(rgb(0xB9C2D4))
-                    .bg(rgb(0xFAFBFE))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .child(div().child("Drop files or folders here"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child("or use the buttons below"),
-                    )
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.state.add_paths(paths.0.iter().cloned().collect());
-                        cx.notify();
-                    })),
-            );
+    fn titlebar(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let theme_icon = match self.theme_mode {
+            ThemeMode::System => icons::ICON_MONITOR,
+            ThemeMode::Dark => icons::ICON_MOON,
+            ThemeMode::Light => icons::ICON_SUN,
+        };
+        let status_label = match &self.state.listening {
+            Some(addr) => format!("Ready · {addr}"),
+            None => "Starting…".to_string(),
+        };
+        let downloads_path = self.downloads.clone();
 
-        let mut actions = div()
+        div()
+            .h(px(44.))
+            .flex_none()
+            .pl_4()
+            .border_b_1()
+            .border_color(pal.titlebar_border)
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
+            // Brand cluster (draggable area too)
             .child(
-                primary_btnbase("add-files")
-                    .child("Add files")
+                div()
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(img(self.brand_image.clone()).size(px(20.)).rounded(px(5.)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("aerodrop"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(pal.bg_subtle)
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        div()
+                            .ml_1()
+                            .px_2p5()
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(if self.state.listening.is_some() {
+                                pal.status_online_soft
+                            } else {
+                                pal.bg_subtle
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(if self.state.listening.is_some() {
+                                        pal.status_online
+                                    } else {
+                                        pal.status_warning
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if self.state.listening.is_some() {
+                                        pal.status_online
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .child(status_label),
+                            ),
+                    ),
+            )
+            // Flexible native drag region
+            .child(
+                div()
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full(),
+            )
+            // Action pills
+            .child(
+                secondary_btn("tb-pair", pal)
+                    .px_2p5()
+                    .py(px(4.))
+                    .text_xs()
+                    .child(svg().data(icons::ICON_QR).size(px(13.)).text_color(pal.text_primary))
+                    .child("Pair")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            this.state.add_paths(paths);
-                            cx.notify();
-                        }
+                        this.qr_open = !this.qr_open;
+                        cx.notify();
                     })),
             )
             .child(
-                secondary_base("add-folder")
-                    .child("Add folder")
+                secondary_btn("tb-theme", pal)
+                    .px_2()
+                    .py(px(4.))
+                    .text_xs()
+                    .child(svg().data(theme_icon).size(px(13.)).text_color(pal.text_primary))
+                    .child(self.theme_mode.label())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            this.state.add_paths(vec![p]);
-                            cx.notify();
-                        }
+                        this.cycle_theme(cx);
+                    })),
+            )
+            .child(
+                secondary_btn("tb-downloads", pal)
+                    .px_2p5()
+                    .py(px(4.))
+                    .text_xs()
+                    .child(svg().data(icons::ICON_FOLDER).size(px(13.)).text_color(pal.text_primary))
+                    .child("Downloads")
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        open_folder(&downloads_path);
+                    })),
+            )
+            // Native-feeling Windows 11 caption controls (Min / Max / Close with Snap Layouts)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .ml_1()
+                    .child(
+                        div()
+                            .id("win-min")
+                            .window_control_area(WindowControlArea::Min)
+                            .w(px(42.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(pal.bg_hover))
+                            .child(
+                                svg()
+                                    .data(icons::ICON_MINIMIZE)
+                                    .size(px(12.))
+                                    .text_color(pal.text_secondary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("win-max")
+                            .window_control_area(WindowControlArea::Max)
+                            .w(px(42.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(pal.bg_hover))
+                            .child(
+                                svg()
+                                    .data(icons::ICON_MAXIMIZE)
+                                    .size(px(11.))
+                                    .text_color(pal.text_secondary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("win-close")
+                            .window_control_area(WindowControlArea::Close)
+                            .w(px(44.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(0xE81123)))
+                            .child(
+                                svg()
+                                    .data(icons::ICON_CLOSE)
+                                    .size(px(12.))
+                                    .text_color(pal.text_secondary),
+                            ),
+                    ),
+            )
+    }
+
+    fn send_card(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let has_queue = !self.state.queue.is_empty();
+        let total = self.state.queue_total();
+        let sizing = self.state.queue_has_sizing();
+        let queue_len = self.state.queue.len();
+
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("Drop Canvas"),
+                    )
+                    .when(has_queue, |el| {
+                        let summary = if sizing {
+                            format!("{queue_len} item(s) · measuring…")
+                        } else {
+                            format!("{queue_len} item(s) · {}", fmt_bytes(total))
+                        };
+                        el.child(
+                            div()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(pal.accent_soft)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_primary)
+                                .child(summary),
+                        )
+                    }),
+            );
+
+        let mut btn_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(
+                primary_btn("add-files", pal)
+                    .px_2p5()
+                    .py(px(4.))
+                    .text_xs()
+                    .child("+ Files")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_files_async(None, cx);
+                    })),
+            )
+            .child(
+                secondary_btn("add-folder", pal)
+                    .px_2p5()
+                    .py(px(4.))
+                    .text_xs()
+                    .child("+ Folder")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_folder_async(cx);
                     })),
             );
-        if !queue.is_empty() {
-            actions = actions.child(div().flex_1()).child(
-                secondary_base("clear-queue")
+        if has_queue {
+            btn_row = btn_row.child(
+                secondary_btn("clear-queue", pal)
+                    .px_2p5()
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(pal.status_danger)
                     .child("Clear")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.clear_queue();
@@ -484,233 +1070,624 @@ impl AeroApp {
                     })),
             );
         }
-        col = col.child(actions);
-        if !queue.is_empty() {
-            col = col.child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "{} item(s) · {}",
-                queue.len(),
-                fmt_bytes(total)
-            )));
-        }
+        header = header.child(btn_row);
 
-        for (i, item) in queue.iter().enumerate() {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+        // Magnetic drop zone morphs smoothly between hero (empty) and compact strip (queued).
+        let dropzone = div()
+            .id("dropzone")
+            .rounded_xl()
+            .border_2()
+            .border_dashed()
+            .border_color(pal.border_strong)
+            .bg(pal.bg_subtle)
+            .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                s.border_color(pal.accent_cyan).bg(pal.accent_soft)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.queue_paths_async(paths.0.iter().cloned().collect(), cx);
+            }))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .when(!has_queue, |el| {
+                el.py_9()
                     .gap_2()
-                    .child(div().flex_1().child(item.name.clone()))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(fmt_bytes(item.size)),
+                            .size(px(42.))
+                            .rounded_xl()
+                            .bg(pal.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .data(icons::ICON_UPLOAD)
+                                    .size(px(20.))
+                                    .text_color(pal.accent_primary),
+                            ),
                     )
                     .child(
                         div()
-                            .id(gpui::ElementId::Name(format!("remove-{i}").into()))
-                            .cursor_pointer()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(0xFFFFFF))
-                            .hover(|s| s.bg(rgb(0xEEF1F7)))
-                            .px_2()
-                            .py_1()
                             .text_sm()
-                            .child("Remove")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.remove_queue(i);
-                                cx.notify();
-                            })),
-                    ),
-            );
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_primary)
+                            .child("Drop files or folders anywhere here"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("Or paste with Ctrl+V · pick files above"),
+                    )
+            })
+            .when(has_queue, |el| {
+                el.px_3()
+                    .py_2()
+                    .flex_row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("+ Drop more files or folders to add to queue"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.accent_primary)
+                            .child("Pick a device → Send"),
+                    )
+            });
+
+        let mut col = div().flex().flex_col().gap_3().child(header).child(dropzone);
+
+        // Virtualized O(1) queue list so dropping 100+ items stays 120 Hz smooth.
+        if has_queue {
+            let list_h = (queue_len as f32 * 40.0).clamp(40.0, 148.0);
+            let qlist = uniform_list(
+                "queue-list",
+                queue_len,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for i in range {
+                        let Some(item) = this.state.queue.get(i).cloned() else {
+                            continue;
+                        };
+                        let item_id = item.id;
+                        let icon = file_kind_icon(item.kind);
+                        let sz_label = if item.sizing {
+                            "measuring…".to_string()
+                        } else {
+                            fmt_bytes(item.size)
+                        };
+                        out.push(
+                            div()
+                                .id(gpui::ElementId::Name(format!("q-row-{item_id}").into()))
+                                .h(px(36.))
+                                .mb_1()
+                                .px_2p5()
+                                .rounded_lg()
+                                .bg(pal.bg_subtle)
+                                .border_1()
+                                .border_color(pal.border_subtle)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(24.))
+                                        .rounded_md()
+                                        .bg(pal.accent_soft)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_none()
+                                        .child(
+                                            svg()
+                                                .data(icon)
+                                                .size(px(13.))
+                                                .text_color(pal.accent_primary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_primary)
+                                        .child(item.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.text_muted)
+                                        .flex_none()
+                                        .child(sz_label),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::ElementId::Name(
+                                            format!("q-rm-{item_id}").into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .size(px(22.))
+                                        .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(move |s| s.bg(pal.status_danger_soft))
+                                        .child(
+                                            svg()
+                                                .data(icons::ICON_X)
+                                                .size(px(12.))
+                                                .text_color(pal.text_muted),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.remove_queue_by_id(item_id);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
+                    out
+                }),
+            )
+            .h(px(list_h));
+            col = col.child(qlist);
         }
-        card().child(col)
+
+        card(pal).child(col)
     }
 
-    fn transfers_card(&mut self, _cx: &mut Context<Self>) -> Div {
+    fn flight_deck_card(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
         let now = Instant::now();
+        let active_count = self
+            .state
+            .transfers
+            .iter()
+            .filter(|t| t.finished.is_none())
+            .count();
+        let status_badge = if active_count > 0 {
+            format!("{active_count} active")
+        } else {
+            "Idle".to_string()
+        };
+
         let mut col = div()
             .flex()
             .flex_col()
             .gap_3()
             .flex_1()
             .min_h_0()
-            .child(heading("Transfers"));
-        if self.state.transfers.is_empty() {
-            col = col.child(
+            .child(
                 div()
-                    .flex_1()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child("No transfers yet. Files you send or receive show up here."),
-                    ),
-            );
-        }
-        for t in &self.state.transfers {
-            let label = if t.direction == Direction::Incoming {
-                format!("Receiving from {}", t.target)
-            } else {
-                format!("Sending to {}", t.target)
-            };
-            let frac = (t.percent() / 100.0) as f32;
-            let (status_text, status_color) = match &t.finished {
-                None => (
-                    format!("{:.0}% · {:.1} MB/s", frac * 100.0, t.speed_mbps(now)),
-                    MUTED,
-                ),
-                Some((true, _, _)) => ("Done".to_string(), GREEN),
-                Some((false, msg, _)) => (format!("Failed: {msg}"), OFFLINE),
-            };
-            let fill_color = match &t.finished {
-                Some((false, _, _)) => OFFLINE,
-                _ => ACCENT,
-            };
-            let size_text = match t.avg_mbps() {
-                Some(avg) => format!(
-                    "{} / {} · avg {:.1} MB/s",
-                    fmt_bytes(t.bytes),
-                    fmt_bytes(t.total),
-                    avg
-                ),
-                None => format!("{} / {}", fmt_bytes(t.bytes), fmt_bytes(t.total)),
-            };
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                    .justify_between()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(div().flex_1().child(label))
+                            .gap_2()
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(status_color))
-                                    .child(status_text),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("Flight Deck"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(if active_count > 0 {
+                                        pal.accent_soft
+                                    } else {
+                                        pal.bg_subtle
+                                    })
+                                    .text_xs()
+                                    .text_color(if active_count > 0 {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .child(status_badge),
                             ),
                     )
                     .child(
                         div()
+                            .id("telemetry-toggle")
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded_md()
+                            .bg(pal.bg_subtle)
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .hover(move |s| s.border_color(pal.border_strong))
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("Hyper-Drop v4 · TLS 1.3 · BLAKE3 · LZ4")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.telemetry_open = !this.telemetry_open;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if self.telemetry_open {
+            col = col.child(
+                div()
+                    .rounded_xl()
+                    .bg(pal.bg_subtle)
+                    .border_1()
+                    .border_color(pal.border_subtle)
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child("Cipher: AES-128-GCM")
+                    .child("Inline ≤2 MiB · LZ4")
+                    .child("Resumable · BLAKE3"),
+            );
+        }
+
+        // Active transfer spotlight rows with Pause/Resume + Cancel, spring progress + GPU sparkline.
+        let mut has_any = false;
+        let active_rows: Vec<_> = self
+            .state
+            .transfers
+            .iter()
+            .filter(|t| t.finished.is_none())
+            .cloned()
+            .collect();
+        for t in active_rows {
+            has_any = true;
+            let tid = t.id;
+            let is_paused = t.paused;
+            let frac = (t.percent() / 100.0) as f32;
+            let speed = t.speed_mbps(now);
+            let dir_icon = if t.direction == Direction::Incoming {
+                icons::ICON_ARROW_DOWN
+            } else {
+                icons::ICON_ARROW_UP
+            };
+            let dir_label = if is_paused {
+                "Paused"
+            } else if t.direction == Direction::Incoming {
+                "Receiving"
+            } else {
+                "Sending"
+            };
+            let eta_label = if is_paused {
+                "Paused — tap Resume to continue".to_string()
+            } else {
+                match t.eta_secs(now) {
+                    Some(s) if s >= 1.0 => format!("{s:.0}s left"),
+                    Some(_) => "Finishing…".to_string(),
+                    None => "Calculating ETA…".to_string(),
+                }
+            };
+            let file_summary = if t.files.is_empty() {
+                None
+            } else {
+                Some(summarize_files(&t.files))
+            };
+            let row_id = format!("prog-{}-{}", t.id, t.direction as u8);
+            let pause_id = gpui::ElementId::Name(format!("pause-{tid}-{}", t.direction as u8).into());
+            let cancel_id = gpui::ElementId::Name(format!("cancel-{tid}-{}", t.direction as u8).into());
+
+            col = col.child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(if is_paused {
+                        pal.status_warning
+                    } else {
+                        pal.border_strong
+                    })
+                    .bg(pal.bg_subtle)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_full()
+                                            .bg(if is_paused {
+                                                pal.status_warning_soft
+                                            } else {
+                                                pal.accent_soft
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(if is_paused {
+                                                pal.status_warning
+                                            } else {
+                                                pal.accent_primary
+                                            })
+                                            .child(
+                                                svg()
+                                                    .data(if is_paused {
+                                                        icons::ICON_PAUSE
+                                                    } else {
+                                                        dir_icon
+                                                    })
+                                                    .size(px(11.))
+                                                    .text_color(if is_paused {
+                                                        pal.status_warning
+                                                    } else {
+                                                        pal.accent_primary
+                                                    }),
+                                            )
+                                            .child(dir_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(t.target.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_paused {
+                                                pal.status_warning
+                                            } else {
+                                                pal.accent_cyan
+                                            })
+                                            .child(if is_paused {
+                                                "Paused".to_string()
+                                            } else {
+                                                format!("{speed:.1} MB/s")
+                                            }),
+                                    )
+                                    .child(
+                                        secondary_btn(pause_id, pal)
+                                            .px_2()
+                                            .py(px(3.))
+                                            .text_xs()
+                                            .child(
+                                                svg()
+                                                    .data(if is_paused {
+                                                        icons::ICON_PLAY
+                                                    } else {
+                                                        icons::ICON_PAUSE
+                                                    })
+                                                    .size(px(10.))
+                                                    .text_color(pal.text_primary),
+                                            )
+                                            .child(if is_paused { "Resume" } else { "Pause" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(h) = &this.handle {
+                                                    h.set_transfer_paused(tid, !is_paused);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(cancel_id)
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(3.))
+                                            .rounded_lg()
+                                            .bg(pal.status_danger_soft)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.status_danger)
+                                            .hover(move |s| s.bg(pal.status_danger).text_color(rgb(0xFFFFFF)))
+                                            .child("Cancel")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(h) = &this.handle {
+                                                    h.cancel_transfer(tid);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(file_summary, |el, summary| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_secondary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(summary),
+                        )
+                    })
+                    // Spring-smoothed cobalt → cyan (or amber when paused) progress bar.
+                    .child(
+                        div()
                             .w_full()
-                            .h(gpui::px(8.))
+                            .h(px(8.))
                             .rounded_full()
-                            .bg(rgb(TRACK))
+                            .bg(pal.track)
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(frac))
                                     .rounded_full()
-                                    .bg(rgb(fill_color)),
+                                    .bg(if is_paused {
+                                        linear_gradient(
+                                            90.0,
+                                            linear_color_stop(pal.status_warning, 0.0),
+                                            linear_color_stop(pal.status_warning, 1.0),
+                                        )
+                                    } else {
+                                        linear_gradient(
+                                            90.0,
+                                            linear_color_stop(pal.accent_primary, 0.0),
+                                            linear_color_stop(pal.accent_cyan, 1.0),
+                                        )
+                                    })
+                                    .with_spring(
+                                        gpui::ElementId::Name(row_id.into()),
+                                        SpringAnimation::new(motion::FLUID).to(frac),
+                                        |el, v| el.w(relative(v.clamp(0.0, 1.0))),
+                                    ),
                             ),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(size_text)),
+                    .child(widgets::sparkline(&t.spark_samples, pal))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child(format!(
+                                "{} / {} ({:.0}%)",
+                                fmt_bytes(t.bytes),
+                                fmt_bytes(t.total),
+                                frac * 100.0
+                            ))
+                            .child(eta_label),
+                    ),
             );
         }
-        // Fill remaining height so the card stretches in the column.
-        card().flex_1().min_h_0().child(col)
-    }
 
-    fn devices_card(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut col = div().flex().flex_col().gap_3().child(heading("Devices"));
-        if self.state.trusted.is_empty() {
-            col = col.child(div().text_color(rgb(MUTED)).child(
-                "No paired devices yet. Scan the QR code below with your phone to pair first.",
-            ));
-        }
-        let queue_nonempty = !self.state.queue.is_empty();
-        for dev in self.state.trusted.clone() {
-            let online = self.state.is_online(&dev.device_id);
-            let hint: Option<(String, u32)> = if !queue_nonempty {
-                Some(("Add files first".to_string(), MUTED))
-            } else if !online {
-                Some(("Offline — will try last known address".to_string(), AMBER))
-            } else {
-                None
-            };
-            let dot_color = if online { GREEN } else { OFFLINE };
-            let send_id = gpui::ElementId::Name(format!("send-{}", dev.device_id).into());
-            let forget_id = gpui::ElementId::Name(format!("forget-{}", dev.device_id).into());
-            let aa_id = gpui::ElementId::Name(format!("autoaccept-{}", dev.device_id).into());
-            let target_id = dev.device_id.clone();
-            let forget_target = dev.device_id.clone();
-            let aa_target = dev.device_id.clone();
-            let aa_on = dev.auto_accept;
-            let aa_label_id =
-                gpui::ElementId::Name(format!("autoaccept-label-{}", dev.device_id).into());
-            let aa_target_label = dev.device_id.clone();
-
-            let send_btn = if queue_nonempty && online {
-                primary_btnbase(send_id.clone())
-                    .child("Send")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match &this.handle {
-                            Some(h) => {
-                                let paths = this.state.take_queue();
-                                h.send_files(target_id.clone(), paths);
-                            }
-                            None => this.toast("Starting…".to_string()),
-                        }
-                        cx.notify();
-                    }))
-            } else if queue_nonempty {
-                // Offline but enabled: outlined secondary style (not accent blue).
-                secondary_base(send_id.clone())
-                    .child("Send")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match &this.handle {
-                            Some(h) => {
-                                let paths = this.state.take_queue();
-                                h.send_files(target_id.clone(), paths);
-                            }
-                            None => this.toast("Starting…".to_string()),
-                        }
-                        cx.notify();
-                    }))
-            } else {
-                div()
-                    .id(send_id.clone())
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(0xC9CEDA))
-                    .bg(rgb(DISABLED_BG))
-                    .px_4()
-                    .py_2()
-                    .text_color(rgb(DISABLED_TEXT))
-                    .child("Send")
-            };
-
-            let row = div()
+        // Persistent recent activity rows with transferred file names.
+        if !self.state.history.is_empty() {
+            has_any = true;
+            let mut hcol = div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
+                .flex_col()
+                .gap_1p5()
+                .overflow_hidden();
+            for (idx, entry) in self.state.history.iter().take(5).enumerate() {
+                let arrow = if entry.direction == Direction::Incoming {
+                    "↓"
+                } else {
+                    "↑"
+                };
+                let is_cancelled =
+                    !entry.ok && entry.message.to_ascii_lowercase().contains("cancel");
+                let headline = if entry.files.is_empty() {
+                    format!("{arrow} {}", entry.target)
+                } else {
+                    summarize_files(&entry.files)
+                };
+                let subtitle = if entry.ok {
+                    match entry.avg_mbps {
+                        Some(avg) => format!(
+                            "{arrow} {} · {} · avg {avg:.1} MB/s · BLAKE3 OK",
+                            entry.target,
+                            fmt_bytes(entry.bytes)
+                        ),
+                        None => format!("{arrow} {} · {} · BLAKE3 OK", entry.target, fmt_bytes(entry.bytes)),
+                    }
+                } else if is_cancelled {
+                    format!("{arrow} {} · {} transferred before cancel", entry.target, fmt_bytes(entry.bytes))
+                } else {
+                    format!("{arrow} {} · Failed: {}", entry.target, entry.message)
+                };
+                let chip_bg = if entry.ok {
+                    pal.status_online_soft
+                } else if is_cancelled {
+                    pal.status_warning_soft
+                } else {
+                    pal.status_danger_soft
+                };
+                let chip_fg = if entry.ok {
+                    pal.status_online
+                } else if is_cancelled {
+                    pal.status_warning
+                } else {
+                    pal.status_danger
+                };
+                let chip_label = if entry.ok {
+                    "Verified"
+                } else if is_cancelled {
+                    "Cancelled"
+                } else {
+                    "Failed"
+                };
+                let dl_path = self.downloads.clone();
+                hcol = hcol.child(
                     div()
-                        .size(gpui::px(10.))
-                        .rounded_full()
-                        .bg(rgb(dot_color))
-                        .flex_none(),
-                )
-                .child(
-                    div()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .bg(pal.bg_subtle)
+                        .px_3()
+                        .py_2()
                         .flex()
-                        .flex_col()
-                        .flex_1()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(dev.name.clone()),
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(headline),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if entry.ok {
+                                            pal.text_muted
+                                        } else if is_cancelled {
+                                            pal.status_warning
+                                        } else {
+                                            pal.status_danger
+                                        })
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(subtitle),
+                                ),
                         )
                         .child(
                             div()
@@ -718,256 +1695,1022 @@ impl AeroApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(div().text_sm().text_color(rgb(MUTED)).child(if online {
-                                    "Online"
-                                } else {
-                                    "Offline"
-                                }))
+                                .flex_none()
                                 .child(
                                     div()
-                                        .id(aa_id)
-                                        .size(gpui::px(13.))
-                                        .rounded(gpui::px(3.))
-                                        .border_1()
-                                        .border_color(rgb(if aa_on { ACCENT } else { 0xC9CEDA }))
-                                        .bg(rgb(if aa_on { ACCENT } else { 0xFFFFFF }))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(if aa_on { ACCENT } else { 0xF1F5FF })))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(chip_bg)
                                         .text_xs()
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(if aa_on { "✓" } else { "" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match &this.handle {
-                                                Some(h) => {
-                                                    let _ = h.set_auto_accept(&aa_target, !aa_on);
-                                                }
-                                                None => this.toast("Starting…".to_string()),
-                                            }
-                                            cx.notify();
-                                        })),
+                                        .text_color(chip_fg)
+                                        .child(chip_label),
                                 )
-                                .child(
-                                    div()
-                                        .id(aa_label_id)
-                                        .px_1()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .child("auto-accept")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match &this.handle {
-                                                Some(h) => {
-                                                    let _ =
-                                                        h.set_auto_accept(&aa_target_label, !aa_on);
-                                                }
-                                                None => this.toast("Starting…".to_string()),
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
+                                .when(entry.ok && entry.direction == Direction::Incoming, |el| {
+                                    el.child(
+                                        div()
+                                            .id(gpui::ElementId::Name(format!("hist-open-{idx}").into()))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(pal.accent_primary)
+                                            .child("Open")
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                open_folder(&dl_path);
+                                            })),
+                                    )
+                                }),
                         ),
-                )
-                .child(send_btn)
-                .child(
-                    div()
-                        .id(forget_id.clone())
-                        .cursor_pointer()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(0xE7C9C9))
-                        .bg(rgb(0xFFFFFF))
-                        .hover(|s| s.bg(rgb(0xFEF2F2)))
-                        .px_4()
-                        .py_2()
-                        .text_color(rgb(0xB91C1C))
-                        .child("Forget")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            match &this.handle {
-                                Some(h) => h.remove_trusted(&forget_target),
-                                None => this.toast("Starting…".to_string()),
-                            }
-                            cx.notify();
-                        })),
                 );
-            // Hint on its own line under the device row when present.
-            let mut cell = div().flex().flex_col().gap_1().child(row);
-            if let Some((hint, hint_color)) = hint {
-                cell = cell.child(div().text_xs().text_color(rgb(hint_color)).child(hint));
             }
-            col = col.child(cell);
+            col = col.child(hcol);
         }
-        // Unpaired mDNS peers
-        let trusted_ids: Vec<String> = self
+
+        if !has_any {
+            col = col.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_secondary)
+                            .child("Ready for high-speed LAN transfers"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("Active transfers show live throughput sparklines & ETA here."),
+                    ),
+            );
+        }
+
+        card(pal).flex_1().min_h_0().child(col)
+    }
+
+    fn devices_card(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let online_count = self
             .state
             .trusted
             .iter()
-            .map(|t| t.device_id.clone())
-            .collect();
-        for peer in self
-            .state
-            .peers
-            .iter()
-            .filter(|p| !trusted_ids.contains(&p.device_id))
-        {
-            col = col.child(
+            .filter(|d| self.state.is_online(&d.device_id))
+            .count();
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("Devices"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(if online_count > 0 {
+                                pal.status_online_soft
+                            } else {
+                                pal.bg_subtle
+                            })
+                            .text_xs()
+                            .text_color(if online_count > 0 {
+                                pal.status_online
+                            } else {
+                                pal.text_muted
+                            })
+                            .child(format!("{online_count} online")),
+                    ),
+            );
+
+        if self.state.trusted.is_empty() {
+            col = col.child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_dashed()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_subtle)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .gap_2()
-                    .child(div().text_color(rgb(MUTED)).child(peer.name.clone()))
+                    .child(
+                        svg()
+                            .data(icons::ICON_QR)
+                            .size(px(26.))
+                            .text_color(pal.accent_primary),
+                    )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Scan the QR code to pair"),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_primary)
+                            .child("No paired devices yet"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_muted)
+                            .child("Pair your phone once using the QR code."),
+                    )
+                    .child(
+                        primary_btn("empty-pair-btn", pal)
+                            .mt_1()
+                            .px_3()
+                            .py(px(5.))
+                            .text_xs()
+                            .child("Show Pair QR")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.qr_open = true;
+                                cx.notify();
+                            })),
                     ),
             );
         }
-        card().child(col)
-    }
 
-    fn pairing_card(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .flex_1()
-            .child(div().w_full().child(heading("Pair a device")));
-        // Push QR block toward vertical centre with a spacer above.
-        col = col.child(div().flex_1());
-        if let Some(image) = &self.qr_image {
-            col = col.child(img(image.clone()).size(gpui::px(124.)));
-        } else {
-            col = col.child(div().text_color(rgb(MUTED)).child("QR unavailable"));
-        }
-        col = col.child(
-            div()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child("Scan with aerodrop on your phone"),
-        );
-        if let Some(qr) = &self.state.qr {
+        let queue_nonempty = !self.state.queue.is_empty();
+        for dev in self.state.trusted.clone() {
+            let online = self.state.is_online(&dev.device_id);
+            let confirming_forget = self.forget_confirm_id.as_deref() == Some(dev.device_id.as_str());
+            let target_id = dev.device_id.clone();
+            let aa_target = dev.device_id.clone();
+            let aa_on = dev.auto_accept;
+            let forget_target = dev.device_id.clone();
+            let send_id = gpui::ElementId::Name(format!("send-{}", dev.device_id).into());
+            let aa_id = gpui::ElementId::Name(format!("aa-{}", dev.device_id).into());
+            let thumb_id = gpui::ElementId::Name(format!("aa-thumb-{}", dev.device_id).into());
+            let forget_id = gpui::ElementId::Name(format!("forget-{}", dev.device_id).into());
+
+            let send_btn = if queue_nonempty && online {
+                primary_btn(send_id, pal)
+                    .px_3()
+                    .py(px(5.))
+                    .text_xs()
+                    .child("Send")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match &this.handle {
+                            Some(h) => {
+                                let paths = this.state.take_queue();
+                                h.send_files(target_id.clone(), paths);
+                            }
+                            None => this.show_toast("Starting…", ToastKind::Warning, cx),
+                        }
+                        cx.notify();
+                    }))
+            } else if queue_nonempty {
+                secondary_btn(send_id, pal)
+                    .px_3()
+                    .py(px(5.))
+                    .text_xs()
+                    .child("Send")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match &this.handle {
+                            Some(h) => {
+                                let paths = this.state.take_queue();
+                                h.send_files(target_id.clone(), paths);
+                            }
+                            None => this.show_toast("Starting…", ToastKind::Warning, cx),
+                        }
+                        cx.notify();
+                    }))
+            } else {
+                // Smart shortcut: no dead disabled button when queue is empty!
+                secondary_btn(send_id, pal)
+                    .px_2p5()
+                    .py(px(5.))
+                    .text_xs()
+                    .child("Pick & Send")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_files_async(Some(target_id.clone()), cx);
+                    }))
+            };
+
+            let status_text = if online {
+                "Online · mDNS"
+            } else if dev.last_addr.is_some() {
+                "Offline · last IP ready"
+            } else {
+                "Offline"
+            };
+
             col = col.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(format!("LAN address: {}", qr.addr)),
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(pal.border_subtle)
+                    .bg(pal.bg_subtle)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(36.))
+                                    .rounded_xl()
+                                    .bg(pal.bg_elevated)
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_none()
+                                    .child(
+                                        svg()
+                                            .data(infer_device_icon(&dev.name))
+                                            .size(px(16.))
+                                            .text_color(if online {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(-2.))
+                                            .right(px(-2.))
+                                            .size(px(11.))
+                                            .rounded_full()
+                                            .border_2()
+                                            .border_color(pal.bg_surface_solid)
+                                            .bg(if online {
+                                                pal.status_online
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(dev.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if online {
+                                                pal.status_online
+                                            } else {
+                                                pal.status_warning
+                                            })
+                                            .child(status_text),
+                                    ),
+                            )
+                            .child(send_btn),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(pal.border_subtle)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id(aa_id)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(30.))
+                                            .h(px(16.))
+                                            .rounded_full()
+                                            .bg(if aa_on {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.track
+                                            })
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(2.))
+                                                    .size(px(12.))
+                                                    .rounded_full()
+                                                    .bg(rgb(0xFFFFFF))
+                                                    .with_spring(
+                                                        thumb_id,
+                                                        SpringAnimation::new(motion::SNAPPY).to(
+                                                            if aa_on { 16.0f32 } else { 2.0f32 },
+                                                        ),
+                                                        |el, x| el.left(px(x)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_secondary)
+                                            .child("Auto-accept"),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match &this.handle {
+                                            Some(h) => {
+                                                let _ = h.set_auto_accept(&aa_target, !aa_on);
+                                            }
+                                            None => {
+                                                this.show_toast("Starting…", ToastKind::Warning, cx)
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(forget_id)
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_md()
+                                    .bg(if confirming_forget {
+                                        pal.status_danger
+                                    } else {
+                                        pal.status_danger_soft
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if confirming_forget {
+                                        rgb(0xFFFFFF).into()
+                                    } else {
+                                        pal.status_danger
+                                    })
+                                    .child(if confirming_forget {
+                                        "Confirm?"
+                                    } else {
+                                        "Forget"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if confirming_forget {
+                                            if let Some(h) = &this.handle {
+                                                h.remove_trusted(&forget_target);
+                                            }
+                                            this.forget_confirm_id = None;
+                                        } else {
+                                            this.forget_confirm_id = Some(forget_target.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             );
         }
-        col = col.child(
-            secondary_base("new-code")
-                .child("New code")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    match &this.handle {
-                        Some(h) => {
-                            let info = h.refresh_pair_token();
-                            this.state.qr = Some(info);
-                        }
-                        None => this.toast("Starting…".to_string()),
-                    }
-                    cx.notify();
-                })),
-        );
-        col = col.child(div().flex_1());
-        card().flex_1().min_h_0().overflow_hidden().p_4().child(col)
-    }
-}
 
-fn modal_overlay(offer: OfferInfo, cx: &mut Context<AeroApp>) -> Div {
-    let tid = offer.transfer_id;
-    div()
-        .absolute()
-        .inset_0()
-        .bg(gpui::rgba(0x0F172AB3))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            card()
-                .w(gpui::px(460.))
+        // Unpaired nearby mDNS peers
+        let trusted_ids: Vec<&str> = self
+            .state
+            .trusted
+            .iter()
+            .map(|t| t.device_id.as_str())
+            .collect();
+        let nearby: Vec<_> = self
+            .state
+            .peers
+            .iter()
+            .filter(|p| !trusted_ids.contains(&p.device_id.as_str()))
+            .cloned()
+            .collect();
+
+        if !nearby.is_empty() {
+            let mut nsec = div()
+                .mt_auto()
+                .pt_3()
+                .border_t_1()
+                .border_color(pal.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_2()
                 .child(
                     div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_muted)
+                        .child("Nearby (Unpaired · mDNS)"),
+                );
+            for (i, peer) in nearby.into_iter().enumerate() {
+                nsec = nsec.child(
+                    div()
+                        .rounded_xl()
+                        .bg(pal.bg_subtle)
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .px_2p5()
+                        .py_2()
                         .flex()
-                        .flex_col()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .gap_2()
                         .child(
                             div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Incoming transfer from {}", offer.from_name)),
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_primary)
+                                        .child(peer.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.text_muted)
+                                        .child(peer.addr.ip().to_string()),
+                                ),
                         )
-                        .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                            "{} item(s) · {}",
-                            offer.entries.len(),
-                            fmt_bytes(offer.total_bytes)
-                        ))),
-                )
-                .child({
-                    let mut list = div().flex().flex_col().gap_1();
-                    for e in offer.entries.iter().take(8) {
-                        let mut row = div()
+                        .child(
+                            secondary_btn(
+                                gpui::ElementId::Name(format!("nearby-pair-{i}").into()),
+                                pal,
+                            )
+                            .px_2()
+                            .py(px(3.))
+                            .text_xs()
+                            .child("Pair QR")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.qr_open = true;
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
+            col = col.child(nsec);
+        }
+
+        card(pal).flex_1().min_h_0().child(col)
+    }
+
+    fn qr_popover(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let addr_text = self
+            .state
+            .qr
+            .as_ref()
+            .map(|q| q.addr.to_string())
+            .unwrap_or_else(|| "Preparing…".to_string());
+        let uri_to_copy = self.state.qr.as_ref().map(|q| q.uri.clone());
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(340.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child("Pair a device"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child("Scan with aerodrop on your phone"),
+                                    ),
+                            )
+                            .child(
+                                secondary_btn("qr-close", pal)
+                                    .px_2()
+                                    .py(px(4.))
+                                    .child(
+                                        svg()
+                                            .data(icons::ICON_X)
+                                            .size(px(13.))
+                                            .text_color(pal.text_primary),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.qr_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Always-white high-contrast QR plate (works reliably in dark & light modes).
+                    .child(
+                        div()
+                            .relative()
+                            .p_3()
+                            .rounded_2xl()
+                            .bg(rgb(0xFFFFFF))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(match &self.qr_image {
+                                Some(im) => img(im.clone()).size(px(176.)).into_any_element(),
+                                None => div()
+                                    .size(px(176.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(0x475569))
+                                    .child("QR unavailable")
+                                    .into_any_element(),
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .size(px(34.))
+                                    .rounded_lg()
+                                    .bg(rgb(0xFFFFFF))
+                                    .p_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(img(self.brand_image.clone()).size(px(26.)).rounded(px(6.))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(pal.text_secondary).child(addr_text))
+                            .child(div().text_color(pal.status_online).child("TLS pinned")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                secondary_btn("qr-copy", pal)
+                                    .flex_1()
+                                    .justify_center()
+                                    .text_xs()
+                                    .child(
+                                        svg()
+                                            .data(icons::ICON_COPY)
+                                            .size(px(13.))
+                                            .text_color(pal.text_primary),
+                                    )
+                                    .child("Copy URI")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(uri) = &uri_to_copy {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                uri.clone(),
+                                            ));
+                                            this.show_toast(
+                                                "Copied pairing URI",
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(
+                                primary_btn("qr-refresh", pal)
+                                    .flex_1()
+                                    .justify_center()
+                                    .text_xs()
+                                    .child(
+                                        svg()
+                                            .data(icons::ICON_REFRESH)
+                                            .size(px(13.))
+                                            .text_color(rgb(0xFFFFFF)),
+                                    )
+                                    .child("New code")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match &this.handle {
+                                            Some(h) => {
+                                                let info = h.refresh_pair_token();
+                                                this.state.qr = Some(info);
+                                                this.show_toast(
+                                                    "Pair token rotated",
+                                                    ToastKind::Info,
+                                                    cx,
+                                                );
+                                            }
+                                            None => this.show_toast(
+                                                "Starting…",
+                                                ToastKind::Warning,
+                                                cx,
+                                            ),
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn rename_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let draft_len = self.rename_draft.chars().count();
+        let draft_display = if self.rename_draft.is_empty() {
+            "Type a device name…".to_string()
+        } else {
+            format!("{}|", self.rename_draft)
+        };
+        let default_name = self.default_device_name.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(380.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("Rename this device"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child("Broadcast instantly over LAN & synced to paired devices."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(if self.rename_error.is_some() {
+                                pal.status_danger
+                            } else {
+                                pal.accent_primary
+                            })
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2p5()
+                            .text_sm()
+                            .text_color(if self.rename_draft.is_empty() {
+                                pal.text_muted
+                            } else {
+                                pal.text_primary
+                            })
+                            .child(draft_display),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .text_color(pal.status_danger)
+                                    .child(self.rename_error.clone().unwrap_or_default()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{draft_len} / 48")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                secondary_btn("rename-reset", pal)
+                                    .px_2p5()
+                                    .py(px(5.))
+                                    .text_xs()
+                                    .child("Reset default")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rename_draft = default_name.clone();
+                                        this.rename_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        secondary_btn("rename-cancel", pal)
+                                            .px_3()
+                                            .py(px(5.))
+                                            .text_xs()
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rename_open = false;
+                                                this.rename_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        primary_btn("rename-save", pal)
+                                            .px_3p5()
+                                            .py(px(5.))
+                                            .text_xs()
+                                            .child("Save")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_device_name(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn offer_modal(&self, offer: OfferInfo, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let now = Instant::now();
+        let rem_secs = offer.remaining_secs(now);
+        let rem_frac = offer.remaining_fraction(now);
+        let ring_color = if rem_secs <= 15 {
+            pal.status_warning
+        } else {
+            pal.accent_primary
+        };
+        let auto_checked = self.offer_auto_accept;
+
+        let mut list = div()
+            .rounded_xl()
+            .border_1()
+            .border_color(pal.border_subtle)
+            .bg(pal.bg_subtle)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1p5();
+
+        for e in offer.entries.iter().take(6) {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(pal.text_primary)
+                            .child(e.rel_path.clone()),
+                    )
+                    .when(!e.is_dir, |el| {
+                        el.child(
+                            div()
+                                .text_color(pal.text_muted)
+                                .flex_none()
+                                .child(fmt_bytes(e.size)),
+                        )
+                    }),
+            );
+        }
+        if offer.entries.len() > 6 {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(pal.text_muted)
+                    .child(format!("+ {} more item(s)", offer.entries.len() - 6)),
+            );
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(440.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(48.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(widgets::countdown_ring(
+                                        rem_frac,
+                                        ring_color.into(),
+                                        pal.track.into(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(format!("{rem_secs}s")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(format!("Incoming from {}", offer.from_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child(format!(
+                                                "{} item(s) · {} · verified identity",
+                                                offer.entries.len(),
+                                                fmt_bytes(offer.total_bytes)
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .id("offer-auto-accept")
+                            .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().child(format!("• {}", e.rel_path)));
-                        if !e.is_dir {
-                            row = row.child(
+                            .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(fmt_bytes(e.size)),
-                            );
-                        }
-                        list = list.child(row);
-                    }
-                    if offer.entries.len() > 8 {
-                        list = list.child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child(format!("+{} more", offer.entries.len() - 8)),
-                        );
-                    }
-                    list
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .pt_3()
-                        .child(secondary_base("offer-decline").child("Decline").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                match &this.handle {
-                                    Some(h) => {
-                                        h.respond_offer(tid, false);
-                                        this.state.clear_offer();
-                                    }
-                                    None => this.toast("Starting…".to_string()),
-                                }
+                                    .size(px(16.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if auto_checked {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.border_strong
+                                    })
+                                    .bg(if auto_checked {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.bg_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(auto_checked, |el| {
+                                        el.child(
+                                            svg()
+                                                .data(icons::ICON_CHECK)
+                                                .size(px(11.))
+                                                .text_color(rgb(0xFFFFFF)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .child(format!(
+                                        "Always auto-accept future transfers from {}",
+                                        offer.from_name
+                                    )),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.offer_auto_accept = !this.offer_auto_accept;
                                 cx.notify();
-                            }),
-                        ))
-                        .child(primary_btnbase("offer-accept").child("Accept").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                match &this.handle {
-                                    Some(h) => {
-                                        h.respond_offer(tid, true);
-                                        this.state.clear_offer();
-                                    }
-                                    None => this.toast("Starting…".to_string()),
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                ),
-        )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                secondary_btn("offer-decline", pal)
+                                    .text_xs()
+                                    .child("Decline (Esc)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.respond_offer(false, cx);
+                                    })),
+                            )
+                            .child(
+                                primary_btn("offer-accept", pal)
+                                    .text_xs()
+                                    .child("Accept (Enter)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.respond_offer(true, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 fn open_folder(path: &PathBuf) {

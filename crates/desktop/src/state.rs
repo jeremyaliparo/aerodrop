@@ -5,11 +5,56 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Folder,
+    Image,
+    Video,
+    Archive,
+    File,
+}
+
+impl FileKind {
+    pub fn from_path(path: &Path, is_dir: bool) -> Self {
+        if is_dir {
+            return Self::Folder;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "dng" | "raw" | "bmp" | "svg" => {
+                Self::Image
+            }
+            "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => Self::Video,
+            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" => Self::Archive,
+            _ => Self::File,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct QueuedItem {
+    pub id: u64,
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    pub is_dir: bool,
+    pub sizing: bool,
+    pub kind: FileKind,
+}
+
+/// Format a list of transferred filenames concisely for UI rows.
+pub fn summarize_files(files: &[String]) -> String {
+    match files.len() {
+        0 => "Transfer".to_string(),
+        1 => files[0].clone(),
+        2 => format!("{}, {}", files[0], files[1]),
+        n => format!("{}, {} +{} more", files[0], files[1], n - 2),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -17,11 +62,14 @@ pub struct TransferRow {
     pub id: u64,
     pub direction: Direction,
     pub target: String,
+    pub files: Vec<String>,
+    pub paused: bool,
     pub bytes: u64,
     pub total: u64,
     pub finished: Option<(bool, String, Instant)>,
     pub started: Option<Instant>,
     samples: VecDeque<(Instant, u64)>,
+    pub spark_samples: VecDeque<f32>,
 }
 
 impl TransferRow {
@@ -30,13 +78,17 @@ impl TransferRow {
             id,
             direction,
             target,
+            files: Vec::new(),
+            paused: false,
             bytes: 0,
             total: 0,
             finished: None,
             started: None,
             samples: VecDeque::new(),
+            spark_samples: VecDeque::new(),
         }
     }
+
     /// Recent throughput in decimal MB/s over a ~1 s window ending at `now`.
     pub fn speed_mbps(&self, now: Instant) -> f64 {
         let Some(&(t0, b0)) = self.samples.front() else {
@@ -48,6 +100,19 @@ impl TransferRow {
         }
         (self.bytes - b0) as f64 / 1e6 / dt
     }
+
+    /// Estimated remaining time in seconds based on recent speed.
+    pub fn eta_secs(&self, now: Instant) -> Option<f64> {
+        if self.finished.is_some() || self.total == 0 || self.bytes >= self.total {
+            return None;
+        }
+        let speed_bps = self.speed_mbps(now) * 1e6;
+        if speed_bps <= 10_000.0 {
+            return None;
+        }
+        Some((self.total - self.bytes) as f64 / speed_bps)
+    }
+
     /// Average throughput over [started, finished] in decimal MB/s.
     /// None unless finished (with a Progress-created start), dt >= 0.05s, bytes > 0.
     pub fn avg_mbps(&self) -> Option<f64> {
@@ -67,6 +132,7 @@ impl TransferRow {
         }
         Some(bytes_eff as f64 / 1e6 / dt)
     }
+
     pub fn percent(&self) -> f64 {
         if self.total == 0 {
             if self.finished.is_some() {
@@ -81,11 +147,44 @@ impl TransferRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub direction: Direction,
+    pub target: String,
+    pub files: Vec<String>,
+    pub bytes: u64,
+    pub avg_mbps: Option<f64>,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct OfferInfo {
     pub transfer_id: u64,
+    pub from_device_id: String,
     pub from_name: String,
     pub entries: Vec<Entry>,
     pub total_bytes: u64,
+    pub received_at: Instant,
+}
+
+impl OfferInfo {
+    pub fn remaining_secs(&self, now: Instant) -> u64 {
+        let elapsed = now.duration_since(self.received_at).as_secs();
+        60u64.saturating_sub(elapsed)
+    }
+
+    pub fn remaining_fraction(&self, now: Instant) -> f32 {
+        let elapsed = now.duration_since(self.received_at).as_secs_f32();
+        (1.0 - elapsed / 60.0).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
 }
 
 #[derive(Debug, Default)]
@@ -95,12 +194,15 @@ pub struct AppState {
     pub qr: Option<PairingQrInfo>,
     pub offer: Option<OfferInfo>,
     pub transfers: Vec<TransferRow>,
+    pub history: VecDeque<HistoryEntry>,
     pub queue: Vec<QueuedItem>,
     pub toast: Option<(String, Instant)>,
+    pub toast_kind: Option<ToastKind>,
     pub listening: Option<SocketAddr>,
+    next_queue_id: u64,
 }
 
-fn dir_size(path: &Path) -> u64 {
+pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(path) {
         for entry in rd.flatten() {
@@ -131,25 +233,86 @@ impl AppState {
         Self::default()
     }
 
+    fn alloc_queue_id(&mut self) -> u64 {
+        self.next_queue_id += 1;
+        self.next_queue_id
+    }
+
+    /// Synchronous helper retained for unit tests and CLI demo staging.
     pub fn add_paths(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
+            let is_dir = std::fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false);
             let name = p
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string());
             let size = path_size(&p);
+            let id = self.alloc_queue_id();
+            let kind = FileKind::from_path(&p, is_dir);
             self.queue.push(QueuedItem {
+                id,
                 path: p,
                 name,
                 size,
+                is_dir,
+                sizing: false,
+                kind,
             });
         }
     }
 
+    /// UI-thread safe queueing: files resolve immediately; directories return
+    /// `(id, path)` pairs to be measured off the UI thread.
+    pub fn add_paths_fast(&mut self, paths: Vec<PathBuf>) -> Vec<(u64, PathBuf)> {
+        let mut pending_dirs = Vec::new();
+        for p in paths {
+            let meta = std::fs::symlink_metadata(&p).ok();
+            let is_dir = meta.as_ref().map(|m| m.file_type().is_dir()).unwrap_or(false);
+            let size = if is_dir {
+                0
+            } else {
+                meta.map(|m| m.len()).unwrap_or(0)
+            };
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            let id = self.alloc_queue_id();
+            let kind = FileKind::from_path(&p, is_dir);
+            if is_dir {
+                pending_dirs.push((id, p.clone()));
+            }
+            self.queue.push(QueuedItem {
+                id,
+                path: p,
+                name,
+                size,
+                is_dir,
+                sizing: is_dir,
+                kind,
+            });
+        }
+        pending_dirs
+    }
+
+    pub fn set_item_size(&mut self, id: u64, size: u64) {
+        if let Some(item) = self.queue.iter_mut().find(|q| q.id == id) {
+            item.size = size;
+            item.sizing = false;
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn remove_queue(&mut self, idx: usize) {
         if idx < self.queue.len() {
             self.queue.remove(idx);
         }
+    }
+
+    pub fn remove_queue_by_id(&mut self, id: u64) {
+        self.queue.retain(|q| q.id != id);
     }
 
     pub fn clear_queue(&mut self) {
@@ -160,6 +323,10 @@ impl AppState {
         self.queue.iter().map(|q| q.size).sum()
     }
 
+    pub fn queue_has_sizing(&self) -> bool {
+        self.queue.iter().any(|q| q.sizing)
+    }
+
     pub fn take_queue(&mut self) -> Vec<PathBuf> {
         self.queue.drain(..).map(|q| q.path).collect()
     }
@@ -168,8 +335,30 @@ impl AppState {
         self.peers.iter().any(|p| p.device_id == device_id)
     }
 
+    #[allow(dead_code)]
+    pub fn peer_addr(&self, device_id: &str) -> Option<SocketAddr> {
+        self.peers
+            .iter()
+            .find(|p| p.device_id == device_id)
+            .map(|p| p.addr)
+    }
+
+    pub fn display_target(&self, raw: &str) -> String {
+        self.trusted
+            .iter()
+            .find(|t| t.device_id == raw)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| raw.to_string())
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn toast(&mut self, text: String, now: Instant) {
-        self.toast = Some((text, now + Duration::from_secs(6)));
+        self.toast_with_kind(text, ToastKind::Info, now);
+    }
+
+    pub(crate) fn toast_with_kind(&mut self, text: String, kind: ToastKind, now: Instant) {
+        self.toast = Some((text, now + Duration::from_secs(5)));
+        self.toast_kind = Some(kind);
     }
 
     pub fn apply_event(&mut self, ev: Event, now: Instant) {
@@ -187,21 +376,64 @@ impl AppState {
                 } else {
                     self.trusted.push(info.clone());
                 }
-                self.toast(format!("{} paired", info.name), now);
+                self.toast_with_kind(format!("{} paired", info.name), ToastKind::Success, now);
             }
             Event::Offer {
                 transfer_id,
+                from_device_id,
                 from_name,
                 entries,
                 total_bytes,
-                ..
             } => {
                 self.offer = Some(OfferInfo {
                     transfer_id,
+                    from_device_id,
                     from_name,
                     entries,
                     total_bytes,
+                    received_at: now,
                 });
+            }
+            Event::TransferStarted {
+                transfer_id,
+                direction,
+                target,
+                files,
+                total,
+            } => {
+                let target_label = self.display_target(&target);
+                let idx = match self
+                    .transfers
+                    .iter()
+                    .position(|t| t.id == transfer_id && t.direction == direction)
+                {
+                    Some(i) => i,
+                    None => {
+                        let mut row = TransferRow::new(transfer_id, direction, target_label);
+                        row.started = Some(now);
+                        self.transfers.push(row);
+                        self.transfers.len() - 1
+                    }
+                };
+                if let Some(row) = self.transfers.get_mut(idx) {
+                    row.files = files;
+                    row.total = total;
+                    if row.started.is_none() {
+                        row.started = Some(now);
+                    }
+                }
+            }
+            Event::Paused {
+                transfer_id,
+                paused,
+            } => {
+                for row in self.transfers.iter_mut().filter(|t| t.id == transfer_id) {
+                    row.paused = paused;
+                    row.samples.clear();
+                    if !paused {
+                        row.samples.push_back((now, row.bytes));
+                    }
+                }
             }
             Event::Progress {
                 transfer_id,
@@ -210,6 +442,7 @@ impl AppState {
                 bytes,
                 total,
             } => {
+                let target_label = self.display_target(&target);
                 let idx = match self
                     .transfers
                     .iter()
@@ -217,7 +450,7 @@ impl AppState {
                 {
                     Some(i) => i,
                     None => {
-                        let mut row = TransferRow::new(transfer_id, direction, target);
+                        let mut row = TransferRow::new(transfer_id, direction, target_label);
                         row.started = Some(now);
                         self.transfers.push(row);
                         self.transfers.len() - 1
@@ -239,6 +472,13 @@ impl AppState {
                         break;
                     }
                 }
+                let spd = row.speed_mbps(now) as f32;
+                if spd > 0.0 || row.spark_samples.is_empty() {
+                    row.spark_samples.push_back(spd);
+                    while row.spark_samples.len() > 48 {
+                        row.spark_samples.pop_front();
+                    }
+                }
             }
             Event::Finished {
                 transfer_id,
@@ -246,7 +486,9 @@ impl AppState {
                 target,
                 ok,
                 message,
+                files,
             } => {
+                let target_label = self.display_target(&target);
                 let idx = match self
                     .transfers
                     .iter()
@@ -255,7 +497,7 @@ impl AppState {
                     Some(i) => i,
                     None => {
                         self.transfers
-                            .push(TransferRow::new(transfer_id, direction, target));
+                            .push(TransferRow::new(transfer_id, direction, target_label));
                         self.transfers.len() - 1
                     }
                 };
@@ -265,13 +507,56 @@ impl AppState {
                 if ok && row.total > 0 {
                     row.bytes = row.total;
                 }
-                row.finished = Some((ok, message, now));
-                // Cap the list at 8, dropping the oldest rows first.
+                row.paused = false;
+                if !files.is_empty() {
+                    row.files = files;
+                }
+                row.finished = Some((ok, message.clone(), now));
+                let entry = HistoryEntry {
+                    direction: row.direction,
+                    target: row.target.clone(),
+                    files: row.files.clone(),
+                    bytes: row.bytes,
+                    avg_mbps: row.avg_mbps(),
+                    ok,
+                    message: message.clone(),
+                };
+                let row_target = row.target.clone();
+                let is_cancelled = !ok && message.to_ascii_lowercase().contains("cancel");
+                self.history.push_front(entry);
+                while self.history.len() > 20 {
+                    self.history.pop_back();
+                }
+                if ok {
+                    let verb = if direction == Direction::Incoming {
+                        "Received from"
+                    } else {
+                        "Sent to"
+                    };
+                    self.toast_with_kind(
+                        format!("{verb} {row_target}"),
+                        ToastKind::Success,
+                        now,
+                    );
+                } else if is_cancelled {
+                    self.toast_with_kind(
+                        format!("Transfer cancelled · {row_target}"),
+                        ToastKind::Warning,
+                        now,
+                    );
+                } else {
+                    self.toast_with_kind(
+                        format!("Transfer failed: {message}"),
+                        ToastKind::Error,
+                        now,
+                    );
+                }
+                // Cap the active list at 8, dropping the oldest rows first.
                 while self.transfers.len() > 8 {
                     self.transfers.remove(0);
                 }
             }
-            Event::Error(msg) => self.toast(msg, now),
+            Event::Error(msg) => self.toast_with_kind(msg, ToastKind::Error, now),
         }
     }
 
@@ -279,11 +564,12 @@ impl AppState {
         self.offer = None;
     }
 
-    /// Expire toasts and prune long-finished transfers.
+    /// Expire toasts and prune long-finished active rows (history stays persisted).
     pub fn tick(&mut self, now: Instant) {
         if let Some((_, expiry)) = &self.toast {
             if now >= *expiry {
                 self.toast = None;
+                self.toast_kind = None;
             }
         }
         self.transfers.retain(|t| match &t.finished {
@@ -326,6 +612,7 @@ mod tests {
         let speed = s.transfers[0].speed_mbps(t0 + Duration::from_secs(1));
         assert!((speed - 10.0).abs() < 0.01, "speed {speed}");
         assert!((s.transfers[0].percent() - 10.0).abs() < 0.01);
+        assert!(!s.transfers[0].spark_samples.is_empty());
         s.apply_event(
             Event::Finished {
                 transfer_id: 1,
@@ -333,14 +620,18 @@ mod tests {
                 target: "Peer".into(),
                 ok: true,
                 message: String::new(),
+                files: vec!["movie.mp4".into()],
             },
             t0 + Duration::from_secs(1),
         );
         assert!(s.transfers[0].finished.as_ref().unwrap().0);
         assert_eq!(s.transfers[0].percent(), 100.0);
-        // pruned after 30s idle
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].files, vec!["movie.mp4".to_string()]);
+        // pruned from active rows after 30s idle, preserved in history
         s.tick(t0 + Duration::from_secs(32));
         assert!(s.transfers.is_empty());
+        assert_eq!(s.history.len(), 1);
     }
 
     #[test]
@@ -361,6 +652,7 @@ mod tests {
                 target: "Peer".into(),
                 ok: true,
                 message: String::new(),
+                files: vec![],
             },
             t0 + Duration::from_secs(2),
         );
@@ -378,6 +670,7 @@ mod tests {
                 target: "Peer".into(),
                 ok: true,
                 message: String::new(),
+                files: vec![],
             },
             t0 + Duration::from_millis(10),
         );
@@ -392,6 +685,7 @@ mod tests {
                 target: "Peer".into(),
                 ok: true,
                 message: String::new(),
+                files: vec![],
             },
             t0 + Duration::from_secs(1),
         );
@@ -414,13 +708,14 @@ mod tests {
             t0,
         );
         assert_eq!(s.offer.as_ref().unwrap().from_name, "Alice");
+        assert_eq!(s.offer.as_ref().unwrap().remaining_secs(t0), 60);
         s.clear_offer();
         assert!(s.offer.is_none());
         s.apply_event(Event::Error("boom".into()), t0);
         assert_eq!(s.toast.as_ref().unwrap().0, "boom");
-        s.tick(t0 + Duration::from_secs(5));
+        s.tick(t0 + Duration::from_secs(4));
         assert!(s.toast.is_some());
-        s.tick(t0 + Duration::from_secs(7));
+        s.tick(t0 + Duration::from_secs(6));
         assert!(s.toast.is_none());
     }
 
@@ -443,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_add_remove_clear_total() {
+    fn queue_add_remove_clear_total_and_fast_sizing() {
         let td = tempfile::tempdir().unwrap();
         let f = td.path().join("a.txt");
         fs::write(&f, b"12345").unwrap();
@@ -451,8 +746,12 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("b.txt"), b"123").unwrap();
         let mut s = AppState::new();
-        s.add_paths(vec![f.clone(), sub.clone()]);
+        let pending = s.add_paths_fast(vec![f.clone(), sub.clone()]);
         assert_eq!(s.queue.len(), 2);
+        assert_eq!(pending.len(), 1);
+        assert!(s.queue[1].sizing);
+        s.set_item_size(pending[0].0, dir_size(&pending[0].1));
+        assert!(!s.queue[1].sizing);
         assert_eq!(s.queue_total(), 8);
         assert_eq!(s.queue[0].name, "a.txt");
         s.remove_queue(0);
@@ -462,5 +761,50 @@ mod tests {
         s.add_paths(vec![f]);
         assert_eq!(s.take_queue().len(), 1);
         assert!(s.queue.is_empty());
+    }
+
+    #[test]
+    fn started_paused_and_summarize_files() {
+        assert_eq!(summarize_files(&[]), "Transfer");
+        assert_eq!(summarize_files(&["a.png".into()]), "a.png");
+        assert_eq!(
+            summarize_files(&["a.png".into(), "b.png".into()]),
+            "a.png, b.png"
+        );
+        assert_eq!(
+            summarize_files(&["a.png".into(), "b.png".into(), "c.png".into()]),
+            "a.png, b.png +1 more"
+        );
+
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        s.apply_event(
+            Event::TransferStarted {
+                transfer_id: 9,
+                direction: Direction::Outgoing,
+                target: "Phone".into(),
+                files: vec!["clip.mov".into()],
+                total: 1000,
+            },
+            t0,
+        );
+        assert_eq!(s.transfers[0].files, vec!["clip.mov".to_string()]);
+        assert!(!s.transfers[0].paused);
+        s.apply_event(
+            Event::Paused {
+                transfer_id: 9,
+                paused: true,
+            },
+            t0,
+        );
+        assert!(s.transfers[0].paused);
+        s.apply_event(
+            Event::Paused {
+                transfer_id: 9,
+                paused: false,
+            },
+            t0,
+        );
+        assert!(!s.transfers[0].paused);
     }
 }

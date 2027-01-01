@@ -1,44 +1,83 @@
-## aerodrop
+<div align="center">
 
-- **Hyper-Drop v4 protocol** — 24 striped TCP streams (1 MiB blocks), inline fast-path for transfers ≤ 2 MiB, and adaptive LZ4 compression (backward-compatible with v3).
-- **Security & integrity** — TLS 1.3 (`rustls`), per-device self-signed certs, QR-code pairing with fingerprint pinning, per-block BLAKE3 verification, safe path sanitization, and never-overwrite naming.
-- **Native clients, shared Rust core** — Windows & Linux GPUI desktop app and Android Jetpack Compose app connected via UniFFI.
-- **LAN ergonomics** — mDNS discovery (`_aerodrop._tcp`), on-demand device refresh with TLS-pinned online/offline checks, clean transfer cancel (no leftover partial files), per-device auto-accept, custom device names, and Android share-sheet sending.
+<img src="crates/desktop/assets/aerodrop_brand_128.png" alt="aerodrop" width="72" height="72" />
+
+# aerodrop
+
+**Fast, encrypted LAN file transfer across Windows, Linux, and Android.**
+
+[![Release](https://img.shields.io/github/v/release/jeremyaliparo/aerodrop?style=flat-square&color=1f6feb)](https://github.com/jeremyaliparo/aerodrop/releases)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android%208%2B-30363d?style=flat-square)
+![Protocol](https://img.shields.io/badge/protocol-Hyper--Drop%20v4%20%C2%B7%20TLS%201.3-0969da?style=flat-square)
+
+[Quick Start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [Building](#building-from-source) · [Benchmark](#benchmark-cli) · [Releases](#releases)
+
+</div>
+
+## Features
+
+- **Hyper-Drop v4 protocol** — Stripes large transfers across **24 parallel TCP streams** (`1 MiB` blocks), uses a single-connection **inline fast-path** for transfers `≤ 2 MiB`, applies **adaptive per-block LZ4 compression** (with extension fast-skip and entropy probing), and remains backward-compatible with v3 peers.
+- **Security & integrity** — Enforces **TLS 1.3** (`rustls` + `ring`) with per-device self-signed certificates, **QR-code pairing** with SHA-256 fingerprint pinning and token rotation, **per-block BLAKE3** verification before committing files, cross-platform path sanitization, and never-overwrite naming (`file (1).ext`).
+- **Native clients, shared Rust core** — A single `aerodrop-core` engine powers a GPU-accelerated **Windows & Linux** desktop app (GPUI) and a native **Android** Jetpack Compose app bridged via UniFFI 0.33.
+- **LAN-first workflow** — Zero-config **mDNS discovery** (`_aerodrop._tcp`) with last-known-address fallback, on-demand device refresh with TLS-pinned reachability checks, drag-and-drop / clipboard paste / folder transfers on desktop, **Android Share Sheet** sending and foreground transfer notifications, per-device auto-accept, custom device names, light/dark themes, and clean cancellation with no leftover partial files.
 
 ## Quick Start
 
-1. Download `aerodrop-windows-vX.Y.Z.exe`, `aerodrop-linux-vX.Y.Z`, and/or `aerodrop-android-vX.Y.Z.apk` from [Releases](https://github.com/jeremyaliparo/aerodrop/releases) (checksums in `SHA256SUMS-vX.Y.Z.txt`).
-2. Run `aerodrop` on desktop and allow TCP port `47820` on your local network.
-3. Open the Android app on the same Wi-Fi/LAN and scan the desktop QR code to pair.
+1. **Download** the binaries for your devices from [GitHub Releases](https://github.com/jeremyaliparo/aerodrop/releases) (optional checksums in `SHA256SUMS-vX.Y.Z.txt`):
+   - **Windows (`x86_64`):** `aerodrop-windows-vX.Y.Z.exe`
+   - **Linux (`x86_64`):** `aerodrop-linux-vX.Y.Z` (`chmod +x` before running)
+   - **Android 8.0+ (`arm64-v8a`):** `aerodrop-android-vX.Y.Z.apk`
+2. **Launch desktop** — Run `aerodrop` on Windows or Linux and allow local network access on **TCP port `47820`** (plus **UDP `5353`** for mDNS discovery).
+3. **Pair your phone** — Open `aerodrop` on Android on the same Wi-Fi/LAN and scan the QR code shown on desktop.
 
-Received files are saved to `Downloads/aerodrop`.
+> **Default receive folder:** `Downloads/aerodrop` on Windows and Linux; `Download/aerodrop` (via MediaStore) on Android.
 
-## Workspace Layout
+## Architecture
 
-| Path | Description |
-| --- | --- |
-| `crates/core` | `aerodrop-core` — Hyper-Drop v4 protocol, TLS 1.3, mDNS, trust store, and transfer engine |
-| `crates/desktop` | `aerodrop-desktop` — Windows GPUI desktop app (`aerodrop`) |
-| `crates/ffi` | `aerodrop-ffi` — UniFFI 0.33 bindings for Kotlin/Android |
-| `crates/bench` | `aerodrop-bench` — loopback and LAN benchmark CLI (`aero-bench`) |
-| `android/` | Kotlin + Jetpack Compose Android app (`com.aerodrop.app`) |
+`aerodrop-core` owns transport, TLS 1.3 identity/trust, mDNS discovery, and the Hyper-Drop transfer engine. Desktop links it directly, while Android calls it over UniFFI.
+
+| Path | Crate / Module | Description |
+| --- | --- | --- |
+| [`crates/core`](crates/core) | `aerodrop-core` | Hyper-Drop v4/v3 protocol, TLS 1.3, mDNS, trust store, and transfer engine |
+| [`crates/desktop`](crates/desktop) | `aerodrop-desktop` | Windows & Linux GPUI desktop app (`aerodrop`) |
+| [`crates/ffi`](crates/ffi) | `aerodrop-ffi` | UniFFI 0.33 bindings for Kotlin/Android |
+| [`crates/bench`](crates/bench) | `aerodrop-bench` | Loopback and LAN benchmark CLI (`aero-bench`) |
+| [`android/`](android) | `com.aerodrop.app` | Kotlin + Jetpack Compose Android app (Android 8.0+, `arm64-v8a`) |
 
 ## Building from Source
 
-### Rust
+Cargo writes build outputs to the shared out-of-repo target directory `../.cargo-target` (configured in [`.cargo/config.toml`](.cargo/config.toml)).
 
-Cargo writes build outputs to the shared out-of-repo cache `../.cargo-target` (configured in `.cargo/config.toml`).
+### Rust (Desktop & Benchmark CLI)
 
 ```bash
 cargo test --workspace
 cargo build --release -p aerodrop-desktop -p aerodrop-bench
 ```
 
-Use `--profile dist` (thin LTO, 1 CGU) for minimum-size release binaries.
+Use `--profile dist` (thin LTO, 1 CGU) instead of `--release` for minimum-size binaries.
+
+<details>
+<summary>Linux build dependencies (Debian / Ubuntu)</summary>
+
+```bash
+sudo apt-get install -y --no-install-recommends \
+  pkg-config \
+  libwayland-dev \
+  libxkbcommon-dev \
+  libxkbcommon-x11-dev \
+  libxcb1-dev \
+  libxcb-shape0-dev \
+  libxcb-xfixes0-dev \
+  libfontconfig1-dev \
+  libvulkan-dev
+```
+
+</details>
 
 ### Android
 
-Prerequisites: JDK 21, Gradle `8.14.3` (no wrapper committed), Android SDK (`platforms;android-36`, `build-tools;36.0.0`, `ndk;28.x`), and Rust `aarch64-linux-android` + `cargo-ndk` 4.x.
+**Prerequisites:** JDK 21, Gradle `8.14.3` (no wrapper committed), Android SDK (`platforms;android-36`, `build-tools;36.0.0`, `ndk;28.x`), Rust target `aarch64-linux-android`, and `cargo-ndk` 4.x.
 
 ```bash
 gradle -p android :app:testDebugUnitTest
@@ -47,7 +86,8 @@ gradle -p android :app:assembleRelease
 
 `buildRustLib` runs `cargo ndk` automatically before `preBuild`. Set `CARGO_PROFILE=dist` for minimum-size `.so` builds.
 
-After changing `crates/ffi/src/lib.rs`, regenerate Kotlin bindings:
+<details>
+<summary>Regenerating UniFFI Kotlin bindings (after changing <code>crates/ffi/src/lib.rs</code>)</summary>
 
 ```bash
 cargo build --release -p aerodrop-ffi
@@ -59,25 +99,36 @@ cargo run -p aerodrop-ffi --bin uniffi-bindgen -- generate \
 
 *(On Windows, pass `..\.cargo-target\release\aerodrop_ffi.dll`.)*
 
-## Benchmark CLI (`aero-bench`)
+</details>
+
+## Benchmark CLI
+
+`aero-bench` measures loopback and LAN transfer throughput using the same `aerodrop-core` engine:
 
 ```bash
-aero-bench selftest                                   # in-memory loopback benchmark
-aero-bench serve --identity-dir ./id --dest ./inbox   # receive one transfer
-aero-bench pair --uri <aerodrop://...> --identity-dir ./bench-id
-aero-bench send --as ./bench-id --file ./path/to/file # send as a paired device
+# In-memory loopback benchmark (add --incompressible to skip LZ4 gains, or --sweep to test stream counts)
+aero-bench selftest
+aero-bench selftest --incompressible --bytes 134217728
+
+# Accept one transfer on a receiver and print its pairing URI/token
+aero-bench serve --identity-dir ./id --dest ./inbox
+
+# Pair once and send files as a trusted device
+aero-bench pair --uri "aerodrop://..." --identity-dir ./bench-id
+aero-bench send --as ./bench-id --file ./path/to/file
 ```
 
-## Releases & Fast CI Builds
+## Releases
 
-- **Release-only builds** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) run **only when a GitHub Release is published** (or manually via `workflow_dispatch`). Normal commits, pushes, and PRs run **zero** builds.
-- Published release assets (6 files, suffixed with the release version tag):
-  - `aerodrop-windows-vX.Y.Z.exe`
-  - `aero-bench-windows-vX.Y.Z.exe`
-  - `aerodrop-linux-vX.Y.Z`
-  - `aero-bench-linux-vX.Y.Z`
-  - `aerodrop-android-vX.Y.Z.apk`
-  - `SHA256SUMS-vX.Y.Z.txt`
-- **Build speed & size optimizations:** minimum-size `--profile dist` (thin LTO, 1 codegen unit) by default on published releases (uncheck `workflow_dispatch` input `use_dist_profile` for faster `--release`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` linker on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
-- **Drop-in faster runners:** set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (e.g., Blacksmith, WarpBuild, Depot, GitHub Larger Runners, or a self-hosted runner label) — or pass them as `workflow_dispatch` inputs — without editing the workflow YAML.
-- **Optional Android signing:** set repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (otherwise falls back to debug signing).
+Release builds ([`.github/workflows/release.yml`](.github/workflows/release.yml)) run **only when a GitHub Release is published** (or manually via `workflow_dispatch`). Regular commits, pushes, and PRs trigger **zero** CI builds.
+
+| Platform | Assets (version-suffixed with `vX.Y.Z`) |
+| --- | --- |
+| Windows (`x86_64`) | `aerodrop-windows-vX.Y.Z.exe`, `aero-bench-windows-vX.Y.Z.exe` |
+| Linux (`x86_64`) | `aerodrop-linux-vX.Y.Z`, `aero-bench-linux-vX.Y.Z` |
+| Android (`arm64-v8a`) | `aerodrop-android-vX.Y.Z.apk` |
+| Checksums | `SHA256SUMS-vX.Y.Z.txt` |
+
+- **Build speed & size optimizations:** Published releases default to `--profile dist` (thin LTO, 1 CGU; uncheck `use_dist_profile` on `workflow_dispatch` for faster `--release`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
+- **Custom runners:** Set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (or pass them via `workflow_dispatch`) without editing the workflow YAML.
+- **Android release signing:** Set optional repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (falls back to debug signing when unset).

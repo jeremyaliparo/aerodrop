@@ -220,6 +220,7 @@ impl Render for AeroApp {
 
         let mut root = div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(BG))
@@ -277,38 +278,6 @@ impl Render for AeroApp {
                         ),
                 );
             return root;
-        }
-
-        // Toast (floating, top-center handled as a centered row under header)
-        if let Some((msg, _)) = &self.state.toast {
-            let msg = msg.clone();
-            root = root.child(
-                div().w_full().flex().justify_center().pt_3().child(
-                    div()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(0xFFFBEB))
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(msg)
-                        .child(
-                            div()
-                                .id("toast-dismiss")
-                                .cursor_pointer()
-                                .text_color(rgb(MUTED))
-                                .child("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.toast = None;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-            );
         }
 
         // Body columns
@@ -377,6 +346,45 @@ impl Render for AeroApp {
                 })),
         );
         root = root.child(status);
+
+        // Toast overlay: absolutely positioned so it never shifts the layout.
+        if let Some((msg, _)) = &self.state.toast {
+            let msg = msg.clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(gpui::px(84.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(0xFFFBEB))
+                            .px_4()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(msg)
+                            .child(
+                                div()
+                                    .id("toast-dismiss")
+                                    .cursor_pointer()
+                                    .text_color(rgb(MUTED))
+                                    .child("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.toast = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
 
         // Offer modal overlay
         if let Some(offer) = self.state.offer.clone() {
@@ -817,12 +825,6 @@ fn modal_overlay(offer: OfferInfo, cx: &mut Context<AeroApp>) -> Div {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Incoming transfer from {}", offer.from_name)),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(offer.from_device_id.clone()),
-                        )
                         .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
                             "{} item(s) · {}",
                             offer.entries.len(),
@@ -832,7 +834,21 @@ fn modal_overlay(offer: OfferInfo, cx: &mut Context<AeroApp>) -> Div {
                 .child({
                     let mut list = div().flex().flex_col().gap_1();
                     for e in offer.entries.iter().take(8) {
-                        list = list.child(div().child(format!("· {}", e.rel_path)));
+                        let mut row = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(format!("• {}", e.rel_path)));
+                        if !e.is_dir {
+                            row = row.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(fmt_bytes(e.size)),
+                            );
+                        }
+                        list = list.child(row);
                     }
                     if offer.entries.len() > 8 {
                         list = list.child(

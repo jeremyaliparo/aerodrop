@@ -62,7 +62,6 @@ impl TransferRow {
 #[derive(Debug, Clone)]
 pub struct OfferInfo {
     pub transfer_id: u64,
-    pub from_device_id: String,
     pub from_name: String,
     pub entries: Vec<Entry>,
     pub total_bytes: u64,
@@ -171,14 +170,13 @@ impl AppState {
             }
             Event::Offer {
                 transfer_id,
-                from_device_id,
                 from_name,
                 entries,
                 total_bytes,
+                ..
             } => {
                 self.offer = Some(OfferInfo {
                     transfer_id,
-                    from_device_id,
                     from_name,
                     entries,
                     total_bytes,

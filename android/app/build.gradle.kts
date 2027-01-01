@@ -21,6 +21,18 @@ android {
         }
     }
 
+    signingConfigs {
+        val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -29,7 +41,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -54,6 +67,17 @@ android {
 //   cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p aerodrop-ffi
 tasks.register<Exec>("buildRustLib") {
     workingDir = rootProject.file("..")
+    val cargoProfile = System.getenv("CARGO_PROFILE")?.takeIf { it.isNotBlank() } ?: "release"
+    val profileArgs = if (cargoProfile == "release") {
+        listOf("--release")
+    } else {
+        listOf("--profile", cargoProfile)
+    }
+    val cargoNdkArgs = listOf(
+        "cargo", "ndk", "-t", "arm64-v8a",
+        "-o", "android/app/src/main/jniLibs",
+        "build"
+    ) + profileArgs + listOf("-p", "aerodrop-ffi")
     val isWindows = System.getProperty("os.name").lowercase().contains("windows")
     val userProfile = System.getenv("USERPROFILE")
     val winRustup = if (userProfile != null) file("$userProfile\\.cargo\\bin\\rustup.exe") else null
@@ -61,19 +85,13 @@ tasks.register<Exec>("buildRustLib") {
         // Use the rustup gnullvm toolchain (has the aarch64-linux-android std);
         // the Flock host toolchain does not.
         commandLine(
-            winRustup.absolutePath, "run", "stable-x86_64-pc-windows-gnullvm",
-            "cargo", "ndk", "-t", "arm64-v8a",
-            "-o", "android/app/src/main/jniLibs",
-            "build", "--release", "-p", "aerodrop-ffi"
+            listOf(winRustup.absolutePath, "run", "stable-x86_64-pc-windows-gnullvm") + cargoNdkArgs
         )
     } else {
-        commandLine(
-            "cargo", "ndk", "-t", "arm64-v8a",
-            "-o", "android/app/src/main/jniLibs",
-            "build", "--release", "-p", "aerodrop-ffi"
-        )
+        commandLine(cargoNdkArgs)
     }
     onlyIf { file("${rootProject.file("..")}/crates/ffi/Cargo.toml").exists() }
+    inputs.property("cargoProfile", cargoProfile)
     inputs.dir(rootProject.file("../crates"))
     inputs.file(rootProject.file("../Cargo.toml"))
     outputs.dir("src/main/jniLibs")

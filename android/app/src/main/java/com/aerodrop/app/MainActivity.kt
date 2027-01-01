@@ -2,89 +2,131 @@ package com.aerodrop.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.delay
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val controller = (application as AerodropApp).controller
         controller.ensureStarted()
         TransferService.start(this)
         setContent {
-            AerodropTheme {
+            val state by controller.state.collectAsState()
+            AerodropTheme(themeMode = state.themeMode) {
+                val isDark = LocalAeroPalette.current.isDark
+                SideEffect {
+                    enableEdgeToEdge(
+                        statusBarStyle = if (isDark) {
+                            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.light(
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                            )
+                        },
+                        navigationBarStyle = if (isDark) {
+                            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.light(
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                            )
+                        },
+                    )
+                }
                 MainScreen(controller)
             }
         }
     }
 }
 
-@Composable
-fun AerodropTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = lightColorScheme(
-            primary = Color(0xFF2563EB),
-            background = Color(0xFFF7F7FA),
-            surface = Color.White,
-        ),
-        content = content,
-    )
-}
-
 @Suppress("DEPRECATION")
-fun appVersionName(context: android.content.Context): String =
+fun appVersionName(context: Context): String =
     context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
 
 fun fmtBytes(n: ULong): String {
@@ -95,16 +137,22 @@ fun fmtBytes(n: ULong): String {
         v /= 1024.0
         i++
     }
-    return if (i == 0) "$n B" else String.format("%.1f %s", v, units[i])
+    return if (i == 0) "$n B" else String.format(Locale.US, "%.1f %s", v, units[i])
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(controller: AerodropController) {
     val state by controller.state.collectAsState()
+    val pal = LocalAeroPalette.current
     val context = LocalContext.current
     val activity = context as? Activity
+
     var pendingDevice by remember { mutableStateOf<String?>(null) }
+    var showPairSheet by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameDraft by remember { mutableStateOf("") }
+    var forgetCandidate by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val pickFiles = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -135,159 +183,484 @@ fun MainScreen(controller: AerodropController) {
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(title = {
-                Column {
-                    Text("aerodrop", style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        "${Build.MODEL ?: "Android phone"} · v${appVersionName(context)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+    val startQrScan = {
+        if (activity != null) {
+            val scanner = GmsBarcodeScanning.getClient(activity)
+            scanner.startScan()
+                .addOnSuccessListener { barcode: Barcode ->
+                    barcode.rawValue?.let {
+                        showPairSheet = false
+                        controller.pairWithUri(it)
+                    } ?: context.toast("No data in QR code")
                 }
-            })
-        },
-    ) { padding ->
+                .addOnFailureListener { e ->
+                    context.toast("Scan failed: ${e.message}")
+                }
+                .addOnCanceledListener {
+                    context.toast("Scan cancelled")
+                }
+        }
+    }
+
+    val activeTransfers = state.transfers.filter { it.finished == null }
+    val onlineCount = state.trusted.count { state.onlineIds.contains(it.deviceId) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pal.canvas)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            controller.localAddr()?.let { addr ->
-                Text("Listening on $addr", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Compact Brand Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SlipstreamMark(modifier = Modifier.size(34.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "aerodrop",
+                            color = pal.textPrimary,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Surface(
+                            color = pal.subtle,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, pal.borderSubtle),
+                        ) {
+                            Text(
+                                "v${appVersionName(context)}",
+                                color = pal.textMuted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                renameDraft = state.deviceName
+                                showRenameDialog = true
+                            }
+                            .padding(vertical = 1.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (state.listeningAddr != null) pal.online else pal.warning),
+                        )
+                        Text(
+                            text = "${state.deviceName} · ${state.listeningAddr?.substringBeforeLast(':') ?: "Starting…"}",
+                            color = if (state.listeningAddr != null) pal.online else pal.textMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        EditGlyph(color = pal.textMuted, modifier = Modifier.size(11.dp))
+                    }
+                }
+
+                // Theme Cycle Button
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(pal.surface)
+                        .border(1.dp, pal.borderSubtle, CircleShape)
+                        .clickable { controller.cycleTheme() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ThemeGlyph(
+                        mode = state.themeMode,
+                        color = pal.textPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                // Pair Pill CTA
+                Button(
+                    onClick = { showPairSheet = true },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    QrGlyph(color = Color.White, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
             }
 
-            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Pair a PC", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        "Scan the QR code shown on your PC. Both devices must be on the same Wi-Fi.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Button(onClick = {
-                        if (activity == null) return@Button
-                        val scanner = GmsBarcodeScanning.getClient(activity)
-                        scanner.startScan()
-                            .addOnSuccessListener { barcode: Barcode ->
-                                barcode.rawValue?.let { controller.pairWithUri(it) }
-                                    ?: context.toast("No data in QR code")
-                            }
-                            .addOnFailureListener { e ->
-                                context.toast("Scan failed: ${e.message}")
-                            }
-                            .addOnCanceledListener {
-                                context.toast("Scan cancelled")
-                            }
-                    }) {
-                        Text("Scan QR code")
+            // Active Transfer Spotlight (slides in smoothly with spring progress + sparkline)
+            AnimatedVisibility(
+                visible = activeTransfers.isNotEmpty(),
+                enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = 280f)) + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    activeTransfers.forEach { t ->
+                        ActiveTransferCard(
+                            t = t,
+                            pal = pal,
+                            onTogglePause = { controller.setTransferPaused(t.id, !t.paused) },
+                            onCancel = { controller.cancelTransfer(t.id) },
+                        )
                     }
                 }
             }
 
-            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Devices", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    if (state.trusted.isEmpty()) {
+            // Devices Section
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "PAIRED DEVICES",
+                    color = pal.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                )
+                Text(
+                    "$onlineCount online",
+                    color = if (onlineCount > 0) pal.online else pal.textMuted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            if (state.trusted.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = pal.surface,
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        QrGlyph(color = pal.accent, modifier = Modifier.size(34.dp))
                         Text(
-                            "No paired devices yet. Scan a PC's QR code above to pair.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            "Pair your PC to start",
+                            color = pal.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                    }
-                    state.trusted.forEach { dev ->
-                        val online = state.onlineIds.contains(dev.deviceId)
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
+                        Text(
+                            "Open aerodrop on Windows, click Pair, and scan the QR code.",
+                            color = pal.textMuted,
+                            fontSize = 13.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Button(
+                            onClick = { startQrScan() },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
                         ) {
-                            Canvas(Modifier.size(12.dp)) {
-                                drawCircle(
-                                    color = if (online) Color(0xFF22A055) else Color(0xFF9A9AA5),
-                                    radius = size.minDimension / 2,
-                                )
+                            Text("Scan PC QR code")
+                        }
+                    }
+                }
+            } else {
+                state.trusted.forEach { dev ->
+                    val online = state.onlineIds.contains(dev.deviceId)
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = pal.surface,
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(modifier = Modifier.size(42.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(pal.subtle)
+                                            .border(1.dp, pal.borderSubtle, RoundedCornerShape(13.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LaptopGlyph(
+                                            color = if (online) pal.accent else pal.textMuted,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(12.dp)
+                                            .align(Alignment.BottomEnd)
+                                            .clip(CircleShape)
+                                            .background(pal.surface)
+                                            .padding(2.dp)
+                                            .clip(CircleShape)
+                                            .background(if (online) pal.online else pal.textMuted),
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        dev.name,
+                                        color = pal.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        if (online) "Online · 24 streams" else "Offline · last IP ready",
+                                        color = if (online) pal.online else pal.warning,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        pendingDevice = dev.deviceId
+                                        pickFiles.launch(arrayOf("*/*"))
+                                    },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (online) pal.accent else pal.subtle,
+                                        contentColor = if (online) Color.White else pal.textPrimary,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                    modifier = Modifier.height(36.dp),
+                                ) {
+                                    Text("Send", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                }
                             }
-                            Spacer(Modifier.size(8.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(dev.name, fontWeight = FontWeight.Bold)
-                                Text(
-                                    if (online) "Online" else "Offline",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .background(pal.borderSubtle),
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Switch(
                                         checked = dev.autoAccept,
                                         onCheckedChange = { controller.setAutoAccept(dev.deviceId, it) },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = pal.accent,
+                                            uncheckedTrackColor = pal.track,
+                                        ),
                                     )
                                     Text(
                                         "Auto-accept",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = pal.textSecondary,
+                                        fontSize = 12.sp,
                                     )
                                 }
-                            }
-                            Button(onClick = {
-                                pendingDevice = dev.deviceId
-                                pickFiles.launch(arrayOf("*/*"))
-                            }) {
-                                Text("Send files")
+                                TextButton(
+                                    onClick = { forgetCandidate = dev.deviceId to dev.name },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Forget", color = pal.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Transfers", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    if (state.transfers.isEmpty()) {
-                        Text(
-                            "No transfers yet. Files you send or receive show up here.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    val now = System.currentTimeMillis()
-                    state.transfers.forEach { t ->
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    "${if (t.incoming) "Receiving from" else "Sending to"} ${t.target}",
-                                    modifier = Modifier.weight(1f),
-                                    fontWeight = FontWeight.Bold,
+            // Unified Recent Activity (both received and sent transfers with exact file names)
+            if (state.recentActivity.isNotEmpty()) {
+                Text(
+                    "RECENT ACTIVITY",
+                    color = pal.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 4.dp),
+                )
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = pal.surface,
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column {
+                        state.recentActivity.take(10).forEachIndexed { idx, item ->
+                            if (idx > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(pal.borderSubtle),
                                 )
-                                val fin = t.finished
-                                when {
-                                    fin == null -> Text(
-                                        String.format("%.0f%% · %.1f MB/s", t.fraction * 100, t.speedMbps(now)),
+                            }
+                            val arrow = if (item.incoming) "↓" else "↑"
+                            val chipBg = when {
+                                item.ok -> pal.onlineSoft
+                                item.cancelled -> pal.warningSoft
+                                else -> pal.dangerSoft
+                            }
+                            val chipFg = when {
+                                item.ok -> pal.online
+                                item.cancelled -> pal.warning
+                                else -> pal.danger
+                            }
+                            val chipText = when {
+                                item.ok -> "Verified"
+                                item.cancelled -> "Cancelled"
+                                else -> "Failed"
+                            }
+                            val avgStr = if (item.ok) {
+                                item.avgMbps?.let {
+                                    String.format(Locale.US, " · %.1f MB/s avg", it)
+                                } ?: ""
+                            } else {
+                                ""
+                            }
+                            val sub = when {
+                                item.ok -> "$arrow ${item.target} · ${fmtBytes(item.size)}$avgStr${if (item.uri != null) " · Tap to open" else ""}"
+                                item.cancelled -> "$arrow ${item.target} · ${fmtBytes(item.size)} before cancel"
+                                else -> "$arrow ${item.target} · ${item.message.ifBlank { "Error" }}"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = item.ok && item.uri != null) {
+                                        controller.openDownloaded(context, item)
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        summarizeFiles(item.files),
+                                        color = pal.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    fin.first -> Text("Done", color = Color(0xFF1E8C3C))
-                                    else -> Text(
-                                        "Failed: ${fin.second}",
-                                        color = MaterialTheme.colorScheme.error,
+                                    Text(
+                                        sub,
+                                        color = if (item.ok) pal.textMuted else if (item.cancelled) pal.warning else pal.danger,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Surface(
+                                    color = chipBg,
+                                    shape = CircleShape,
+                                ) {
+                                    Text(
+                                        chipText,
+                                        color = chipFg,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     )
                                 }
                             }
-                            LinearProgressIndicator(
-                                progress = { t.fraction },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
-                            )
-                            Text(
-                                "${fmtBytes(t.bytes)} / ${fmtBytes(t.total)}" +
-                                    (t.avgMbps?.let {
-                                        " · ${String.format(java.util.Locale.US, "%.1f", it)} MB/s avg"
-                                    } ?: ""),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+
+    // Pair Bottom Sheet
+    if (showPairSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showPairSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.elevated,
+            contentColor = pal.textPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Pair a device", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = pal.textPrimary)
+                Text(
+                    "Scan the QR code shown inside aerodrop on your PC. Both devices must be on the same Wi-Fi network.",
+                    fontSize = 13.sp,
+                    color = pal.textMuted,
+                )
+                Button(
+                    onClick = { startQrScan() },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                ) {
+                    QrGlyph(color = Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Scan PC QR code", fontWeight = FontWeight.Medium)
+                }
+                state.qr?.let { qr ->
+                    Surface(
+                        color = pal.subtle,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("This phone's pairing link", fontSize = 11.sp, color = pal.textMuted)
+                                Text(qr.addr, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = pal.textPrimary)
+                            }
+                            TextButton(onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("aerodrop pairing", qr.uri))
+                                context.toast("Copied pairing URI")
+                            }) {
+                                Text("Copy URI", color = pal.accent)
+                            }
                         }
                     }
                 }
@@ -295,29 +668,415 @@ fun MainScreen(controller: AerodropController) {
         }
     }
 
-    state.offer?.let { offer ->
+    // Rename Own Device Dialog
+    if (showRenameDialog) {
+        val trimmedLen = renameDraft.trim().length
         AlertDialog(
-            onDismissRequest = { },
-            title = { Text("Incoming transfer from ${offer.fromName}") },
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = pal.elevated,
+            titleContentColor = pal.textPrimary,
+            textContentColor = pal.textSecondary,
+            title = { Text("Rename this device") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}")
-                    offer.entries.take(8).forEach { e -> Text("· ${e.relPath}") }
-                    if (offer.entries.size > 8) {
-                        Text("+${offer.entries.size - 8} more")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Updates immediately on LAN and syncs to paired devices.",
+                        fontSize = 12.sp,
+                        color = pal.textMuted,
+                    )
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { if (it.length <= 48) renameDraft = it },
+                        singleLine = true,
+                        label = { Text("Device name") },
+                        supportingText = { Text("${renameDraft.length} / 48") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        onClick = { renameDraft = Build.MODEL ?: "Android phone" },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text("Reset to ${Build.MODEL ?: "default"}", color = pal.accent, fontSize = 12.sp)
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = { controller.respondOffer(offer.transferId, true) }) {
-                    Text("Accept")
+                Button(
+                    onClick = {
+                        if (controller.setDeviceName(renameDraft)) {
+                            showRenameDialog = false
+                        }
+                    },
+                    enabled = trimmedLen > 0,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                ) {
+                    Text("Save")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { controller.respondOffer(offer.transferId, false) }) {
-                    Text("Decline")
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel", color = pal.textMuted)
                 }
             },
         )
+    }
+
+    // Forget Device Confirmation Dialog
+    forgetCandidate?.let { (devId, devName) ->
+        AlertDialog(
+            onDismissRequest = { forgetCandidate = null },
+            containerColor = pal.elevated,
+            titleContentColor = pal.textPrimary,
+            textContentColor = pal.textSecondary,
+            title = { Text("Forget $devName?") },
+            text = { Text("You'll need to scan a QR code again before transferring files with $devName.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        controller.removeTrusted(devId)
+                        forgetCandidate = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.danger, contentColor = Color.White),
+                    shape = CircleShape,
+                ) {
+                    Text("Forget")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { forgetCandidate = null }) {
+                    Text("Cancel", color = pal.textMuted)
+                }
+            },
+        )
+    }
+
+    // Incoming Offer ModalBottomSheet with live 60 s countdown ring
+    state.offer?.let { offer ->
+        var nowMs by remember(offer.transferId) { mutableLongStateOf(System.currentTimeMillis()) }
+        var alwaysAuto by remember(offer.transferId) { mutableStateOf(false) }
+
+        LaunchedEffect(offer.transferId) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                val elapsed = ((nowMs - offer.receivedAtMs) / 1000L).coerceAtLeast(0L)
+                if (elapsed >= 60L) break
+                delay(250L)
+            }
+        }
+
+        val remSecs = (60L - ((nowMs - offer.receivedAtMs) / 1000L)).coerceIn(0L, 60L)
+        val remFrac = (1f - (nowMs - offer.receivedAtMs).toFloat() / 60_000f).coerceIn(0f, 1f)
+        val ringColor = if (remSecs <= 15L) pal.warning else pal.accent
+
+        ModalBottomSheet(
+            onDismissRequest = { controller.respondOffer(offer.transferId, false) },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.elevated,
+            contentColor = pal.textPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawCircle(
+                                color = pal.track,
+                                style = Stroke(width = 4.dp.toPx()),
+                            )
+                            drawArc(
+                                color = ringColor,
+                                startAngle = -90f,
+                                sweepAngle = 360f * remFrac,
+                                useCenter = false,
+                                style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+                            )
+                        }
+                        Text(
+                            "${remSecs}s",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            color = pal.textPrimary,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Incoming from ${offer.fromName}",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = pal.textPrimary,
+                        )
+                        Text(
+                            "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = pal.textMuted,
+                        )
+                    }
+                }
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        offer.entries.take(6).forEach { e ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    e.relPath,
+                                    fontSize = 12.sp,
+                                    color = pal.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (!e.isDir) {
+                                    Text(
+                                        fmtBytes(e.size),
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = pal.textMuted,
+                                    )
+                                }
+                            }
+                        }
+                        if (offer.entries.size > 6) {
+                            Text(
+                                "+ ${offer.entries.size - 6} more item(s)",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Switch(
+                        checked = alwaysAuto,
+                        onCheckedChange = { alwaysAuto = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = pal.accent,
+                            uncheckedTrackColor = pal.track,
+                        ),
+                    )
+                    Text(
+                        "Always auto-accept from ${offer.fromName}",
+                        fontSize = 12.sp,
+                        color = pal.textSecondary,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { controller.respondOffer(offer.transferId, false) },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, pal.borderStrong),
+                    ) {
+                        Text("Decline", color = pal.textPrimary)
+                    }
+                    Button(
+                        onClick = {
+                            controller.respondOffer(
+                                offer.transferId,
+                                true,
+                                if (alwaysAuto) offer.fromDeviceId else null,
+                            )
+                        },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                    ) {
+                        Text("Accept", fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveTransferCard(
+    t: UiTransfer,
+    pal: AeroPalette,
+    onTogglePause: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val now = System.currentTimeMillis()
+    val animatedFrac by animateFloatAsState(
+        targetValue = t.fraction,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessLow),
+        label = "transfer-progress",
+    )
+    val speed = t.speedMbps(now)
+    val etaLabel = if (t.paused) {
+        "Paused — tap Resume"
+    } else {
+        t.etaSecs(now)?.let {
+            if (it >= 1.0) String.format(Locale.US, "%.0fs left", it) else "Finishing…"
+        } ?: "Calculating…"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = pal.surface,
+        border = BorderStroke(1.dp, if (t.paused) pal.warning else pal.borderStrong),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "${if (t.paused) "Paused · " else if (t.incoming) "↓ Receiving from " else "↑ Sending to "}${t.target}",
+                        color = if (t.paused) pal.warning else pal.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (t.files.isNotEmpty()) {
+                        Text(
+                            summarizeFiles(t.files),
+                            color = pal.textMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Text(
+                    if (t.paused) "Paused" else String.format(Locale.US, "%.1f MB/s", speed),
+                    color = if (t.paused) pal.warning else pal.cyan,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            // Smooth spring-interpolated cobalt -> cyan (or amber when paused) progress bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(CircleShape)
+                    .background(pal.track),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedFrac.coerceIn(0f, 1f))
+                        .height(8.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (t.paused) {
+                                Brush.horizontalGradient(listOf(pal.warning, pal.warning))
+                            } else {
+                                Brush.horizontalGradient(listOf(pal.accent, pal.cyan))
+                            },
+                        ),
+                )
+            }
+
+            SparklineCanvas(
+                samples = t.sparkSamples,
+                lineColor = if (t.paused) pal.warning else pal.cyan,
+                fillColor = (if (t.paused) pal.warning else pal.cyan).copy(alpha = 0.25f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(pal.canvas),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        "${fmtBytes(t.bytes)} / ${fmtBytes(t.total)} (${(t.fraction * 100).toInt()}%)",
+                        color = pal.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Text(
+                        etaLabel,
+                        color = if (t.paused) pal.warning else pal.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = pal.subtle,
+                        border = BorderStroke(1.dp, pal.borderStrong),
+                        modifier = Modifier.clickable { onTogglePause() },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (t.paused) {
+                                PlayGlyph(color = pal.textPrimary, modifier = Modifier.size(11.dp))
+                            } else {
+                                PauseGlyph(color = pal.textPrimary, modifier = Modifier.size(11.dp))
+                            }
+                            Text(
+                                if (t.paused) "Resume" else "Pause",
+                                color = pal.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = pal.dangerSoft,
+                        modifier = Modifier.clickable { onCancel() },
+                    ) {
+                        Text(
+                            "Cancel",
+                            color = pal.danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 }

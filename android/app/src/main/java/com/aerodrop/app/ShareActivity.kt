@@ -3,28 +3,48 @@ package com.aerodrop.app
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 
 class ShareActivity : ComponentActivity() {
+    @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val controller = (application as AerodropApp).controller
         controller.ensureStarted()
         TransferService.start(this)
@@ -42,47 +62,173 @@ class ShareActivity : ComponentActivity() {
             return
         }
 
+        val totalSize = computeTotalSize(uris)
+
         setContent {
-            AerodropTheme {
-                val state by controller.state.collectAsState()
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("Send to…", style = MaterialTheme.typography.titleLarge)
-                    if (state.trusted.isEmpty()) {
-                        Text(
-                            "No paired devices yet. Open aerodrop, scan a PC's QR code to pair, then share again.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+            val state by controller.state.collectAsState()
+            AerodropTheme(themeMode = state.themeMode) {
+                val pal = LocalAeroPalette.current
+                var sentToName by remember { mutableStateOf<String?>(null) }
+
+                LaunchedEffect(sentToName) {
+                    if (sentToName != null) {
+                        delay(700L)
+                        finish()
                     }
-                    state.trusted.forEach { dev ->
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    if (controller.sendUris(dev.deviceId, uris)) {
-                                        toast("Sending ${uris.size} file(s) to ${dev.name}…")
-                                    }
-                                    finish()
-                                },
+                }
+
+                ModalBottomSheet(
+                    onDismissRequest = { finish() },
+                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                    containerColor = pal.elevated,
+                    contentColor = pal.textPrimary,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Text(dev.name, fontWeight = FontWeight.Bold)
+                            SlipstreamMark(modifier = Modifier.size(34.dp))
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    dev.lastAddr ?: "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    "Send with aerodrop",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = pal.textPrimary,
                                 )
+                                val sizePart = if (totalSize > 0uL) " · ${fmtBytes(totalSize)}" else ""
+                                Text(
+                                    "${uris.size} item(s)$sizePart ready",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = pal.textMuted,
+                                )
+                            }
+                        }
+
+                        if (sentToName != null) {
+                            Surface(
+                                color = pal.onlineSoft,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    "✓ Sending ${uris.size} item(s) to $sentToName in background",
+                                    color = pal.online,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            }
+                        } else if (state.trusted.isEmpty()) {
+                            Text(
+                                "No paired devices yet. Open aerodrop, scan your PC's QR code to pair, then share again.",
+                                fontSize = 13.sp,
+                                color = pal.textMuted,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                        } else {
+                            // Sort online devices first for fastest 1-tap send.
+                            val sorted = state.trusted.sortedByDescending { state.onlineIds.contains(it.deviceId) }
+                            sorted.forEach { dev ->
+                                val online = state.onlineIds.contains(dev.deviceId)
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = pal.subtle,
+                                    border = BorderStroke(1.dp, if (online) pal.borderStrong else pal.borderSubtle),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (controller.sendUris(dev.deviceId, uris)) {
+                                                sentToName = dev.name
+                                            } else {
+                                                finish()
+                                            }
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Box(modifier = Modifier.size(38.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(38.dp)
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .background(pal.accentSoft),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                LaptopGlyph(
+                                                    color = if (online) pal.accent else pal.textMuted,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(11.dp)
+                                                    .align(Alignment.BottomEnd)
+                                                    .clip(CircleShape)
+                                                    .background(pal.subtle)
+                                                    .padding(2.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (online) pal.online else pal.textMuted),
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                dev.name,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = pal.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                if (online) "Online · tap to send" else (dev.lastAddr ?: "Offline"),
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = if (online) pal.online else pal.textMuted,
+                                            )
+                                        }
+                                        Text(
+                                            "Send →",
+                                            color = pal.accent,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun computeTotalSize(uris: List<Uri>): ULong {
+        var total = 0uL
+        for (uri in uris) {
+            runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (idx >= 0 && !c.isNull(idx)) {
+                            val sz = c.getLong(idx)
+                            if (sz > 0) total += sz.toULong()
+                        }
+                    }
+                }
+            }
+        }
+        return total
     }
 
     @Suppress("DEPRECATION")

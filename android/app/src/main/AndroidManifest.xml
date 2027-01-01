@@ -13,12 +13,15 @@
     <application
         android:name=".AerodropApp"
         android:label="aerodrop"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/Theme.Aerodrop"
         android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -28,7 +31,9 @@
         <activity
             android:name=".ShareActivity"
             android:exported="true"
-            android:label="Send with aerodrop">
+            android:label="Send with aerodrop"
+            android:theme="@style/Theme.Aerodrop.ShareSheet"
+            android:excludeFromRecents="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />

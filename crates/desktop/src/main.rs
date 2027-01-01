@@ -116,20 +116,9 @@ fn main() -> Result<()> {
 
     let demo_queue = opts.demo_queue.clone();
     let app_name = name.clone();
-    let slot_for_quit = handle_slot.clone();
     let slot_after = handle_slot.clone();
 
     application().run(move |cx| {
-        let _quit_sub = cx.on_app_quit(move |_app| {
-            let slot = slot_for_quit.clone();
-            async move {
-                if let Ok(mut guard) = slot.lock() {
-                    if let Some(h) = guard.take() {
-                        h.shutdown();
-                    }
-                }
-            }
-        });
         let bounds = Bounds::centered(None, size(px(920.), px(640.)), cx);
         cx.open_window(
             WindowOptions {

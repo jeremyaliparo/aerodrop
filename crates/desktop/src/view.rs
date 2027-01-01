@@ -14,7 +14,8 @@ const BG: u32 = 0xF4F6FB;
 const CARD: u32 = 0xFFFFFF;
 const BORDER: u32 = 0xE2E6EF;
 const TEXT: u32 = 0x1B1F2A;
-const MUTED: u32 = 0x5B6474;
+const MUTED: u32 = 0x475569;
+const AMBER: u32 = 0xB45309;
 const ACCENT: u32 = 0x2563EB;
 const ACCENT_HOVER: u32 = 0x1D4ED8;
 const GREEN: u32 = 0x16A34A;
@@ -98,6 +99,10 @@ impl AeroApp {
             qr_image: None,
             qr_uri_cached: String::new(),
         }
+    }
+
+    fn toast(&mut self, msg: String) {
+        self.state.toast(msg, Instant::now());
     }
 
     fn poll_all(&mut self) {
@@ -395,7 +400,7 @@ impl AeroApp {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Add files, pick a device, press Send."),
+                    .child("1 Add files  ·  2 Pick a device  ·  3 Send"),
             )
             .child(
                 div()
@@ -449,19 +454,23 @@ impl AeroApp {
                     })),
             );
         if !queue.is_empty() {
-            actions = actions.child(div().text_sm().text_color(rgb(MUTED)).child(format!(
+            actions = actions.child(div().flex_1()).child(
+                secondary_base("clear-queue")
+                    .child("Clear")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.clear_queue();
+                        cx.notify();
+                    })),
+            );
+        }
+        col = col.child(actions);
+        if !queue.is_empty() {
+            col = col.child(div().text_sm().text_color(rgb(MUTED)).child(format!(
                 "{} item(s) · {}",
                 queue.len(),
                 fmt_bytes(total)
             )));
-            actions = actions.child(secondary_base("clear-queue").child("Clear").on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.state.clear_queue();
-                    cx.notify();
-                }),
-            ));
         }
-        col = col.child(actions);
 
         for (i, item) in queue.iter().enumerate() {
             col = col.child(
@@ -502,12 +511,26 @@ impl AeroApp {
 
     fn transfers_card(&mut self, _cx: &mut Context<Self>) -> Div {
         let now = Instant::now();
-        let mut col = div().flex().flex_col().gap_3().child(heading("Transfers"));
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .child(heading("Transfers"));
         if self.state.transfers.is_empty() {
             col = col.child(
                 div()
-                    .text_color(rgb(MUTED))
-                    .child("No transfers yet. Files you send or receive show up here."),
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child("No transfers yet. Files you send or receive show up here."),
+                    ),
             );
         }
         for t in &self.state.transfers {
@@ -575,19 +598,17 @@ impl AeroApp {
     fn devices_card(&mut self, cx: &mut Context<Self>) -> Div {
         let mut col = div().flex().flex_col().gap_3().child(heading("Devices"));
         if self.state.trusted.is_empty() {
-            col = col.child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child("No paired devices yet. Scan the QR code with your phone to pair."),
-            );
+            col = col.child(div().text_color(rgb(MUTED)).child(
+                "No paired devices yet. Scan the QR code below with your phone to pair first.",
+            ));
         }
         let queue_nonempty = !self.state.queue.is_empty();
         for dev in self.state.trusted.clone() {
             let online = self.state.is_online(&dev.device_id);
-            let hint: Option<String> = if !queue_nonempty {
-                Some("Add files first".to_string())
+            let hint: Option<(String, u32)> = if !queue_nonempty {
+                Some(("Add files first".to_string(), MUTED))
             } else if !online {
-                Some("Will try last known address".to_string())
+                Some(("Offline — will try last known address".to_string(), AMBER))
             } else {
                 None
             };
@@ -597,13 +618,30 @@ impl AeroApp {
             let target_id = dev.device_id.clone();
             let forget_target = dev.device_id.clone();
 
-            let send_btn = if queue_nonempty {
+            let send_btn = if queue_nonempty && online {
                 primary_btnbase(send_id.clone())
                     .child("Send")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let paths = this.state.take_queue();
-                        if let Some(h) = &this.handle {
-                            h.send_files(target_id.clone(), paths);
+                        match &this.handle {
+                            Some(h) => {
+                                let paths = this.state.take_queue();
+                                h.send_files(target_id.clone(), paths);
+                            }
+                            None => this.toast("Starting…".to_string()),
+                        }
+                        cx.notify();
+                    }))
+            } else if queue_nonempty {
+                // Offline but enabled: outlined secondary style (not accent blue).
+                secondary_base(send_id.clone())
+                    .child("Send")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match &this.handle {
+                            Some(h) => {
+                                let paths = this.state.take_queue();
+                                h.send_files(target_id.clone(), paths);
+                            }
+                            None => this.toast("Starting…".to_string()),
                         }
                         cx.notify();
                     }))
@@ -620,48 +658,60 @@ impl AeroApp {
                     .child("Send")
             };
 
-            let row =
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(gpui::px(10.))
-                            .rounded_full()
-                            .bg(rgb(dot_color))
-                            .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(dev.name.clone()),
-                            )
-                            .child(div().text_sm().text_color(rgb(MUTED)).child(if online {
-                                "Online"
-                            } else {
-                                "Offline"
-                            })),
-                    )
-                    .child(send_btn)
-                    .child(secondary_base(forget_id.clone()).child("Forget").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(h) = &this.handle {
-                                h.remove_trusted(&forget_target);
+            let row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .size(gpui::px(10.))
+                        .rounded_full()
+                        .bg(rgb(dot_color))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(dev.name.clone()),
+                        )
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(if online {
+                            "Online"
+                        } else {
+                            "Offline"
+                        })),
+                )
+                .child(send_btn)
+                .child(
+                    div()
+                        .id(forget_id.clone())
+                        .cursor_pointer()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(0xE7C9C9))
+                        .bg(rgb(0xFFFFFF))
+                        .hover(|s| s.bg(rgb(0xFEF2F2)))
+                        .px_4()
+                        .py_2()
+                        .text_color(rgb(0xB91C1C))
+                        .child("Forget")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match &this.handle {
+                                Some(h) => h.remove_trusted(&forget_target),
+                                None => this.toast("Starting…".to_string()),
                             }
                             cx.notify();
-                        }),
-                    ));
+                        })),
+                );
             // Hint on its own line under the device row when present.
             let mut cell = div().flex().flex_col().gap_1().child(row);
-            if let Some(hint) = hint {
-                cell = cell.child(div().text_xs().text_color(rgb(MUTED)).child(hint));
+            if let Some((hint, hint_color)) = hint {
+                cell = cell.child(div().text_xs().text_color(rgb(hint_color)).child(hint));
             }
             col = col.child(cell);
         }
@@ -729,9 +779,12 @@ impl AeroApp {
             secondary_base("new-code")
                 .child("New code")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(h) = &this.handle {
-                        let info = h.refresh_pair_token();
-                        this.state.qr = Some(info);
+                    match &this.handle {
+                        Some(h) => {
+                            let info = h.refresh_pair_token();
+                            this.state.qr = Some(info);
+                        }
+                        None => this.toast("Starting…".to_string()),
                     }
                     cx.notify();
                 })),
@@ -799,19 +852,25 @@ fn modal_overlay(offer: OfferInfo, cx: &mut Context<AeroApp>) -> Div {
                         .pt_3()
                         .child(secondary_base("offer-decline").child("Decline").on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(h) = &this.handle {
-                                    h.respond_offer(tid, false);
+                                match &this.handle {
+                                    Some(h) => {
+                                        h.respond_offer(tid, false);
+                                        this.state.clear_offer();
+                                    }
+                                    None => this.toast("Starting…".to_string()),
                                 }
-                                this.state.clear_offer();
                                 cx.notify();
                             }),
                         ))
                         .child(primary_btnbase("offer-accept").child("Accept").on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(h) = &this.handle {
-                                    h.respond_offer(tid, true);
+                                match &this.handle {
+                                    Some(h) => {
+                                        h.respond_offer(tid, true);
+                                        this.state.clear_offer();
+                                    }
+                                    None => this.toast("Starting…".to_string()),
                                 }
-                                this.state.clear_offer();
                                 cx.notify();
                             }),
                         )),

@@ -148,7 +148,7 @@ impl AppState {
         self.peers.iter().any(|p| p.device_id == device_id)
     }
 
-    fn toast(&mut self, text: String, now: Instant) {
+    pub(crate) fn toast(&mut self, text: String, now: Instant) {
         self.toast = Some((text, now + Duration::from_secs(6)));
     }
 

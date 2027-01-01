@@ -1,8 +1,4 @@
-# aerodrop
-
-Fast, encrypted LAN file transfer between Windows, Linux, and Android.
-
-## Features
+## aerodrop
 
 - **Hyper-Drop v4 protocol** — 24 striped TCP streams (1 MiB blocks), inline fast-path for transfers ≤ 2 MiB, and adaptive LZ4 compression (backward-compatible with v3).
 - **Security & integrity** — TLS 1.3 (`rustls`), per-device self-signed certs, QR-code pairing with fingerprint pinning, per-block BLAKE3 verification, safe path sanitization, and never-overwrite naming.

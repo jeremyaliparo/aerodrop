@@ -99,5 +99,6 @@ pub fn client_config(pinned_fp: [u8; 32]) -> Result<Arc<ClientConfig>> {
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
     Ok(Arc::new(cfg))
 }

@@ -1,11 +1,12 @@
 use crate::identity::Identity;
-use crate::io::{BlockSource, FileSource};
+use crate::io::{BlockSource, FileSource, LazyFileSource};
 use crate::pairing::PairingQr;
 use crate::paths::sanitize_rel_path;
-use crate::protocol::{read_message, write_message, Entry, Message, PROTOCOL_VERSION};
+use crate::protocol::{read_message, write_message, Entry, Message, PROTOCOL_V3, PROTOCOL_VERSION};
 use crate::transfer::{
-    connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams, ProgressFn,
-    SendOutcome, ServerStream, DEFAULT_BLOCK_SIZE,
+    compute_transfer_key, connect_and_send, pair as pair_client, rand_bytes, receive_data_phase,
+    HelloParams, ProgressFn, SendOutcome, ServerStream, TransferControl, DEFAULT_BLOCK_SIZE,
+    LAZY_OPEN_THRESHOLD,
 };
 use crate::trust::{TrustStore, TrustedDevice};
 use anyhow::{Context, Result};
@@ -55,6 +56,7 @@ pub struct PeerInfo {
     pub device_id: String,
     pub name: String,
     pub addr: SocketAddr,
+    pub addrs: Vec<SocketAddr>,
     pub server_fp: Option<[u8; 32]>,
     pub trusted: bool,
 }
@@ -81,6 +83,17 @@ pub enum Event {
         entries: Vec<Entry>,
         total_bytes: u64,
     },
+    TransferStarted {
+        transfer_id: u64,
+        direction: Direction,
+        target: String,
+        files: Vec<String>,
+        total: u64,
+    },
+    Paused {
+        transfer_id: u64,
+        paused: bool,
+    },
     Progress {
         transfer_id: u64,
         direction: Direction,
@@ -94,9 +107,66 @@ pub enum Event {
         target: String,
         ok: bool,
         message: String,
+        files: Vec<String>,
     },
     Paired(TrustedInfo),
     Error(String),
+}
+
+const MAX_DEVICE_NAME_CHARS: usize = 48;
+const MAX_EVENT_FILES: usize = 50;
+const DEVICE_NAME_FILE: &str = "device_name.txt";
+
+/// Validate and normalize a user-chosen device display name.
+pub fn sanitize_device_name(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("device name cannot be empty");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        anyhow::bail!("device name cannot contain control characters");
+    }
+    if trimmed.chars().count() > MAX_DEVICE_NAME_CHARS {
+        anyhow::bail!("device name must be at most {MAX_DEVICE_NAME_CHARS} characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn load_device_name(config_dir: &Path, fallback: &str) -> String {
+    let p = config_dir.join(DEVICE_NAME_FILE);
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| sanitize_device_name(&s).ok())
+        .unwrap_or_else(|| sanitize_device_name(fallback).unwrap_or_else(|_| "aerodrop".into()))
+}
+
+fn entry_file_names(entries: &[Entry]) -> Vec<String> {
+    let mut files: Vec<String> = entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .take(MAX_EVENT_FILES)
+        .map(|e| {
+            e.rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&e.rel_path)
+                .to_string()
+        })
+        .collect();
+    if files.is_empty() {
+        files = entries
+            .iter()
+            .take(MAX_EVENT_FILES)
+            .map(|e| {
+                e.rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&e.rel_path)
+                    .to_string()
+            })
+            .collect();
+    }
+    files
 }
 
 pub struct ServiceConfig {
@@ -152,6 +222,7 @@ enum Command {
 
 struct Shared {
     config: ServiceConfig,
+    device_name: Mutex<String>,
     identity: Identity,
     device_id: String,
     store: Arc<TrustStore>,
@@ -160,6 +231,7 @@ struct Shared {
     events: mpsc::UnboundedSender<Event>,
     attach_map: Arc<Mutex<HashMap<[u8; 16], mpsc::UnboundedSender<ServerStream>>>>,
     offers: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    controls: Mutex<HashMap<u64, Arc<TransferControl>>>,
     active: Mutex<Option<String>>,
     next_transfer: AtomicU64,
     peers: Mutex<Vec<PeerInfo>>,
@@ -172,6 +244,9 @@ impl Shared {
     fn emit(&self, ev: Event) {
         let _ = self.events.send(ev);
     }
+    fn current_name(&self) -> String {
+        self.device_name.lock().unwrap().clone()
+    }
     fn emit_trusted(&self) {
         let list: Vec<TrustedInfo> = self.store.list().iter().map(TrustedInfo::from).collect();
         self.emit(Event::Trusted(list));
@@ -182,22 +257,26 @@ impl Shared {
             .clone()
             .unwrap_or_else(|| self.config.config_dir.join("downloads"))
     }
-    fn qr_info(&self) -> PairingQrInfo {
-        let token = *self.pair_token.lock().unwrap();
-        let ip = self.config.advertise_ip.unwrap_or_else(|| {
+    fn advertise_ip(&self) -> IpAddr {
+        self.config.advertise_ip.unwrap_or_else(|| {
             if self.addr.ip().is_unspecified() {
                 IpAddr::from([127, 0, 0, 1])
             } else {
                 self.addr.ip()
             }
-        });
+        })
+    }
+    fn qr_info(&self) -> PairingQrInfo {
+        let token = *self.pair_token.lock().unwrap();
+        let ip = self.advertise_ip();
+        let name = self.current_name();
         let qr = PairingQr {
             ip,
             port: self.addr.port(),
             fp: self.identity.fingerprint(),
             token,
             id: self.device_id.clone(),
-            name: self.config.name.clone(),
+            name: name.clone(),
         };
         PairingQrInfo {
             uri: qr.uri(),
@@ -205,8 +284,34 @@ impl Shared {
             fp: qr.fp,
             token,
             device_id: self.device_id.clone(),
-            name: self.config.name.clone(),
+            name,
         }
+    }
+    fn register_mdns_service(&self, daemon: &mdns_sd::ServiceDaemon) -> Result<()> {
+        use mdns_sd::ServiceInfo;
+        let advertise = self.advertise_ip();
+        let instance = self.device_id[..8.min(self.device_id.len())].to_string();
+        let hostname = format!("{instance}.local.");
+        let name = self.current_name();
+        let fp_hex = hex::encode(self.identity.fingerprint());
+        let props: [(&str, &str); 4] = [
+            ("id", &self.device_id),
+            ("n", &name),
+            ("fp", &fp_hex),
+            ("ver", "4"),
+        ];
+        let info = ServiceInfo::new(
+            MDNS_TYPE,
+            &instance,
+            &hostname,
+            advertise,
+            self.addr.port(),
+            &props[..],
+        )
+        .context("mdns service info")?
+        .enable_addr_auto();
+        daemon.register(info).context("mdns register")?;
+        Ok(())
     }
     fn rotate_pair_token(&self) {
         let mut guard = self.pair_token.lock().unwrap();
@@ -230,6 +335,49 @@ impl ServiceHandle {
     }
     pub fn device_id(&self) -> String {
         self.shared.device_id.clone()
+    }
+    pub fn device_name(&self) -> String {
+        self.shared.current_name()
+    }
+    pub fn set_device_name(&self, name: String) -> Result<String> {
+        let clean = sanitize_device_name(&name)?;
+        std::fs::create_dir_all(&self.shared.config.config_dir)?;
+        std::fs::write(
+            self.shared.config.config_dir.join(DEVICE_NAME_FILE),
+            &clean,
+        )?;
+        *self.shared.device_name.lock().unwrap() = clean.clone();
+        if let Some(daemon) = self.shared.mdns.lock().unwrap().as_ref() {
+            let _ = self.shared.register_mdns_service(daemon);
+        }
+        self.shared.emit(Event::PairingQr(self.shared.qr_info()));
+        Ok(clean)
+    }
+    pub fn set_transfer_paused(&self, transfer_id: u64, paused: bool) -> bool {
+        let ctrl = self.shared.controls.lock().unwrap().get(&transfer_id).cloned();
+        if let Some(c) = ctrl {
+            c.set_paused(paused);
+            self.shared.emit(Event::Paused {
+                transfer_id,
+                paused,
+            });
+            true
+        } else {
+            false
+        }
+    }
+    pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
+        let mut handled = false;
+        if let Some(tx) = self.shared.offers.lock().unwrap().remove(&transfer_id) {
+            let _ = tx.send(false);
+            handled = true;
+        }
+        let ctrl = self.shared.controls.lock().unwrap().get(&transfer_id).cloned();
+        if let Some(c) = ctrl {
+            c.cancel();
+            handled = true;
+        }
+        handled
     }
     pub fn fingerprint(&self) -> [u8; 32] {
         self.shared.identity.fingerprint()
@@ -260,6 +408,7 @@ impl ServiceHandle {
                     target: target_device_id.clone(),
                     ok: false,
                     message: msg,
+                    files: vec![item.rel_path.clone()],
                 });
                 return;
             }
@@ -315,7 +464,7 @@ impl ServiceHandle {
     /// Pair this device with a server described by its QR info; stores the result.
     pub async fn pair_with(&self, qr: &PairingQrInfo) -> Result<TrustedInfo> {
         let hello = HelloParams {
-            name: self.shared.config.name.clone(),
+            name: self.shared.current_name(),
             device_id: self.shared.device_id.clone(),
             auth: None,
             server_fp: Some(self.fingerprint()),
@@ -357,8 +506,10 @@ impl Service {
                 .unwrap_or_else(|| config.config_dir.join("downloads"));
             std::fs::create_dir_all(dl)?;
         }
+        let initial_name = load_device_name(&config.config_dir, &config.name);
         let shared = Arc::new(Shared {
             config,
+            device_name: Mutex::new(initial_name),
             identity,
             device_id,
             store,
@@ -367,6 +518,7 @@ impl Service {
             events,
             attach_map: Arc::new(Mutex::new(HashMap::new())),
             offers: Mutex::new(HashMap::new()),
+            controls: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
             next_transfer: AtomicU64::new(1),
             peers: Mutex::new(Vec::new()),
@@ -509,7 +661,7 @@ async fn handle_hello<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    if version != PROTOCOL_VERSION {
+    if version != PROTOCOL_V3 && version != PROTOCOL_VERSION {
         let _ = write_message(
             &mut stream,
             &Message::Done {
@@ -520,6 +672,7 @@ async fn handle_hello<S>(
         .await;
         return;
     }
+    let negotiated_ver = version.min(PROTOCOL_VERSION);
     let peer_ip = peer.map(|a| a.ip());
     // Pairing path.
     let is_pair_token = matches!(auth, Some(a) if a == *shared.pair_token.lock().unwrap());
@@ -585,7 +738,7 @@ async fn handle_hello<S>(
             &mut stream,
             &Message::Paired {
                 device_id: shared.device_id.clone(),
-                name: shared.config.name.clone(),
+                name: shared.current_name(),
                 auth: new_auth,
             },
         )
@@ -611,14 +764,27 @@ async fn handle_hello<S>(
         .await;
         return;
     };
+    let mut trust_dirty = false;
+    if let Ok(clean_peer_name) = sanitize_device_name(&name) {
+        if dev.name != clean_peer_name {
+            dev.name = clean_peer_name;
+            trust_dirty = true;
+        }
+    }
     if listen_port > 0 {
         if let Some(ip) = peer_ip {
-            dev.last_addr = Some(SocketAddr::new(ip, listen_port));
-            if let Err(e) = shared.store.upsert(dev.clone()) {
-                shared.emit(Event::Error(format!("trusted store failed: {e:#}")));
+            let addr_new = SocketAddr::new(ip, listen_port);
+            if dev.last_addr != Some(addr_new) {
+                dev.last_addr = Some(addr_new);
+                trust_dirty = true;
             }
-            shared.emit_trusted();
         }
+    }
+    if trust_dirty {
+        if let Err(e) = shared.store.upsert(dev.clone()) {
+            shared.emit(Event::Error(format!("trusted store failed: {e:#}")));
+        }
+        shared.emit_trusted();
     }
     // Busy gate.
     let is_busy = {
@@ -647,6 +813,7 @@ async fn handle_hello<S>(
         name,
         dev.device_id.clone(),
         dev.auto_accept,
+        negotiated_ver,
     )
     .await;
     let mut active = shared.active.lock().unwrap();
@@ -661,6 +828,7 @@ async fn session<S>(
     from_name: String,
     from_id: String,
     auto_accept: bool,
+    negotiated_ver: u16,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -724,22 +892,27 @@ async fn session<S>(
         .await;
         return;
     }
+    let files = entry_file_names(&entries);
     let token: [u8; 16] = rand_bytes();
     let (attach_tx, attach_rx) = mpsc::unbounded_channel::<ServerStream>();
     shared.attach_map.lock().unwrap().insert(token, attach_tx);
-    let progress: ProgressFn = {
-        let sh = shared.clone();
-        let target = from_name.clone();
-        Arc::new(move |bytes: u64| {
-            sh.emit(Event::Progress {
-                transfer_id,
-                direction: Direction::Incoming,
-                target: target.clone(),
-                bytes,
-                total: total_bytes,
-            });
-        })
-    };
+    let ctrl = Arc::new(TransferControl::new());
+    shared.controls.lock().unwrap().insert(transfer_id, ctrl.clone());
+    shared.emit(Event::TransferStarted {
+        transfer_id,
+        direction: Direction::Incoming,
+        target: from_name.clone(),
+        files: files.clone(),
+        total: total_bytes,
+    });
+    let progress = make_progress_coalescer(
+        shared.clone(),
+        transfer_id,
+        Direction::Incoming,
+        from_name.clone(),
+        total_bytes,
+    );
+    let transfer_key = compute_transfer_key(&from_id, block_size, &entries);
     let result = receive_data_phase(
         stream,
         &entries,
@@ -753,9 +926,13 @@ async fn session<S>(
             progress: Some(progress),
             on_accepted: shared.config.on_accepted.clone(),
             target: shared.config.receive_target.clone(),
+            protocol_version: negotiated_ver,
+            transfer_key: Some(transfer_key),
+            control: Some(ctrl),
         },
     )
     .await;
+    shared.controls.lock().unwrap().remove(&transfer_id);
     shared.attach_map.lock().unwrap().remove(&token);
     match result {
         Ok(_) => shared.emit(Event::Finished {
@@ -764,6 +941,7 @@ async fn session<S>(
             target: from_name,
             ok: true,
             message: String::new(),
+            files,
         }),
         Err(e) => shared.emit(Event::Finished {
             transfer_id,
@@ -771,6 +949,7 @@ async fn session<S>(
             target: from_name,
             ok: false,
             message: format!("{e:#}"),
+            files,
         }),
     }
 }
@@ -780,35 +959,25 @@ async fn session<S>(
 type Expanded = (Vec<Entry>, Vec<Option<Arc<dyn BlockSource>>>);
 
 fn expand_paths(paths: &[PathBuf]) -> Result<Expanded> {
-    let mut entries = Vec::new();
-    let mut sources: Vec<Option<Arc<dyn BlockSource>>> = Vec::new();
+    let mut collected: Vec<(String, bool, PathBuf)> = Vec::new();
+    let mut file_count = 0usize;
     fn walk(
         root: &Path,
         rel: String,
-        entries: &mut Vec<Entry>,
-        sources: &mut Vec<Option<Arc<dyn BlockSource>>>,
+        out: &mut Vec<(String, bool, PathBuf)>,
+        file_count: &mut usize,
     ) -> Result<()> {
         let ft = std::fs::symlink_metadata(root)?.file_type();
         if ft.is_symlink() {
             return Ok(());
         }
         if ft.is_file() {
-            let src = FileSource::open(root)?;
-            entries.push(Entry {
-                rel_path: rel,
-                is_dir: false,
-                size: src.len(),
-            });
-            sources.push(Some(Arc::new(src)));
+            *file_count += 1;
+            out.push((rel, false, root.to_path_buf()));
             return Ok(());
         }
         if ft.is_dir() {
-            entries.push(Entry {
-                rel_path: rel.clone(),
-                is_dir: true,
-                size: 0,
-            });
-            sources.push(None);
+            out.push((rel.clone(), true, root.to_path_buf()));
             let mut children: Vec<PathBuf> = Vec::new();
             for entry in std::fs::read_dir(root)? {
                 children.push(entry?.path());
@@ -819,7 +988,7 @@ fn expand_paths(paths: &[PathBuf]) -> Result<Expanded> {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                walk(&child, format!("{rel}/{name}"), entries, sources)?;
+                walk(&child, format!("{rel}/{name}"), out, file_count)?;
             }
         }
         Ok(())
@@ -833,7 +1002,37 @@ fn expand_paths(paths: &[PathBuf]) -> Result<Expanded> {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        walk(p, base, &mut entries, &mut sources)?;
+        walk(p, base, &mut collected, &mut file_count)?;
+    }
+
+    let use_lazy = file_count > LAZY_OPEN_THRESHOLD;
+    let mut entries = Vec::with_capacity(collected.len());
+    let mut sources: Vec<Option<Arc<dyn BlockSource>>> = Vec::with_capacity(collected.len());
+    for (rel, is_dir, path) in collected {
+        if is_dir {
+            entries.push(Entry {
+                rel_path: rel,
+                is_dir: true,
+                size: 0,
+            });
+            sources.push(None);
+        } else if use_lazy {
+            let src = LazyFileSource::open(&path)?;
+            entries.push(Entry {
+                rel_path: rel,
+                is_dir: false,
+                size: src.len(),
+            });
+            sources.push(Some(Arc::new(src)));
+        } else {
+            let src = FileSource::open(&path)?;
+            entries.push(Entry {
+                rel_path: rel,
+                is_dir: false,
+                size: src.len(),
+            });
+            sources.push(Some(Arc::new(src)));
+        }
     }
     Ok((entries, sources))
 }
@@ -857,15 +1056,86 @@ async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
         Ok((entries, sources)) => outbound_entries(shared, target_id, entries, sources).await,
         Err(e) => {
             let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+            let files: Vec<String> = paths
+                .iter()
+                .take(MAX_EVENT_FILES)
+                .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                .collect();
             shared.emit(Event::Finished {
                 transfer_id,
                 direction: Direction::Outgoing,
                 target: target_id,
                 ok: false,
                 message: format!("expand failed: {e:#}"),
+                files,
             });
         }
     }
+}
+
+/// Coalesce high-frequency progress callbacks to ~30 Hz (33 ms interval) while
+/// always emitting the first update and completion (>= total) immediately.
+fn make_progress_coalescer(
+    shared: Arc<Shared>,
+    transfer_id: u64,
+    direction: Direction,
+    target: String,
+    total: u64,
+) -> ProgressFn {
+    let origin = std::time::Instant::now();
+    let last_emit_ms = AtomicU64::new(0);
+    Arc::new(move |bytes: u64| {
+        let now_ms = origin.elapsed().as_millis() as u64;
+        let prev = last_emit_ms.load(Ordering::Relaxed);
+        let is_edge = prev == 0 || bytes >= total;
+        if !is_edge && now_ms.saturating_sub(prev) < 33 {
+            return;
+        }
+        if !is_edge
+            && last_emit_ms
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        if is_edge {
+            last_emit_ms.store(now_ms.max(1), Ordering::Relaxed);
+        }
+        shared.emit(Event::Progress {
+            transfer_id,
+            direction,
+            target: target.clone(),
+            bytes,
+            total,
+        });
+    })
+}
+
+/// Race TCP connect across up to 4 candidate addresses (e.g. USB/2.5GbE/Wi-Fi)
+/// and return the fastest reachable endpoint.
+async fn select_fastest_addr(candidates: &[SocketAddr]) -> Option<SocketAddr> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for &addr in candidates.iter().take(4) {
+        set.spawn(async move {
+            match tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(addr)).await {
+                Ok(Ok(_)) => Some(addr),
+                _ => None,
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            set.abort_all();
+            return Some(winner);
+        }
+    }
+    Some(candidates[0])
 }
 
 async fn outbound_entries(
@@ -875,52 +1145,76 @@ async fn outbound_entries(
     sources: Vec<Option<Arc<dyn BlockSource>>>,
 ) {
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+    let files = entry_file_names(&entries);
+    let trusted = shared.store.find_by_id(&target_id);
+    let target_label = trusted
+        .as_ref()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| target_id.clone());
     let finish = |ok: bool, message: String| Event::Finished {
         transfer_id,
         direction: Direction::Outgoing,
-        target: target_id.clone(),
+        target: target_label.clone(),
         ok,
         message,
+        files: files.clone(),
     };
-    let trusted = shared.store.find_by_id(&target_id);
     let Some(trusted) = trusted else {
         shared.emit(finish(false, "unknown target".into()));
         return;
     };
-    let addr = trusted.last_addr.or_else(|| {
-        shared
-            .peers
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|p| p.device_id == target_id)
-            .map(|p| p.addr)
-    });
-    let Some(addr) = addr else {
+    // Build deduplicated candidate list: live mDNS addresses first (multi-interface
+    // happy-eyeballs prefers USB/2.5GbE when reachable), fallback to trusted.last_addr.
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    if let Some(peer) = shared
+        .peers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|p| p.device_id == target_id)
+    {
+        for &a in &peer.addrs {
+            if !candidates.contains(&a) {
+                candidates.push(a);
+            }
+        }
+        if !candidates.contains(&peer.addr) {
+            candidates.push(peer.addr);
+        }
+    }
+    if let Some(last) = trusted.last_addr {
+        if !candidates.contains(&last) {
+            candidates.push(last);
+        }
+    }
+    let Some(addr) = select_fastest_addr(&candidates).await else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
     };
     let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
     let hello = HelloParams {
-        name: shared.config.name.clone(),
+        name: shared.current_name(),
         device_id: shared.device_id.clone(),
         auth: Some(trusted.auth),
         server_fp: Some(shared.identity.fingerprint()),
         listen_port: shared.addr.port(),
     };
-    let progress: ProgressFn = {
-        let sh = shared.clone();
-        let target = target_id.clone();
-        Arc::new(move |bytes: u64| {
-            sh.emit(Event::Progress {
-                transfer_id,
-                direction: Direction::Outgoing,
-                target: target.clone(),
-                bytes,
-                total,
-            });
-        })
-    };
+    let ctrl = Arc::new(TransferControl::new());
+    shared.controls.lock().unwrap().insert(transfer_id, ctrl.clone());
+    shared.emit(Event::TransferStarted {
+        transfer_id,
+        direction: Direction::Outgoing,
+        target: target_label.clone(),
+        files: files.clone(),
+        total,
+    });
+    let progress = make_progress_coalescer(
+        shared.clone(),
+        transfer_id,
+        Direction::Outgoing,
+        target_label.clone(),
+        total,
+    );
     let result = connect_and_send(
         addr,
         trusted.server_fp,
@@ -931,9 +1225,12 @@ async fn outbound_entries(
             progress: Some(progress),
             streams: shared.config.streams.max(1),
             block_size: DEFAULT_BLOCK_SIZE,
+            control: Some(ctrl),
+            ..Default::default()
         },
     )
     .await;
+    shared.controls.lock().unwrap().remove(&transfer_id);
     match result {
         Ok(SendOutcome::Sent { .. }) => shared.emit(finish(true, String::new())),
         Ok(SendOutcome::Rejected) => shared.emit(finish(false, "declined".into())),
@@ -944,39 +1241,9 @@ async fn outbound_entries(
 // ---------------- mDNS (thin) ----------------
 
 fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_sd::ServiceDaemon)> {
-    use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+    use mdns_sd::{ServiceDaemon, ServiceEvent};
     let daemon = ServiceDaemon::new().context("mdns daemon")?;
-    let advertise = shared
-        .config
-        .advertise_ip
-        .filter(|_| !shared.addr.ip().is_unspecified())
-        .unwrap_or_else(|| {
-            if shared.addr.ip().is_unspecified() {
-                IpAddr::from([127, 0, 0, 1])
-            } else {
-                shared.addr.ip()
-            }
-        });
-    let instance = shared.device_id[..8.min(shared.device_id.len())].to_string();
-    // Hostname labels must stay <64 chars; the full 64-char hex device_id would panic mdns-sd.
-    let hostname = format!("{instance}.local.");
-    let props: [(&str, &str); 4] = [
-        ("id", &shared.device_id),
-        ("n", &shared.config.name),
-        ("fp", &hex::encode(shared.identity.fingerprint())),
-        ("ver", "3"),
-    ];
-    let info = ServiceInfo::new(
-        "_aerodrop._tcp.local.",
-        &instance,
-        &hostname,
-        advertise,
-        shared.addr.port(),
-        &props[..],
-    )
-    .context("mdns service info")?
-    .enable_addr_auto();
-    daemon.register(info).context("mdns register")?;
+    shared.register_mdns_service(&daemon)?;
     let receiver = daemon.browse(MDNS_TYPE).context("mdns browse")?;
     let daemon2 = daemon.clone();
     let task = tokio::spawn(async move {
@@ -1004,18 +1271,41 @@ fn mdns_task(shared: Arc<Shared>) -> Result<(tokio::task::JoinHandle<()>, mdns_s
                     .get_property_val_str("fp")
                     .and_then(|h| hex::decode(h).ok())
                     .and_then(|v| v.try_into().ok());
-                let ip = info
+                let mut addrs: Vec<SocketAddr> = info
                     .get_addresses()
                     .iter()
-                    .find(|a| a.is_ipv4())
-                    .or_else(|| info.get_addresses().iter().next())
-                    .copied();
-                let Some(ip) = ip else { continue };
-                let is_trusted = shared.store.find_by_id(&id).is_some();
+                    .filter(|a| !a.is_loopback())
+                    .map(|ip| SocketAddr::new(*ip, info.get_port()))
+                    .collect();
+                // Sort IPv4 before IPv6 for reliable LAN/USB-tether racing.
+                addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+                let Some(primary) = addrs
+                    .first()
+                    .copied()
+                    .or_else(|| info.get_addresses().iter().next().map(|ip| SocketAddr::new(*ip, info.get_port())))
+                else {
+                    continue;
+                };
+                if addrs.is_empty() {
+                    addrs.push(primary);
+                }
+                let trusted_dev = shared.store.find_by_id(&id);
+                let is_trusted = trusted_dev.is_some();
+                if let Some(mut dev) = trusted_dev {
+                    if let Ok(clean) = sanitize_device_name(&name) {
+                        if dev.name != clean {
+                            dev.name = clean;
+                            if shared.store.upsert(dev).is_ok() {
+                                shared.emit_trusted();
+                            }
+                        }
+                    }
+                }
                 let peer = PeerInfo {
                     device_id: id,
                     name,
-                    addr: SocketAddr::new(ip, info.get_port()),
+                    addr: primary,
+                    addrs,
                     server_fp: fp,
                     trusted: is_trusted,
                 };
@@ -1387,6 +1677,7 @@ mod tests {
                     progress: None,
                     streams: 1,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await
@@ -1428,6 +1719,11 @@ mod tests {
             Message::Accept {
                 accept: true,
                 token,
+            }
+            | Message::AcceptV4 {
+                accept: true,
+                token,
+                ..
             } => token,
             other => panic!("expected accept, got {other:?}"),
         };
@@ -1537,6 +1833,7 @@ mod tests {
                     progress: None,
                     streams: 4,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await
@@ -1579,6 +1876,7 @@ mod tests {
                     progress: None,
                     streams: 4,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await
@@ -1602,6 +1900,7 @@ mod tests {
                     progress: None,
                     streams: 1,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await
@@ -1621,6 +1920,7 @@ mod tests {
                     progress: None,
                     streams: 1,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1781,6 +2081,7 @@ mod tests {
                     progress: None,
                     streams: 2,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await
@@ -1828,6 +2129,7 @@ mod tests {
                     progress: None,
                     streams: 1,
                     block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
                 },
             )
             .await
@@ -1924,5 +2226,489 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_inline_small_file_and_v3_compat() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let (_td, hello, _) = paired_client(&a, "RawClient").await;
+            let qr = a.handle.pairing_qr();
+
+            // v4 inline fast-path (<= 2 MiB, compressible text -> TAG_DATA_LZ4 inline)
+            let text_payload = "aerodrop-hyper-drop-inline-json-payload,".repeat(8000);
+            let entries = vec![Entry {
+                rel_path: "inline.json".into(),
+                is_dir: false,
+                size: text_payload.len() as u64,
+            }];
+            let sources: Vec<Option<Arc<dyn BlockSource>>> =
+                vec![Some(Arc::new(crate::io::MemorySource::with_pattern(0)))];
+            let _ = sources;
+            let src_file = a.dir.path().join("src_inline.json");
+            fs::write(&src_file, text_payload.as_bytes()).unwrap();
+            let src: Vec<Option<Arc<dyn BlockSource>>> =
+                vec![Some(Arc::new(FileSource::open(&src_file).unwrap()))];
+            let res = connect_and_send(
+                qr.addr,
+                qr.fp,
+                &hello,
+                entries,
+                src,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 8,
+                    block_size: DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(res, SendOutcome::Sent { .. }));
+            let (ok, msg) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(a.downloads().join("inline.json")).unwrap(),
+                text_payload.as_bytes()
+            );
+
+            // v3 backward-compatibility: force_v3 sender talks to v4 receiver cleanly
+            let v3_payload = patterned(1_500_000, 77);
+            let v3_src = a.dir.path().join("src_v3.bin");
+            fs::write(&v3_src, &v3_payload).unwrap();
+            let v3_res = connect_and_send(
+                qr.addr,
+                qr.fp,
+                &hello,
+                vec![Entry {
+                    rel_path: "compat_v3.bin".into(),
+                    is_dir: false,
+                    size: v3_payload.len() as u64,
+                }],
+                vec![Some(Arc::new(FileSource::open(&v3_src).unwrap()))],
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 4,
+                    block_size: DEFAULT_BLOCK_SIZE,
+                    disable_compression: false,
+                    force_v3: true,
+                    control: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(v3_res, SendOutcome::Sent { .. }));
+            let (ok, msg) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(a.downloads().join("compat_v3.bin")).unwrap(),
+                v3_payload
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_lz4_striped_large_compressible() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let payload = "SELECT * FROM aerodrop_blocks WHERE verified = true;\n"
+                .repeat(100_000)
+                .into_bytes();
+            let src = b.dir.path().join("dump.sql");
+            fs::write(&src, &payload).unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            let (ok_in, msg_in) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok_in, "{msg_in}");
+            assert_eq!(fs::read(a.downloads().join("dump.sql")).unwrap(), payload);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_resumable_transfer_skips_verified_blocks() {
+        use crate::protocol::{bitset_has, write_data_block};
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let (_td, hello, _) = paired_client(&a, "Resumer").await;
+            let qr = a.handle.pairing_qr();
+            let block_size = DEFAULT_BLOCK_SIZE;
+            let payload = patterned(3 * block_size as usize + 12_345, 19);
+            let entries = vec![Entry {
+                rel_path: "big_resume.bin".into(),
+                is_dir: false,
+                size: payload.len() as u64,
+            }];
+
+            // Attempt 1: send blocks 0 and 1, then abruptly drop control (simulate Wi-Fi drop).
+            {
+                let mut control = tls_client(qr.addr, qr.fp).await.unwrap();
+                write_message(&mut control, &hello.message(hello.auth))
+                    .await
+                    .unwrap();
+                write_message(
+                    &mut control,
+                    &Message::Offer {
+                        entries: entries.clone(),
+                        block_size,
+                    },
+                )
+                .await
+                .unwrap();
+                let token = match read_message(&mut control).await.unwrap() {
+                    Message::AcceptV4 {
+                        accept: true,
+                        token,
+                        have_blocks,
+                    } => {
+                        assert!(have_blocks.is_empty());
+                        token
+                    }
+                    other => panic!("expected AcceptV4, got {other:?}"),
+                };
+                let mut data = tls_client(qr.addr, qr.fp).await.unwrap();
+                write_message(&mut data, &Message::Attach { token })
+                    .await
+                    .unwrap();
+                write_data_block(&mut data, 0, &payload[..block_size as usize])
+                    .await
+                    .unwrap();
+                write_data_block(
+                    &mut data,
+                    1,
+                    &payload[block_size as usize..2 * block_size as usize],
+                )
+                .await
+                .unwrap();
+                data.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(data);
+                drop(control);
+            }
+            let (ok, _) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(!ok, "interrupted transfer must report failure");
+
+            // Attempt 2: connect again — receiver advertises blocks 0 & 1 already verified!
+            let src_path = a.dir.path().join("src_resume.bin");
+            fs::write(&src_path, &payload).unwrap();
+            let mut control = tls_client(qr.addr, qr.fp).await.unwrap();
+            write_message(&mut control, &hello.message(hello.auth))
+                .await
+                .unwrap();
+            write_message(
+                &mut control,
+                &Message::Offer {
+                    entries: entries.clone(),
+                    block_size,
+                },
+            )
+            .await
+            .unwrap();
+            let (_token, have_blocks) = match read_message(&mut control).await.unwrap() {
+                Message::AcceptV4 {
+                    accept: true,
+                    token,
+                    have_blocks,
+                } => (token, have_blocks),
+                other => panic!("expected AcceptV4, got {other:?}"),
+            };
+            assert!(bitset_has(&have_blocks, 0), "block 0 should be resumed");
+            assert!(bitset_has(&have_blocks, 1), "block 1 should be resumed");
+            assert!(!bitset_has(&have_blocks, 2), "block 2 not yet sent");
+            assert!(!bitset_has(&have_blocks, 3), "block 3 not yet sent");
+
+            // Send ONLY remaining blocks 2 & 3 inline on control, then Complete with all 4 hashes.
+            write_data_block(
+                &mut control,
+                2,
+                &payload[2 * block_size as usize..3 * block_size as usize],
+            )
+            .await
+            .unwrap();
+            write_data_block(&mut control, 3, &payload[3 * block_size as usize..])
+                .await
+                .unwrap();
+            let layout = crate::protocol::BlockLayout::new(entries, block_size).unwrap();
+            let mut block_hashes = Vec::new();
+            for i in 0..layout.total_blocks() {
+                let (_, off, len) = layout.block_location(i).unwrap();
+                block_hashes
+                    .push(*blake3::hash(&payload[off as usize..(off + len as u64) as usize]).as_bytes());
+            }
+            write_message(&mut control, &Message::Complete { block_hashes })
+                .await
+                .unwrap();
+            match read_message(&mut control).await.unwrap() {
+                Message::Done { ok: true, .. } => {}
+                other => panic!("expected Done ok, got {other:?}"),
+            }
+            let (ok2, msg2) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok2, "{msg2}");
+            assert_eq!(
+                fs::read(a.downloads().join("big_resume.bin")).unwrap(),
+                payload
+            );
+            // Staging directory should be cleaned up after commit.
+            assert!(!a.downloads().join(".aerodrop-resume").exists());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_rolling_fd_window_150_files() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let batch_dir = b.dir.path().join("many_files");
+            fs::create_dir_all(&batch_dir).unwrap();
+            for i in 0..150usize {
+                fs::write(
+                    batch_dir.join(format!("f_{i:03}.txt")),
+                    format!("hello aerodrop hyper-drop file #{i}\n").repeat(20),
+                )
+                .unwrap();
+            }
+            b.handle.send_files(a.handle.device_id(), vec![batch_dir]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            let (ok_in, msg_in) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok_in, "{msg_in}");
+            for i in 0..150usize {
+                let p = a.downloads().join("many_files").join(format!("f_{i:03}.txt"));
+                assert_eq!(
+                    fs::read_to_string(&p).unwrap(),
+                    format!("hello aerodrop hyper-drop file #{i}\n").repeat(20)
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_resume_and_cancel_transfer() {
+        use crate::transfer::TransferControl;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let (_td, hello, _) = paired_client(&a, "Controller").await;
+            let qr = a.handle.pairing_qr();
+
+            // 1. Pause/resume via TransferControl directly on sender.
+            let ctrl = Arc::new(TransferControl::new());
+            ctrl.set_paused(true);
+            let n = 4 * 1024 * 1024u64;
+            let entries = vec![Entry {
+                rel_path: "paused_ok.bin".into(),
+                is_dir: false,
+                size: n,
+            }];
+            let ctrl_s = ctrl.clone();
+            let send_task = tokio::spawn(async move {
+                connect_and_send(
+                    qr.addr,
+                    qr.fp,
+                    &hello,
+                    entries,
+                    vec![Some(Arc::new(MemorySource::with_incompressible(n)))],
+                    crate::transfer::SendOpts {
+                        progress: None,
+                        streams: 2,
+                        block_size: DEFAULT_BLOCK_SIZE,
+                        control: Some(ctrl_s),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!send_task.is_finished(), "paused transfer must stay blocked");
+            ctrl.set_paused(false);
+            let res = send_task.await.unwrap().unwrap();
+            assert!(matches!(res, SendOutcome::Sent { bytes } if bytes == n));
+            let (ok, msg) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok, "{msg}");
+            assert!(a.downloads().join("paused_ok.bin").exists());
+
+            // 2. End-to-end pause, resume, and cancel via receiver ServiceHandle.
+            let cancel_ctrl = Arc::new(TransferControl::new());
+            cancel_ctrl.set_paused(true);
+            let (_, mut hello2, _) = paired_client(&a, "Canceller").await;
+            hello2.listen_port = 47820;
+            let c2 = cancel_ctrl.clone();
+            let cancel_task = tokio::spawn(async move {
+                connect_and_send(
+                    qr.addr,
+                    qr.fp,
+                    &hello2,
+                    vec![Entry {
+                        rel_path: "cancelled.bin".into(),
+                        is_dir: false,
+                        size: 3 * 1024 * 1024,
+                    }],
+                    vec![Some(Arc::new(MemorySource::with_incompressible(3 * 1024 * 1024)))],
+                    crate::transfer::SendOpts {
+                        progress: None,
+                        streams: 2,
+                        block_size: DEFAULT_BLOCK_SIZE,
+                        control: Some(c2),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            let tid = loop {
+                match a.rx.recv().await.expect("event channel open") {
+                    Event::TransferStarted {
+                        transfer_id,
+                        direction: Direction::Incoming,
+                        ..
+                    } => break transfer_id,
+                    _ => {}
+                }
+            };
+            assert!(a.handle.set_transfer_paused(tid, true));
+            loop {
+                match a.rx.recv().await.expect("event channel open") {
+                    Event::Paused {
+                        transfer_id,
+                        paused: true,
+                    } if transfer_id == tid => break,
+                    _ => {}
+                }
+            }
+            assert!(a.handle.set_transfer_paused(tid, false));
+            loop {
+                match a.rx.recv().await.expect("event channel open") {
+                    Event::Paused {
+                        transfer_id,
+                        paused: false,
+                    } if transfer_id == tid => break,
+                    _ => {}
+                }
+            }
+            assert!(a.handle.cancel_transfer(tid));
+            let (ok_c, msg_c) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(!ok_c && msg_c.contains("cancelled"), "expected cancelled finish, got ok={ok_c} msg={msg_c}");
+            cancel_ctrl.set_paused(false);
+            assert!(cancel_task.await.unwrap().is_err(), "sender must fail after receiver cancel");
+            assert!(!a.downloads().join("cancelled.bin").exists());
+            assert!(walk_parts(&a.downloads()).is_empty(), "no .part left after cancel");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_event_carries_transferred_filenames() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let p1 = b.dir.path().join("vacation_4k.mov");
+            let p2 = b.dir.path().join("notes.md");
+            fs::write(&p1, b"video-data").unwrap();
+            fs::write(&p2, b"markdown-notes").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![p1, p2]);
+
+            let mut out_started_files = None;
+            let mut out_finished_files = None;
+            while let Some(ev) = b.rx.recv().await {
+                match ev {
+                    Event::TransferStarted {
+                        direction: Direction::Outgoing,
+                        files,
+                        ..
+                    } => out_started_files = Some(files),
+                    Event::Finished {
+                        direction: Direction::Outgoing,
+                        ok,
+                        files,
+                        message,
+                        ..
+                    } => {
+                        assert!(ok, "{message}");
+                        out_finished_files = Some(files);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                out_started_files.unwrap(),
+                vec!["vacation_4k.mov".to_string(), "notes.md".to_string()]
+            );
+            assert_eq!(
+                out_finished_files.unwrap(),
+                vec!["vacation_4k.mov".to_string(), "notes.md".to_string()]
+            );
+
+            let mut in_finished_files = None;
+            while let Some(ev) = a.rx.recv().await {
+                if let Event::Finished {
+                    direction: Direction::Incoming,
+                    ok,
+                    files,
+                    message,
+                    ..
+                } = ev
+                {
+                    assert!(ok, "{message}");
+                    in_finished_files = Some(files);
+                    break;
+                }
+            }
+            assert_eq!(
+                in_finished_files.unwrap(),
+                vec!["vacation_4k.mov".to_string(), "notes.md".to_string()]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_device_persists_and_updates_qr() {
+        let dir = tempfile::tempdir().unwrap();
+        let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+        let mut cfg = ServiceConfig::new("OldName", dir.path().to_path_buf());
+        cfg.bind = IpAddr::from([127, 0, 0, 1]);
+        cfg.enable_mdns = false;
+        let h = Service::start(cfg, etx).await.unwrap();
+        assert_eq!(h.device_name(), "OldName");
+        assert!(h.set_device_name("   ".into()).is_err());
+        assert!(h.set_device_name("a".repeat(60)).is_err());
+        let saved = h.set_device_name("  Studio Rig  ".into()).unwrap();
+        assert_eq!(saved, "Studio Rig");
+        assert_eq!(h.device_name(), "Studio Rig");
+        assert_eq!(h.pairing_qr().name, "Studio Rig");
+
+        let mut saw_qr = false;
+        while let Ok(ev) = erx.try_recv() {
+            if let Event::PairingQr(qr) = ev {
+                if qr.name == "Studio Rig" {
+                    saw_qr = true;
+                }
+            }
+        }
+        assert!(saw_qr, "rename must emit updated PairingQr");
+        h.shutdown();
+
+        // Reloading service from the same config_dir keeps the custom name.
+        let (etx2, _erx2) = mpsc::unbounded_channel::<Event>();
+        let mut cfg2 = ServiceConfig::new("FallbackOSName", dir.path().to_path_buf());
+        cfg2.bind = IpAddr::from([127, 0, 0, 1]);
+        cfg2.enable_mdns = false;
+        let h2 = Service::start(cfg2, etx2).await.unwrap();
+        assert_eq!(h2.device_name(), "Studio Rig");
+        assert_eq!(h2.pairing_qr().name, "Studio Rig");
+        h2.shutdown();
     }
 }

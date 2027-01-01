@@ -6,7 +6,13 @@ pub const MAX_CONTROL: u32 = 64 * 1024 * 1024;
 pub const MAX_BLOCK: u32 = 16 * 1024 * 1024;
 pub const TAG_CONTROL: u8 = 0x01;
 pub const TAG_DATA: u8 = 0x02;
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const TAG_DATA_LZ4: u8 = 0x03;
+pub const DATA_HEADER_LEN: usize = 9;
+pub const PROTOCOL_V3: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
+/// Transfers with <= 2 MiB remaining fly inline over the control stream in v4
+/// (zero extra TCP/TLS sockets).
+pub const INLINE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
@@ -48,6 +54,31 @@ pub enum Message {
         ok: bool,
         message: Option<String>,
     },
+    /// Protocol v4 additive Accept carrying a bitmask of already-verified
+    /// blocks for resumable transfers (discriminant 7; v3 peers never receive this).
+    AcceptV4 {
+        accept: bool,
+        token: [u8; 16],
+        have_blocks: Vec<u8>,
+    },
+}
+
+/// Check if bit `idx` is set in a packed resume bitmask.
+#[inline]
+pub fn bitset_has(mask: &[u8], idx: u32) -> bool {
+    let byte = (idx / 8) as usize;
+    let bit = idx % 8;
+    mask.get(byte).is_some_and(|b| (b & (1u8 << bit)) != 0)
+}
+
+/// Set bit `idx` in a packed resume bitmask, growing as needed.
+#[inline]
+pub fn bitset_set(mask: &mut Vec<u8>, idx: u32) {
+    let byte = (idx / 8) as usize;
+    if mask.len() <= byte {
+        mask.resize(byte + 1, 0);
+    }
+    mask[byte] |= 1u8 << (idx % 8);
 }
 
 /// Maps a global block index to (file_index, offset, len) given the offer.
@@ -103,15 +134,10 @@ impl BlockLayout {
         if block_idx >= self.total_blocks {
             return None;
         }
-        // linear scan: entry lists are small; first_block_idx is non-decreasing
-        let mut file_index = 0;
-        for (i, &first) in self.first_block_idx.iter().enumerate() {
-            if first <= block_idx {
-                file_index = i;
-            } else {
-                break;
-            }
-        }
+        let file_index = self
+            .first_block_idx
+            .partition_point(|&first| first <= block_idx)
+            .saturating_sub(1);
         let e = &self.entries[file_index];
         let local = (block_idx - self.first_block_idx[file_index]) as u64;
         let offset = local * self.block_size as u64;
@@ -151,6 +177,21 @@ pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<Message> {
     Ok(postcard::from_bytes(&buf)?)
 }
 
+/// Write the 9-byte data frame header with explicit tag (`TAG_DATA` or
+/// `TAG_DATA_LZ4`) into `dst[..9]` so header + payload send in a single `write_all`.
+#[inline]
+pub fn write_data_header_with_tag(dst: &mut [u8], tag: u8, block_idx: u32, payload_len: u32) {
+    dst[0] = tag;
+    dst[1..5].copy_from_slice(&block_idx.to_be_bytes());
+    dst[5..9].copy_from_slice(&payload_len.to_be_bytes());
+}
+
+/// Write the 9-byte uncompressed data frame header into `dst[..9]`.
+#[inline]
+pub fn write_data_header_into(dst: &mut [u8], block_idx: u32, payload_len: u32) {
+    write_data_header_with_tag(dst, TAG_DATA, block_idx, payload_len);
+}
+
 /// Data frame: tag 0x02 + 8-byte header {block_idx:u32, len:u32} BE + payload.
 pub async fn write_data_block<W: AsyncWrite + Unpin>(
     w: &mut W,
@@ -160,10 +201,8 @@ pub async fn write_data_block<W: AsyncWrite + Unpin>(
     if payload.len() > MAX_BLOCK as usize {
         bail!("data block too large");
     }
-    let mut hdr = [0u8; 9];
-    hdr[0] = TAG_DATA;
-    hdr[1..5].copy_from_slice(&block_idx.to_be_bytes());
-    hdr[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    let mut hdr = [0u8; DATA_HEADER_LEN];
+    write_data_header_into(&mut hdr, block_idx, payload.len() as u32);
     w.write_all(&hdr).await?;
     w.write_all(payload).await?;
     Ok(())
@@ -291,5 +330,55 @@ mod tests {
         a.write_all(&[TAG_CONTROL, 0, 0]).await.unwrap();
         drop(a);
         assert!(read_message(&mut b).await.is_err());
+    }
+
+    #[test]
+    fn layout_binary_search_10k_entries() {
+        let mut entries = Vec::with_capacity(10_000);
+        for i in 0..10_000u64 {
+            if i % 10 == 0 {
+                entries.push(dir());
+            } else if i % 7 == 0 {
+                entries.push(entry(0));
+            } else {
+                entries.push(entry(1024));
+            }
+        }
+        let l = BlockLayout::new(entries, 1024).unwrap();
+        assert_eq!(l.block_location(0), Some((1, 0, 1024)));
+        let last = l.total_blocks() - 1;
+        assert_eq!(l.block_location(last), Some((9_999, 0, 1024)));
+        assert_eq!(l.block_location(l.total_blocks()), None);
+    }
+
+    #[tokio::test]
+    async fn accept_v4_and_bitset_roundtrip() {
+        let mut mask = Vec::new();
+        bitset_set(&mut mask, 0);
+        bitset_set(&mut mask, 7);
+        bitset_set(&mut mask, 13);
+        assert!(bitset_has(&mask, 0));
+        assert!(bitset_has(&mask, 7));
+        assert!(bitset_has(&mask, 13));
+        assert!(!bitset_has(&mask, 1));
+        assert!(!bitset_has(&mask, 100));
+
+        let (mut a, mut b) = duplex(1024);
+        let msg = Message::AcceptV4 {
+            accept: true,
+            token: [9u8; 16],
+            have_blocks: mask,
+        };
+        let m2 = msg.clone();
+        let h = tokio::spawn(async move { write_message(&mut a, &m2).await.unwrap() });
+        let got = read_message(&mut b).await.unwrap();
+        h.await.unwrap();
+        assert_eq!(got, msg);
+
+        let mut hdr = [0u8; DATA_HEADER_LEN];
+        write_data_header_with_tag(&mut hdr, TAG_DATA_LZ4, 42, 1234);
+        assert_eq!(hdr[0], TAG_DATA_LZ4);
+        assert_eq!(u32::from_be_bytes(hdr[1..5].try_into().unwrap()), 42);
+        assert_eq!(u32::from_be_bytes(hdr[5..9].try_into().unwrap()), 1234);
     }
 }

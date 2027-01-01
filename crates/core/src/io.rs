@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub trait BlockSource: Send + Sync {
@@ -22,6 +23,16 @@ pub struct FileSource {
 
 impl FileSource {
     pub fn open(path: &std::path::Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+                .open(path)?
+        };
+        #[cfg(not(windows))]
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         Ok(Self { file, len })
@@ -65,6 +76,15 @@ impl FileSink {
         file.set_len(size)?;
         Ok(Self { file })
     }
+
+    /// Open an existing partial file without truncating (used by resumable transfers).
+    pub fn open_existing(path: &std::path::Path) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self { file })
+    }
 }
 
 impl BlockSink for FileSink {
@@ -90,6 +110,32 @@ impl BlockSink for FileSink {
     }
 }
 
+/// Lazy `BlockSource` that holds NO persistent OS file descriptor. Used for
+/// large multi-file batches (>64 files) to stay far below `RLIMIT_NOFILE`.
+pub struct LazyFileSource {
+    path: PathBuf,
+    len: u64,
+}
+
+impl LazyFileSource {
+    pub fn open(path: &std::path::Path) -> io::Result<Self> {
+        let len = std::fs::metadata(path)?.len();
+        Ok(Self {
+            path: path.to_path_buf(),
+            len,
+        })
+    }
+}
+
+impl BlockSource for LazyFileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        FileSource::open(&self.path)?.read_at(offset, buf)
+    }
+}
+
 /// Serves `len` bytes cycling through a shared 4 MiB zero buffer (no big alloc).
 pub struct MemorySource {
     len: u64,
@@ -107,6 +153,22 @@ impl MemorySource {
         let mut b = vec![0u8; 4 * 1024 * 1024];
         for (i, x) in b.iter_mut().enumerate() {
             *x = (i % 251) as u8;
+        }
+        Self {
+            len,
+            buf: Arc::new(b),
+        }
+    }
+    /// Pseudo-random high-entropy payload representing media/encrypted files
+    /// so benchmarks measure raw transport speed without LZ4 distortion.
+    pub fn with_incompressible(len: u64) -> Self {
+        let mut b = vec![0u8; 4 * 1024 * 1024];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for chunk in b.chunks_exact_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            chunk.copy_from_slice(&s.to_le_bytes());
         }
         Self {
             len,

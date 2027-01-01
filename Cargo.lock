@@ -118,6 +118,8 @@ dependencies = [
  "image",
  "qrcode",
  "rfd",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

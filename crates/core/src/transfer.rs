@@ -1,28 +1,110 @@
 use crate::io::{BlockSink, BlockSource, NullSink};
+use crate::lz4;
 use crate::protocol::{
-    read_message, write_data_block, write_message, BlockLayout, Entry, Message, PROTOCOL_VERSION,
-    TAG_DATA,
+    bitset_has, bitset_set, read_message, write_data_header_with_tag, write_message, BlockLayout,
+    Entry, Message, DATA_HEADER_LEN, INLINE_MAX_BYTES, MAX_BLOCK, MAX_CONTROL, PROTOCOL_V3,
+    PROTOCOL_VERSION, TAG_CONTROL, TAG_DATA, TAG_DATA_LZ4,
 };
 use anyhow::{bail, Result};
 use ring::rand::SecureRandom as _;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinSet;
 
 pub const BLOCK_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_BLOCK_SIZE: u32 = 1024 * 1024;
 /// Default parallel data streams. On shared 5 GHz Wi-Fi each stream caps at
 /// ~5–9 MB/s, so aggregate scales with K: measured PC→phone K=4 23 MB/s →
-/// K=24 60–65 MB/s, phone→PC K=4 32 MB/s → K=24 58 MB/s (plateau 16–24,
-/// K=32 no further gain).
+/// K=24 60–65 MB/s, phone→PC K=4 32 MB/s → K=24 58 MB/s.
 pub const DEFAULT_STREAMS: usize = 24;
+/// Above this file count, receiver opens files lazily and closes each sink fd
+/// as soon as its last block finishes writing (keeps open fds far below OS limits).
+pub const LAZY_OPEN_THRESHOLD: usize = 64;
+
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
 pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
+
+/// Cooperative pause/resume and immediate cancellation handle for an active transfer.
+#[derive(Default)]
+pub struct TransferControl {
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl TransferControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if !paused {
+            self.notify.notify_waiters();
+        }
+    }
+
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Blocks while paused; returns `Err("cancelled")` immediately if cancelled.
+    pub async fn wait_if_paused(&self) -> Result<()> {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                bail!("cancelled");
+            }
+            if !self.is_paused() {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
+
+    /// Resolves as soon as `cancel()` is called.
+    pub async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn check_control(ctrl: &Option<Arc<TransferControl>>) -> Result<()> {
+    if let Some(c) = ctrl {
+        c.wait_if_paused().await?;
+    }
+    Ok(())
+}
+
+async fn wait_ctrl_cancel(ctrl: &Option<Arc<TransferControl>>) {
+    match ctrl {
+        Some(c) => c.wait_cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
 
 #[derive(Debug)]
 pub enum SendOutcome {
@@ -50,8 +132,11 @@ impl HelloParams {
         }
     }
     pub(crate) fn message(&self, auth: Option<[u8; 32]>) -> Message {
+        self.message_with_version(auth, PROTOCOL_VERSION)
+    }
+    pub(crate) fn message_with_version(&self, auth: Option<[u8; 32]>, version: u16) -> Message {
         Message::Hello {
-            version: PROTOCOL_VERSION,
+            version,
             name: self.name.clone(),
             device_id: self.device_id.clone(),
             auth,
@@ -76,13 +161,11 @@ pub(crate) fn rand_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-// ---------------- sender ----------------
+// ---------------- TCP / TLS helpers ----------------
 
 pub(crate) const SOCKET_BUFFER_BYTES: usize = 4 << 20;
 
 /// Best-effort TCP tuning: TCP_NODELAY + 4 MiB send/recv buffers.
-/// Default OS buffers (~64 KB) cap throughput at roughly
-/// `buffers / RTT` per stream (the 32–36 MB/s complaint on a 2402 Mbps link).
 pub(crate) fn tune_tcp(tcp: &tokio::net::TcpStream) {
     let _ = tcp.set_nodelay(true);
     let s = socket2::SockRef::from(tcp);
@@ -90,16 +173,157 @@ pub(crate) fn tune_tcp(tcp: &tokio::net::TcpStream) {
     let _ = s.set_recv_buffer_size(SOCKET_BUFFER_BYTES);
 }
 
+/// Adaptive parallel stream count scaled to payload size so tiny transfers
+/// don't waste hundreds of milliseconds opening 24 TLS sockets while large
+/// transfers (>64 MiB) still saturate 5 GHz Wi-Fi with the full requested `K`.
+pub fn effective_streams(requested: usize, total_bytes: u64, total_blocks: u32) -> usize {
+    if total_blocks == 0 {
+        return 0;
+    }
+    let req = requested.max(1);
+    let cap = if total_bytes <= 2 * 1024 * 1024 {
+        1
+    } else if total_bytes <= 16 * 1024 * 1024 {
+        4
+    } else if total_bytes <= 64 * 1024 * 1024 {
+        12
+    } else {
+        req
+    };
+    req.min(cap).min(total_blocks as usize).max(1)
+}
+
+/// Bounded slab pool eliminating per-block 1 MiB heap allocation & zero-fill.
+struct SlabPool {
+    bufs: Mutex<Vec<Vec<u8>>>,
+    slab_len: usize,
+    cap: usize,
+}
+
+impl SlabPool {
+    fn new(slab_len: usize, cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            bufs: Mutex::new(Vec::with_capacity(cap)),
+            slab_len,
+            cap,
+        })
+    }
+    #[inline]
+    fn take(&self, needed: usize) -> Vec<u8> {
+        if let Some(mut v) = self.bufs.lock().unwrap().pop() {
+            if v.capacity() >= needed {
+                if v.len() < needed {
+                    v.resize(needed, 0);
+                }
+                return v;
+            }
+        }
+        vec![0u8; needed.max(self.slab_len)]
+    }
+    #[inline]
+    fn put(&self, v: Vec<u8>) {
+        if v.capacity() < self.slab_len {
+            return;
+        }
+        let mut g = self.bufs.lock().unwrap();
+        if g.len() < self.cap {
+            g.push(v);
+        }
+    }
+}
+
+const HASH_SHARDS: usize = 16;
+
+struct HashTable {
+    shards: [Mutex<Vec<(u32, [u8; 32])>>; HASH_SHARDS],
+}
+
+impl HashTable {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
+        })
+    }
+    #[inline]
+    fn insert(&self, idx: u32, hash: [u8; 32]) {
+        self.shards[(idx as usize) & (HASH_SHARDS - 1)]
+            .lock()
+            .unwrap()
+            .push((idx, hash));
+    }
+    fn into_dense(self: &Arc<Self>, total_blocks: usize) -> Result<Vec<[u8; 32]>> {
+        let mut out = vec![None; total_blocks];
+        for shard in &self.shards {
+            for &(idx, h) in shard.lock().unwrap().iter() {
+                if let Some(slot) = out.get_mut(idx as usize) {
+                    *slot = Some(h);
+                }
+            }
+        }
+        let mut dense = Vec::with_capacity(total_blocks);
+        for (i, h) in out.into_iter().enumerate() {
+            match h {
+                Some(h) => dense.push(h),
+                None => bail!("missing hash for block {i}"),
+            }
+        }
+        Ok(dense)
+    }
+    fn snapshot_by_file(&self, layout: &BlockLayout) -> Vec<(usize, Vec<(u32, [u8; 32])>)> {
+        let mut per_file: std::collections::HashMap<usize, Vec<(u32, [u8; 32])>> =
+            std::collections::HashMap::new();
+        for shard in &self.shards {
+            for &(idx, h) in shard.lock().unwrap().iter() {
+                if let Some((file_index, _, _)) = layout.block_location(idx) {
+                    if let Some(first) = layout.first_block_idx(file_index) {
+                        per_file
+                            .entry(file_index)
+                            .or_default()
+                            .push((idx - first, h));
+                    }
+                }
+            }
+        }
+        per_file.into_iter().collect()
+    }
+    fn verify_against(&self, total_blocks: usize, expected: &[[u8; 32]]) -> bool {
+        if expected.len() != total_blocks {
+            return false;
+        }
+        let mut seen = 0usize;
+        for shard in &self.shards {
+            let g = shard.lock().unwrap();
+            for &(idx, h) in g.iter() {
+                let Some(want) = expected.get(idx as usize) else {
+                    return false;
+                };
+                if h != *want {
+                    return false;
+                }
+                seen += 1;
+            }
+        }
+        seen == total_blocks
+    }
+}
+
+pub(crate) async fn tls_client_with_cfg(
+    addr: SocketAddr,
+    cfg: Arc<rustls::ClientConfig>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(addr).await?;
+    tune_tcp(&tcp);
+    let connector = tokio_rustls::TlsConnector::from(cfg);
+    let server_name = rustls::pki_types::ServerName::try_from("aerodrop".to_string())?;
+    Ok(connector.connect(server_name, tcp).await?)
+}
+
 pub(crate) async fn tls_client(
     addr: SocketAddr,
     pinned_fp: [u8; 32],
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect(addr).await?;
-    tune_tcp(&tcp);
     let cfg = crate::tls::client_config(pinned_fp)?;
-    let connector = tokio_rustls::TlsConnector::from(cfg);
-    let server_name = rustls::pki_types::ServerName::try_from("aerodrop".to_string())?;
-    Ok(connector.connect(server_name, tcp).await?)
+    tls_client_with_cfg(addr, cfg).await
 }
 
 /// Pair with a server using its current pair token.
@@ -128,8 +352,7 @@ pub async fn pair(
     }
 }
 
-fn read_fully(src: Arc<dyn BlockSource>, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; len as usize];
+fn read_fully_into(src: &dyn BlockSource, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
         let n = src.read_at(offset + done as u64, &mut buf[done..])?;
@@ -141,14 +364,62 @@ fn read_fully(src: Arc<dyn BlockSource>, offset: u64, len: u32) -> std::io::Resu
         }
         done += n;
     }
-    Ok(buf)
+    Ok(())
 }
+
+/// Compute a stable transfer fingerprint for v4 block-level resume checkpoints.
+pub fn compute_transfer_key(sender_id: &str, block_size: u32, entries: &[Entry]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(sender_id.as_bytes());
+    h.update(&block_size.to_be_bytes());
+    for e in entries {
+        h.update(&[if e.is_dir { 1 } else { 0 }]);
+        h.update(&(e.rel_path.len() as u32).to_be_bytes());
+        h.update(e.rel_path.as_bytes());
+        h.update(&e.size.to_be_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+// ---------------- sender ----------------
 
 #[derive(Default)]
 pub struct SendOpts {
     pub progress: Option<ProgressFn>,
     pub streams: usize,
     pub block_size: u32,
+    /// Disable entropy-probed LZ4 block compression (useful for raw benchmarks).
+    pub disable_compression: bool,
+    /// Force Protocol v3 handshake (for backward-compatibility testing).
+    pub force_v3: bool,
+    /// Optional cooperative pause/cancel handle.
+    pub control: Option<Arc<TransferControl>>,
+}
+
+fn prepare_block_frame(
+    src: &dyn BlockSource,
+    rel_path: &str,
+    idx: u32,
+    offset: u64,
+    len: u32,
+    use_lz4: bool,
+    pool: &SlabPool,
+    lz4_scratch: &mut Vec<u8>,
+) -> Result<(Vec<u8>, usize, [u8; 32])> {
+    let raw_end = DATA_HEADER_LEN + len as usize;
+    let mut slab = pool.take(raw_end);
+    read_fully_into(src, offset, &mut slab[DATA_HEADER_LEN..raw_end])?;
+    let hash: [u8; 32] = *blake3::hash(&slab[DATA_HEADER_LEN..raw_end]).as_bytes();
+    if use_lz4 && lz4::try_compress_block(rel_path, &slab[DATA_HEADER_LEN..raw_end], lz4_scratch) {
+        let comp_len = lz4_scratch.len();
+        let frame_len = DATA_HEADER_LEN + comp_len;
+        write_data_header_with_tag(&mut slab[..DATA_HEADER_LEN], TAG_DATA_LZ4, idx, comp_len as u32);
+        slab[DATA_HEADER_LEN..frame_len].copy_from_slice(lz4_scratch);
+        Ok((slab, frame_len, hash))
+    } else {
+        write_data_header_with_tag(&mut slab[..DATA_HEADER_LEN], TAG_DATA, idx, len);
+        Ok((slab, raw_end, hash))
+    }
 }
 
 pub async fn connect_and_send(
@@ -159,11 +430,16 @@ pub async fn connect_and_send(
     sources: Vec<Option<Arc<dyn BlockSource>>>,
     opts: SendOpts,
 ) -> Result<SendOutcome> {
-    let streams = opts.streams.max(1);
     let block_size = opts.block_size;
     let progress = opts.progress;
-    let mut control = tls_client(addr, pinned_fp).await?;
-    write_message(&mut control, &hello.message(hello.auth)).await?;
+    let requested_ver = if opts.force_v3 {
+        PROTOCOL_V3
+    } else {
+        PROTOCOL_VERSION
+    };
+    let client_cfg = crate::tls::client_config(pinned_fp)?;
+    let mut control = tls_client_with_cfg(addr, client_cfg.clone()).await?;
+    write_message(&mut control, &hello.message_with_version(hello.auth, requested_ver)).await?;
     write_message(
         &mut control,
         &Message::Offer {
@@ -173,109 +449,240 @@ pub async fn connect_and_send(
     )
     .await?;
 
-    let token = match read_message(&mut control).await? {
-        Message::Accept {
-            accept: true,
-            token,
-        } => token,
-        Message::Accept { accept: false, .. } => return Ok(SendOutcome::Rejected),
-        Message::Done { ok: false, message } => {
-            bail!("{}", message.unwrap_or_else(|| "rejected".into()))
-        }
-        other => bail!("expected Accept, got {other:?}"),
+    let (token, have_blocks, use_v4) = tokio::select! {
+        biased;
+        _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
+        res = read_message(&mut control) => match res? {
+            Message::Accept {
+                accept: true,
+                token,
+            } => (token, Vec::new(), false),
+            Message::AcceptV4 {
+                accept: true,
+                token,
+                have_blocks,
+            } => (token, have_blocks, !opts.force_v3),
+            Message::Accept { accept: false, .. } | Message::AcceptV4 { accept: false, .. } => {
+                return Ok(SendOutcome::Rejected)
+            }
+            Message::Done { ok: false, message } => {
+                bail!("{}", message.unwrap_or_else(|| "rejected".into()))
+            }
+            other => bail!("expected Accept, got {other:?}"),
+        },
     };
 
     let layout = Arc::new(BlockLayout::new(entries.clone(), block_size)?);
     let total_blocks = layout.total_blocks();
-    let next = Arc::new(AtomicU32::new(0));
+    let hashes = HashTable::new();
     let sent_bytes = Arc::new(AtomicU64::new(0));
-    let hashes: Arc<Mutex<Vec<Option<[u8; 32]>>>> =
-        Arc::new(Mutex::new(vec![None; total_blocks as usize]));
     let sources = Arc::new(sources);
+    let use_lz4 = use_v4 && !opts.disable_compression;
 
-    let mut workers = Vec::new();
-    for _ in 0..streams {
-        let (next, sent_bytes, hashes, layout, sources, progress) = (
-            next.clone(),
-            sent_bytes.clone(),
-            hashes.clone(),
-            layout.clone(),
-            sources.clone(),
-            progress.clone(),
-        );
-        workers.push(tokio::spawn(async move {
-            let mut stream = tls_client(addr, pinned_fp).await?;
-            write_message(&mut stream, &Message::Attach { token }).await?;
-            loop {
-                let idx = next.fetch_add(1, Ordering::SeqCst);
-                if idx >= total_blocks {
-                    break;
-                }
-                let (file_index, offset, len) = layout
-                    .block_location(idx)
-                    .ok_or_else(|| anyhow::anyhow!("bad block {idx}"))?;
-                let src = sources
-                    .get(file_index)
-                    .cloned()
-                    .flatten()
-                    .ok_or_else(|| anyhow::anyhow!("missing source for file {file_index}"))?;
-                let payload =
-                    tokio::task::spawn_blocking(move || read_fully(src, offset, len)).await??;
-                let hash: [u8; 32] = *blake3::hash(&payload).as_bytes();
-                write_data_block(&mut stream, idx, &payload).await?;
-                let total = sent_bytes.fetch_add(len as u64, Ordering::SeqCst) + len as u64;
-                if let Some(p) = &progress {
-                    p(total);
-                }
-                hashes.lock().unwrap()[idx as usize] = Some(hash);
-            }
-            let _ = stream.flush().await;
-            let _ = stream.shutdown().await;
-            // Drain until peer closes so dropping the socket can't RST unread tickets.
-            let mut sink_buf = [0u8; 1024];
-            loop {
-                match stream.read(&mut sink_buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }));
+    // Partition blocks into already-verified (resume skip) vs needing transmission.
+    let mut needed: Vec<u32> = Vec::with_capacity(total_blocks as usize);
+    let mut remaining_bytes: u64 = 0;
+    let mut already_verified_bytes: u64 = 0;
+    for idx in 0..total_blocks {
+        let Some((_, _, len)) = layout.block_location(idx) else {
+            continue;
+        };
+        if use_v4 && bitset_has(&have_blocks, idx) {
+            // Re-hash locally off-executor so Complete carries 100% verified hashes.
+            let (file_index, offset, len_u32) = layout.block_location(idx).unwrap();
+            let src = sources
+                .get(file_index)
+                .cloned()
+                .flatten()
+                .ok_or_else(|| anyhow::anyhow!("missing source for file {file_index}"))?;
+            let hash = tokio::task::spawn_blocking(move || -> std::io::Result<[u8; 32]> {
+                let mut buf = vec![0u8; len_u32 as usize];
+                read_fully_into(src.as_ref(), offset, &mut buf)?;
+                Ok(*blake3::hash(&buf).as_bytes())
+            })
+            .await??;
+            hashes.insert(idx, hash);
+            already_verified_bytes += len as u64;
+        } else {
+            needed.push(idx);
+            remaining_bytes += len as u64;
+        }
     }
-    let mut worker_err: Option<anyhow::Error> = None;
-    for w in workers {
-        match w.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if worker_err.is_none() {
-                    worker_err = Some(e);
-                }
+    if already_verified_bytes > 0 {
+        sent_bytes.fetch_add(already_verified_bytes, Ordering::Relaxed);
+        if let Some(p) = &progress {
+            p(already_verified_bytes);
+        }
+    }
+
+    let pool = SlabPool::new(
+        DATA_HEADER_LEN + block_size as usize,
+        if use_v4 && remaining_bytes <= INLINE_MAX_BYTES {
+            2
+        } else {
+            (opts.streams.max(1) * 2).clamp(4, 48)
+        },
+    );
+
+    if use_v4 && remaining_bytes <= INLINE_MAX_BYTES && !needed.is_empty() {
+        // Hyper-Drop v4 inline fast-path: zero extra TCP/TLS sockets!
+        let mut lz4_scratch = Vec::new();
+        for idx in needed {
+            check_control(&opts.control).await?;
+            let (file_index, offset, len) = layout
+                .block_location(idx)
+                .ok_or_else(|| anyhow::anyhow!("bad block {idx}"))?;
+            let rel_path = layout.entries()[file_index].rel_path.clone();
+            let src = sources
+                .get(file_index)
+                .cloned()
+                .flatten()
+                .ok_or_else(|| anyhow::anyhow!("missing source for file {file_index}"))?;
+            let pool_c = pool.clone();
+            let mut scratch = std::mem::take(&mut lz4_scratch);
+            let (slab, frame_len, hash, scratch_back) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (slab, frame_len, hash) = prepare_block_frame(
+                        src.as_ref(),
+                        &rel_path,
+                        idx,
+                        offset,
+                        len,
+                        use_lz4,
+                        &pool_c,
+                        &mut scratch,
+                    )?;
+                    Ok((slab, frame_len, hash, scratch))
+                })
+                .await??;
+            lz4_scratch = scratch_back;
+            let wr = tokio::select! {
+                biased;
+                _ = wait_ctrl_cancel(&opts.control) => Err(anyhow::anyhow!("cancelled")),
+                res = control.write_all(&slab[..frame_len]) => res.map_err(Into::into),
+            };
+            pool.put(slab);
+            wr?;
+            hashes.insert(idx, hash);
+            let total = sent_bytes.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+            if let Some(p) = &progress {
+                p(total);
             }
-            Err(e) => {
-                if worker_err.is_none() {
-                    worker_err = Some(e.into());
+        }
+        control.flush().await?;
+    } else if !needed.is_empty() {
+        let streams = effective_streams(opts.streams, remaining_bytes, needed.len() as u32);
+        let needed = Arc::new(needed);
+        let next = Arc::new(AtomicU32::new(0));
+        let total_needed = needed.len() as u32;
+        let mut workers = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            let (needed, next, sent_bytes, hashes, layout, sources, progress, pool, cfg, ctrl) = (
+                needed.clone(),
+                next.clone(),
+                sent_bytes.clone(),
+                hashes.clone(),
+                layout.clone(),
+                sources.clone(),
+                progress.clone(),
+                pool.clone(),
+                client_cfg.clone(),
+                opts.control.clone(),
+            );
+            workers.push(tokio::spawn(async move {
+                let mut stream = tls_client_with_cfg(addr, cfg).await?;
+                write_message(&mut stream, &Message::Attach { token }).await?;
+                let mut lz4_scratch = Vec::new();
+                loop {
+                    check_control(&ctrl).await?;
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    if pos >= total_needed {
+                        break;
+                    }
+                    let idx = needed[pos as usize];
+                    let (file_index, offset, len) = layout
+                        .block_location(idx)
+                        .ok_or_else(|| anyhow::anyhow!("bad block {idx}"))?;
+                    let rel_path = layout.entries()[file_index].rel_path.clone();
+                    let src = sources
+                        .get(file_index)
+                        .cloned()
+                        .flatten()
+                        .ok_or_else(|| anyhow::anyhow!("missing source for file {file_index}"))?;
+                    let pool_c = pool.clone();
+                    let mut scratch = std::mem::take(&mut lz4_scratch);
+                    let (slab, frame_len, hash, scratch_back) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            let (slab, frame_len, hash) = prepare_block_frame(
+                                src.as_ref(),
+                                &rel_path,
+                                idx,
+                                offset,
+                                len,
+                                use_lz4,
+                                &pool_c,
+                                &mut scratch,
+                            )?;
+                            Ok((slab, frame_len, hash, scratch))
+                        })
+                        .await??;
+                    lz4_scratch = scratch_back;
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = wait_ctrl_cancel(&ctrl) => Err(anyhow::anyhow!("cancelled")),
+                        res = stream.write_all(&slab[..frame_len]) => res.map_err(Into::into),
+                    };
+                    pool.put(slab);
+                    write_res?;
+                    hashes.insert(idx, hash);
+                    let total = sent_bytes.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+                    if let Some(p) = &progress {
+                        p(total);
+                    }
+                }
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                // Drain until peer closes so dropping the socket can't RST unread tickets.
+                let mut sink_buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut sink_buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
+        let mut worker_err: Option<anyhow::Error> = None;
+        for w in workers {
+            match w.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(e.into());
+                    }
                 }
             }
         }
-    }
-    if let Some(e) = worker_err {
-        return Err(e);
+        if let Some(e) = worker_err {
+            return Err(e);
+        }
     }
 
-    let block_hashes: Vec<[u8; 32]> = {
-        let guard = hashes.lock().unwrap();
-        let mut v = Vec::with_capacity(total_blocks as usize);
-        for (i, h) in guard.iter().enumerate() {
-            match h {
-                Some(h) => v.push(*h),
-                None => bail!("missing hash for block {i}"),
-            }
-        }
-        v
-    };
+    let block_hashes = hashes.into_dense(total_blocks as usize)?;
 
     write_message(&mut control, &Message::Complete { block_hashes }).await?;
-    match read_message(&mut control).await? {
+    let done_msg = tokio::select! {
+        biased;
+        _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
+        res = read_message(&mut control) => res?,
+    };
+    match done_msg {
         Message::Done { ok: true, .. } => Ok(SendOutcome::Sent {
             bytes: sent_bytes.load(Ordering::SeqCst),
         }),
@@ -296,89 +703,292 @@ fn rel_pathbuf(rel: &str) -> PathBuf {
     p
 }
 
-async fn data_reader_task<S>(
-    mut stream: S,
+struct PendingWrite {
+    idx: u32,
+    file_index: usize,
+    sink: Arc<dyn BlockSink>,
+    offset: u64,
+    len: usize,
+    buf: Vec<u8>,
+}
+
+const BLOCK_EMPTY: u8 = 0;
+const BLOCK_CLAIMED: u8 = 1;
+const BLOCK_DONE: u8 = 2;
+
+/// Manages eager sinks (<= 64 files) or lazy rolling-window sinks (> 64 files)
+/// that close each file descriptor immediately after its final block lands.
+struct SinkManager {
+    lazy: bool,
+    discard: bool,
+    target: Option<Arc<dyn crate::target::ReceiveTarget>>,
+    transfer_key: Option<[u8; 32]>,
+    protocol_version: u16,
+    block_size: u32,
+    entries: Vec<Entry>,
+    sanitized: Vec<String>,
+    slots: Mutex<Vec<Option<Arc<dyn BlockSink>>>>,
+    remaining_blocks: Vec<AtomicU32>,
+    opened: Mutex<Vec<u64>>,
+}
+
+impl SinkManager {
+    fn get_or_open(&self, file_index: usize) -> Result<Arc<dyn BlockSink>> {
+        {
+            let guard = self.slots.lock().unwrap();
+            if let Some(Some(s)) = guard.get(file_index) {
+                return Ok(s.clone());
+            }
+        }
+        if !self.lazy {
+            bail!("no sink for file {file_index}");
+        }
+        if self.discard {
+            return Ok(Arc::new(NullSink));
+        }
+        let t = self
+            .target
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing receive target"))?;
+        let e = &self.entries[file_index];
+        let rel = &self.sanitized[file_index];
+        let file_id = file_index as u64;
+        let sink = if self.protocol_version >= PROTOCOL_VERSION {
+            if let Some(key) = &self.transfer_key {
+                let (s, _) = t
+                    .open_resumable(key, file_id, rel, e.size, self.block_size)
+                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
+                s
+            } else {
+                t.open(file_id, rel, e.size)
+                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?
+            }
+        } else {
+            t.open(file_id, rel, e.size)
+                .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?
+        };
+        if self.protocol_version < PROTOCOL_VERSION {
+            sink.set_len(e.size)?;
+        }
+        self.opened.lock().unwrap().push(file_id);
+        let mut guard = self.slots.lock().unwrap();
+        guard[file_index] = Some(sink.clone());
+        Ok(sink)
+    }
+
+    /// Release the cached `Arc<dyn BlockSink>` once all blocks for `file_index`
+    /// have been written, immediately closing its OS file descriptor.
+    fn finish_block(&self, file_index: usize) {
+        if !self.lazy {
+            return;
+        }
+        if let Some(rem) = self.remaining_blocks.get(file_index) {
+            if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.slots.lock().unwrap()[file_index] = None;
+            }
+        }
+    }
+
+    fn take_opened(&self) -> Vec<u64> {
+        self.opened.lock().unwrap().clone()
+    }
+}
+
+struct IngestCtx {
     layout: Arc<BlockLayout>,
-    sinks: Arc<Vec<Option<Arc<dyn BlockSink>>>>,
-    hashes: Arc<Mutex<Vec<Option<[u8; 32]>>>>,
+    sinks: Arc<SinkManager>,
+    block_state: Arc<Vec<AtomicU8>>,
+    filled_blocks: Arc<AtomicU32>,
+    total_blocks: u32,
+    hashes: Arc<HashTable>,
+    pool: Arc<SlabPool>,
     received: Arc<AtomicU64>,
     progress: Option<ProgressFn>,
+    reorder_tx: Option<mpsc::Sender<PendingWrite>>,
+    control: Option<Arc<TransferControl>>,
+}
+
+async fn ingest_data_frame<S>(
+    tag: u8,
+    stream: &mut S,
+    ctx: &IngestCtx,
 ) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let compressed = match tag {
+        TAG_DATA => false,
+        TAG_DATA_LZ4 => true,
+        other => bail!("expected data tag, got {other:#x}"),
+    };
+    let mut hdr = [0u8; 8];
+    stream.read_exact(&mut hdr).await?;
+    let block_idx = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let wire_len = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    if wire_len > MAX_BLOCK {
+        bail!("data block too large: {wire_len}");
+    }
+    let (file_index, offset, expected_len) = ctx
+        .layout
+        .block_location(block_idx)
+        .ok_or_else(|| anyhow::anyhow!("block_idx {block_idx} out of range"))?;
+    if !compressed && wire_len != expected_len {
+        bail!("block {block_idx} len {wire_len} != expected {expected_len}");
+    }
+    if ctx.block_state[block_idx as usize]
+        .compare_exchange(BLOCK_EMPTY, BLOCK_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        bail!("duplicate block {block_idx}");
+    }
+
+    let mut payload = ctx.pool.take(wire_len as usize);
+    if let Err(e) = stream.read_exact(&mut payload[..wire_len as usize]).await {
+        ctx.pool.put(payload);
+        return Err(e.into());
+    }
+
+    let sink = ctx.sinks.get_or_open(file_index)?;
+    let expected_usize = expected_len as usize;
+    let wire_usize = wire_len as usize;
+
+    if let Some(tx) = &ctx.reorder_tx {
+        let pool_c = ctx.pool.clone();
+        let (raw_buf, hash) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, [u8; 32])> {
+            let buf = if compressed {
+                let mut raw = pool_c.take(expected_usize);
+                let dec = lz4::decompress_block_into(
+                    &payload[..wire_usize],
+                    expected_usize,
+                    &mut raw[..expected_usize],
+                );
+                pool_c.put(payload);
+                if let Err(e) = dec {
+                    pool_c.put(raw);
+                    return Err(e);
+                }
+                raw
+            } else {
+                payload
+            };
+            let h: [u8; 32] = *blake3::hash(&buf[..expected_usize]).as_bytes();
+            Ok((buf, h))
+        })
+        .await??;
+        tx.send(PendingWrite {
+            idx: block_idx,
+            file_index,
+            sink,
+            offset,
+            len: expected_usize,
+            buf: raw_buf,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("reorder writer exited early"))?;
+        ctx.hashes.insert(block_idx, hash);
+    } else {
+        let pool_c = ctx.pool.clone();
+        let sinks_c = ctx.sinks.clone();
+        let hash = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+            let buf = if compressed {
+                let mut raw = pool_c.take(expected_usize);
+                let dec = lz4::decompress_block_into(
+                    &payload[..wire_usize],
+                    expected_usize,
+                    &mut raw[..expected_usize],
+                );
+                pool_c.put(payload);
+                if let Err(e) = dec {
+                    pool_c.put(raw);
+                    return Err(e);
+                }
+                raw
+            } else {
+                payload
+            };
+            let h: [u8; 32] = *blake3::hash(&buf[..expected_usize]).as_bytes();
+            let res = sink.write_at(offset, &buf[..expected_usize]);
+            pool_c.put(buf);
+            sinks_c.finish_block(file_index);
+            res?;
+            Ok(h)
+        })
+        .await??;
+        ctx.hashes.insert(block_idx, hash);
+    }
+
+    ctx.block_state[block_idx as usize].store(BLOCK_DONE, Ordering::Release);
+    ctx.filled_blocks.fetch_add(1, Ordering::Release);
+    let total = ctx.received.fetch_add(expected_len as u64, Ordering::Relaxed) + expected_len as u64;
+    if let Some(p) = &ctx.progress {
+        p(total);
+    }
+    Ok(())
+}
+
+async fn data_reader_task<S>(mut stream: S, ctx: Arc<IngestCtx>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
+        check_control(&ctx.control).await?;
         let mut tag = [0u8; 1];
-        let n = match stream.read(&mut tag).await {
-            Ok(n) => n,
-            // Peer dropped with unread TLS tickets can RST after the last block;
-            // if every slot is already filled, that is a clean end for this stream.
-            Err(_) if hashes.lock().unwrap().iter().all(|h| h.is_some()) => return Ok(()),
-            Err(e) => return Err(e.into()),
+        let n = tokio::select! {
+            biased;
+            _ = wait_ctrl_cancel(&ctx.control) => bail!("cancelled"),
+            res = stream.read(&mut tag) => match res {
+                Ok(n) => n,
+                Err(_) if ctx.filled_blocks.load(Ordering::Acquire) == ctx.total_blocks => {
+                    return Ok(())
+                }
+                Err(e) => return Err(e.into()),
+            },
         };
         if n == 0 {
             return Ok(());
         }
-        if tag[0] != TAG_DATA {
-            bail!("expected data tag, got {:#x}", tag[0]);
-        }
-        let mut hdr = [0u8; 8];
-        stream.read_exact(&mut hdr).await?;
-        let block_idx = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-        let len = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
-        if len > crate::protocol::MAX_BLOCK {
-            bail!("data block too large: {len}");
-        }
-        let (file_index, offset, expected_len) = layout
-            .block_location(block_idx)
-            .ok_or_else(|| anyhow::anyhow!("block_idx {block_idx} out of range"))?;
-        if len != expected_len {
-            bail!("block {block_idx} len {len} != expected {expected_len}");
-        }
-        {
-            let guard = hashes.lock().unwrap();
-            if guard[block_idx as usize].is_some() {
-                bail!("duplicate block {block_idx}");
-            }
-        }
-        let mut payload = vec![0u8; len as usize];
-        stream.read_exact(&mut payload).await?;
-        let hash: [u8; 32] = *blake3::hash(&payload).as_bytes();
-        let sink = sinks
-            .get(file_index)
-            .cloned()
-            .flatten()
-            .ok_or_else(|| anyhow::anyhow!("no sink for file {file_index}"))?;
-        tokio::task::spawn_blocking(move || sink.write_at(offset, &payload)).await??;
-        {
-            let mut guard = hashes.lock().unwrap();
-            if guard[block_idx as usize].is_some() {
-                bail!("duplicate block {block_idx}");
-            }
-            guard[block_idx as usize] = Some(hash);
-        }
-        let total = received.fetch_add(len as u64, Ordering::SeqCst) + len as u64;
-        if let Some(p) = &progress {
-            p(total);
-        }
+        ingest_data_frame(tag[0], &mut stream, &ctx).await?;
     }
 }
 
-/// Runs the data phase of an approved transfer: prepares `.part` files, sends
-/// `Accept{true, token}`, collects attached data streams from `attach_rx`,
-/// verifies BLAKE3 coverage on `Complete`, renames parts, sends `Done`.
+/// Runs the data phase of an approved transfer (supports both v3 and v4).
 pub struct DataPhaseOpts {
     pub dest_root: PathBuf,
     pub discard: bool,
     pub progress: Option<ProgressFn>,
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
     pub target: Option<Arc<dyn crate::target::ReceiveTarget>>,
+    pub protocol_version: u16,
+    pub transfer_key: Option<[u8; 32]>,
+    pub control: Option<Arc<TransferControl>>,
 }
 
 fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: &[u64]) {
     if let Some(t) = target {
         for file_id in opened {
             t.abort(*file_id);
+        }
+    }
+}
+
+fn save_or_abort_opened(
+    target: &Option<Arc<dyn crate::target::ReceiveTarget>>,
+    transfer_key: Option<&[u8; 32]>,
+    opened: &[u64],
+    hashes: &HashTable,
+    layout: &BlockLayout,
+) {
+    let Some(t) = target else { return };
+    let Some(key) = transfer_key else {
+        abort_opened(target, opened);
+        return;
+    };
+    let mut map: std::collections::HashMap<usize, Vec<(u32, [u8; 32])>> =
+        hashes.snapshot_by_file(layout).into_iter().collect();
+    for &file_id in opened {
+        let verified = map.remove(&(file_id as usize)).unwrap_or_default();
+        if !t.save_resume(key, file_id, &verified) {
+            t.abort(file_id);
         }
     }
 }
@@ -397,10 +1007,16 @@ where
 {
     let dest_root = &opts.dest_root;
     let discard = opts.discard;
+    let proto_ver = if opts.protocol_version == 0 {
+        PROTOCOL_VERSION
+    } else {
+        opts.protocol_version
+    };
+    let use_v4 = proto_ver >= PROTOCOL_VERSION;
     let layout = Arc::new(BlockLayout::new(entries.to_vec(), block_size)?);
     let total_blocks = layout.total_blocks();
+    let lazy = entries.len() > LAZY_OPEN_THRESHOLD;
 
-    // Prepare files (before Accept so a prepare failure can still report Done).
     let mut control = control;
     let target: Option<Arc<dyn crate::target::ReceiveTarget>> = if discard {
         None
@@ -412,8 +1028,29 @@ where
         )
     };
     let using_dir_target = opts.target.is_none();
-    let mut opened: Vec<u64> = Vec::new();
-    let mut sinks: Vec<Option<Arc<dyn BlockSink>>> = Vec::with_capacity(entries.len());
+
+    let block_state: Arc<Vec<AtomicU8>> = Arc::new(
+        (0..total_blocks as usize)
+            .map(|_| AtomicU8::new(BLOCK_EMPTY))
+            .collect(),
+    );
+    let filled_blocks = Arc::new(AtomicU32::new(0));
+    let hashes = HashTable::new();
+    let received = Arc::new(AtomicU64::new(0));
+    let mut have_blocks: Vec<u8> = Vec::new();
+    let mut eager_opened: Vec<u64> = Vec::new();
+    let mut eager_sinks: Vec<Option<Arc<dyn BlockSink>>> = Vec::with_capacity(entries.len());
+
+    let mut remaining_blocks = Vec::with_capacity(entries.len());
+    for e in entries {
+        let count = if e.is_dir {
+            0
+        } else {
+            e.size.div_ceil(block_size as u64) as u32
+        };
+        remaining_blocks.push(AtomicU32::new(count));
+    }
+
     let prepare = (|| -> Result<()> {
         if !discard && using_dir_target {
             std::fs::create_dir_all(dest_root)?;
@@ -423,24 +1060,61 @@ where
                 if !discard && using_dir_target {
                     std::fs::create_dir_all(dest_root.join(rel_pathbuf(rel)))?;
                 }
-                sinks.push(None);
+                eager_sinks.push(None);
             } else if discard {
-                sinks.push(Some(Arc::new(NullSink)));
+                eager_sinks.push(Some(Arc::new(NullSink)));
+            } else if lazy && e.size > 0 {
+                // Opened lazily on first arriving block (rolling fd window).
+                eager_sinks.push(None);
             } else {
                 let t = target.as_ref().expect("target present when not discarding");
                 let file_id = idx as u64;
-                let sink = t
-                    .open(file_id, rel, e.size)
-                    .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
-                opened.push(file_id);
-                sink.set_len(e.size)?;
-                sinks.push(Some(sink));
+                let (sink, resumed) = if use_v4 {
+                    if let Some(key) = &opts.transfer_key {
+                        t.open_resumable(key, file_id, rel, e.size, block_size)
+                            .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?
+                    } else {
+                        (
+                            t.open(file_id, rel, e.size)
+                                .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?,
+                            Vec::new(),
+                        )
+                    }
+                } else {
+                    (
+                        t.open(file_id, rel, e.size)
+                            .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?,
+                        Vec::new(),
+                    )
+                };
+                eager_opened.push(file_id);
+                if resumed.is_empty() {
+                    sink.set_len(e.size)?;
+                } else if let Some(first_global) = layout.first_block_idx(idx) {
+                    for (local_idx, hash) in resumed {
+                        let global_idx = first_global + local_idx;
+                        if let Some((_, _, blen)) = layout.block_location(global_idx) {
+                            block_state[global_idx as usize].store(BLOCK_DONE, Ordering::Release);
+                            filled_blocks.fetch_add(1, Ordering::Release);
+                            hashes.insert(global_idx, hash);
+                            received.fetch_add(blen as u64, Ordering::Relaxed);
+                            bitset_set(&mut have_blocks, global_idx);
+                        }
+                    }
+                }
+                // For empty files in a lazy batch, release the fd immediately.
+                if lazy {
+                    eager_sinks.push(None);
+                } else {
+                    eager_sinks.push(Some(sink));
+                }
             }
         }
         Ok(())
     })();
+
     if let Err(e) = prepare {
-        abort_opened(&target, &opened);
+        abort_opened(&target, &eager_opened);
         let _ = write_message(
             &mut control,
             &Message::Done {
@@ -452,42 +1126,152 @@ where
         return Err(e);
     }
 
-    write_message(
-        &mut control,
-        &Message::Accept {
+    let accept_msg = if use_v4 {
+        Message::AcceptV4 {
             accept: true,
             token,
-        },
-    )
-    .await?;
+            have_blocks,
+        }
+    } else {
+        Message::Accept {
+            accept: true,
+            token,
+        }
+    };
+    write_message(&mut control, &accept_msg).await?;
     if let Some(cb) = &opts.on_accepted {
         cb();
     }
 
-    let (mut rd, mut wr) = tokio::io::split(control);
-    let (tx, mut rx) = oneshot::channel::<Result<Message>>();
-    tokio::spawn(async move {
-        let m = read_message(&mut rd).await;
-        let _ = tx.send(m);
+    let sink_mgr = Arc::new(SinkManager {
+        lazy,
+        discard,
+        target: target.clone(),
+        transfer_key: opts.transfer_key,
+        protocol_version: proto_ver,
+        block_size,
+        entries: entries.to_vec(),
+        sanitized: sanitized.to_vec(),
+        slots: Mutex::new(eager_sinks),
+        remaining_blocks,
+        opened: Mutex::new(eager_opened),
     });
 
-    let hashes: Arc<Mutex<Vec<Option<[u8; 32]>>>> =
-        Arc::new(Mutex::new(vec![None; total_blocks as usize]));
-    let received = Arc::new(AtomicU64::new(0));
-    let sinks = Arc::new(sinks);
+    let pool = SlabPool::new(block_size as usize, 48);
+
+    // On Unix/Android real-file receives, serialize writes in ascending block order
+    // through a bounded reorder window to avoid 24-thread MediaStore FUSE contention.
+    let (reorder_tx, reorder_handle): (
+        Option<mpsc::Sender<PendingWrite>>,
+        Option<tokio::task::JoinHandle<Result<()>>>,
+    ) = if cfg!(unix) && !discard && total_blocks > 0 {
+        let (tx, mut rx) = mpsc::channel::<PendingWrite>(24);
+        let pool_w = pool.clone();
+        let sinks_w = sink_mgr.clone();
+        let handle = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut next_idx: u32 = 0;
+            let mut pending: BTreeMap<u32, PendingWrite> = BTreeMap::new();
+            while let Some(item) = rx.blocking_recv() {
+                pending.insert(item.idx, item);
+                while let Some(pw) = pending.remove(&next_idx) {
+                    let res = pw.sink.write_at(pw.offset, &pw.buf[..pw.len]);
+                    pool_w.put(pw.buf);
+                    sinks_w.finish_block(pw.file_index);
+                    res?;
+                    next_idx += 1;
+                }
+                while pending.len() > 16 {
+                    if let Some((_, pw)) = pending.pop_first() {
+                        let res = pw.sink.write_at(pw.offset, &pw.buf[..pw.len]);
+                        pool_w.put(pw.buf);
+                        sinks_w.finish_block(pw.file_index);
+                        res?;
+                    }
+                }
+            }
+            for (_, pw) in pending {
+                let res = pw.sink.write_at(pw.offset, &pw.buf[..pw.len]);
+                pool_w.put(pw.buf);
+                sinks_w.finish_block(pw.file_index);
+                res?;
+            }
+            Ok(())
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let ingest_ctx = Arc::new(IngestCtx {
+        layout: layout.clone(),
+        sinks: sink_mgr.clone(),
+        block_state,
+        filled_blocks,
+        total_blocks,
+        hashes: hashes.clone(),
+        pool,
+        received: received.clone(),
+        progress: opts.progress.clone(),
+        reorder_tx: reorder_tx.clone(),
+        control: opts.control.clone(),
+    });
+
+    let (mut rd, mut wr) = tokio::io::split(control);
+    let (tx, mut rx) = oneshot::channel::<Result<Message>>();
+    let ctrl_ctx = ingest_ctx.clone();
+    let ctrl_handle = tokio::spawn(async move {
+        let res = async {
+            loop {
+                check_control(&ctrl_ctx.control).await?;
+                let mut tag = [0u8; 1];
+                tokio::select! {
+                    biased;
+                    _ = wait_ctrl_cancel(&ctrl_ctx.control) => bail!("cancelled"),
+                    r = rd.read_exact(&mut tag) => { r?; }
+                }
+                match tag[0] {
+                    TAG_CONTROL => {
+                        let mut lenb = [0u8; 4];
+                        rd.read_exact(&mut lenb).await?;
+                        let len = u32::from_be_bytes(lenb);
+                        if len > MAX_CONTROL {
+                            bail!("control frame too large: {len}");
+                        }
+                        let mut buf = vec![0u8; len as usize];
+                        rd.read_exact(&mut buf).await?;
+                        let msg: Message = postcard::from_bytes(&buf)?;
+                        return Ok(msg);
+                    }
+                    t @ (TAG_DATA | TAG_DATA_LZ4) if use_v4 => {
+                        ingest_data_frame(t, &mut rd, &ctrl_ctx).await?;
+                    }
+                    other => bail!("unexpected frame tag on control stream: {other:#x}"),
+                }
+            }
+        }
+        .await;
+        let _ = tx.send(res);
+    });
+
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
     let mut complete_hashes: Option<Vec<[u8; 32]>> = None;
     let mut loop_err: Option<String> = None;
 
     loop {
         tokio::select! {
+            biased;
+            _ = wait_ctrl_cancel(&opts.control) => {
+                loop_err = Some("cancelled".into());
+                tasks.abort_all();
+                break;
+            }
             msg = &mut rx => {
                 match msg {
                     Ok(Ok(Message::Complete { block_hashes })) => {
                         complete_hashes = Some(block_hashes);
                     }
                     Ok(Ok(other)) => loop_err = Some(format!("expected Complete, got {other:?}")),
-                    Ok(Err(e)) => loop_err = Some(format!("control read failed: {e:#}")),
+                    Ok(Err(e)) => loop_err = Some(format!("{e:#}")),
                     Err(_) => loop_err = Some("control connection closed".into()),
                 }
                 break;
@@ -495,14 +1279,7 @@ where
             attached = attach_rx.recv() => {
                 match attached {
                     Some(stream) => {
-                        tasks.spawn(data_reader_task(
-                            stream,
-                            layout.clone(),
-                            sinks.clone(),
-                            hashes.clone(),
-                            received.clone(),
-                            opts.progress.clone(),
-                        ));
+                        tasks.spawn(data_reader_task(stream, ingest_ctx.clone()));
                     }
                     None => {
                         loop_err = Some("data channel closed".into());
@@ -513,6 +1290,9 @@ where
         }
     }
 
+    ctrl_handle.abort();
+    let _ = ctrl_handle.await;
+
     while let Some(res) = tasks.join_next().await {
         if loop_err.is_none() {
             match res {
@@ -522,9 +1302,37 @@ where
             }
         }
     }
+    drop(reorder_tx);
+    drop(ingest_ctx);
+    if let Some(h) = reorder_handle {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if loop_err.is_none() {
+                    loop_err = Some(format!("disk write failed: {e:#}"));
+                }
+            }
+            Err(e) => {
+                if loop_err.is_none() {
+                    loop_err = Some(format!("writer task failed: {e}"));
+                }
+            }
+        }
+    }
+
+    let opened = sink_mgr.take_opened();
+    let cancelled = opts.control.as_ref().is_some_and(|c| c.is_cancelled());
 
     if let Some(msg) = loop_err {
-        abort_opened(&target, &opened);
+        if cancelled {
+            // Explicit user cancel always deletes partials & resume checkpoints.
+            abort_opened(&target, &opened);
+        } else if use_v4 {
+            // Unexpected network drop preserves verified partial blocks for resume.
+            save_or_abort_opened(&target, opts.transfer_key.as_ref(), &opened, &hashes, &layout);
+        } else {
+            abort_opened(&target, &opened);
+        }
         let _ = write_message(
             &mut wr,
             &Message::Done {
@@ -537,19 +1345,13 @@ where
     }
 
     let block_hashes = complete_hashes.unwrap_or_default();
-    let valid = {
-        let guard = hashes.lock().unwrap();
-        block_hashes.len() == total_blocks as usize
-            && guard
-                .iter()
-                .zip(&block_hashes)
-                .all(|(h, want)| *h == Some(*want))
-    };
+    let valid = hashes.verify_against(total_blocks as usize, &block_hashes);
     if !valid {
         let msg = format!(
             "hash/coverage mismatch: complete={} blocks, total={total_blocks}",
             block_hashes.len()
         );
+        // Hash/coverage mismatch ALWAYS aborts and wipes partials.
         abort_opened(&target, &opened);
         let _ = write_message(
             &mut wr,
@@ -561,6 +1363,9 @@ where
         .await;
         bail!("{msg}");
     }
+
+    // Release any remaining sink handles before rename/commit (critical on Windows).
+    drop(sink_mgr);
 
     if !discard {
         let t = target.as_ref().expect("target present when not discarding");
@@ -617,5 +1422,16 @@ mod tests {
             assert!(send >= 1 << 20, "send buffer {send} < 1 MiB");
             assert!(recv >= 1 << 20, "recv buffer {recv} < 1 MiB");
         }
+    }
+
+    #[test]
+    fn effective_streams_scales_with_payload() {
+        assert_eq!(effective_streams(24, 0, 0), 0);
+        assert_eq!(effective_streams(24, 512 * 1024, 1), 1);
+        assert_eq!(effective_streams(24, 2 * 1024 * 1024, 2), 1);
+        assert_eq!(effective_streams(24, 10 * 1024 * 1024, 10), 4);
+        assert_eq!(effective_streams(24, 32 * 1024 * 1024, 32), 12);
+        assert_eq!(effective_streams(24, 128 * 1024 * 1024, 128), 24);
+        assert_eq!(effective_streams(4, 128 * 1024 * 1024, 128), 4);
     }
 }

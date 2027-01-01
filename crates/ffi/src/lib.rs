@@ -157,6 +157,17 @@ pub enum FfiEvent {
         entries: Vec<FfiEntry>,
         total_bytes: u64,
     },
+    TransferStarted {
+        transfer_id: u64,
+        direction: FfiDirection,
+        target: String,
+        files: Vec<String>,
+        total: u64,
+    },
+    Paused {
+        transfer_id: u64,
+        paused: bool,
+    },
     Progress {
         transfer_id: u64,
         direction: FfiDirection,
@@ -170,6 +181,7 @@ pub enum FfiEvent {
         target: String,
         ok: bool,
         message: String,
+        files: Vec<String>,
     },
     Paired {
         device: FfiTrustedInfo,
@@ -210,6 +222,26 @@ fn map_event(ev: Event) -> FfiEvent {
                 .collect(),
             total_bytes,
         },
+        Event::TransferStarted {
+            transfer_id,
+            direction,
+            target,
+            files,
+            total,
+        } => FfiEvent::TransferStarted {
+            transfer_id,
+            direction: map_direction(direction),
+            target,
+            files,
+            total,
+        },
+        Event::Paused {
+            transfer_id,
+            paused,
+        } => FfiEvent::Paused {
+            transfer_id,
+            paused,
+        },
         Event::Progress {
             transfer_id,
             direction,
@@ -229,12 +261,14 @@ fn map_event(ev: Event) -> FfiEvent {
             target,
             ok,
             message,
+            files,
         } => FfiEvent::Finished {
             transfer_id,
             direction: map_direction(direction),
             target,
             ok,
             message,
+            files,
         },
         Event::Paired(info) => FfiEvent::Paired {
             device: FfiTrustedInfo::from(info),
@@ -391,6 +425,26 @@ impl FfiService {
 
     pub fn device_id(&self) -> Result<String, FfiError> {
         Ok(self.handle()?.device_id())
+    }
+
+    pub fn device_name(&self) -> Result<String, FfiError> {
+        Ok(self.handle()?.device_name())
+    }
+
+    pub fn set_device_name(&self, name: String) -> Result<String, FfiError> {
+        self.handle()?
+            .set_device_name(name)
+            .map_err(|e| FfiError::Msg {
+                msg: format!("{e:#}"),
+            })
+    }
+
+    pub fn set_transfer_paused(&self, transfer_id: u64, paused: bool) -> Result<bool, FfiError> {
+        Ok(self.handle()?.set_transfer_paused(transfer_id, paused))
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: u64) -> Result<bool, FfiError> {
+        Ok(self.handle()?.cancel_transfer(transfer_id))
     }
 
     pub fn pair_with_uri(&self, uri: String) -> Result<(), FfiError> {

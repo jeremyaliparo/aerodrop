@@ -47,6 +47,12 @@ enum Cmd {
         block_kib: u32,
         #[arg(long)]
         sweep: bool,
+        /// Use high-entropy pseudo-random payload (measures raw transport without LZ4 gain).
+        #[arg(long)]
+        incompressible: bool,
+        /// Disable LZ4 block compression.
+        #[arg(long)]
+        no_compress: bool,
     },
     /// Accept one transfer and exit (pair token printed for send --token).
     Serve {
@@ -129,7 +135,13 @@ fn ephemeral_identity(tag: &str) -> Result<(PathBuf, Identity)> {
     Ok((dir, id))
 }
 
-async fn selftest_once(bytes: u64, streams: usize, block_size: u32) -> Result<(u64, f64)> {
+async fn selftest_once(
+    bytes: u64,
+    streams: usize,
+    block_size: u32,
+    incompressible: bool,
+    no_compress: bool,
+) -> Result<(u64, f64)> {
     let (_rdir, _rid) = ephemeral_identity("recv")?;
     let dir = _rdir.clone();
     let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
@@ -167,7 +179,12 @@ async fn selftest_once(bytes: u64, streams: usize, block_size: u32) -> Result<(u
         is_dir: false,
         size: bytes,
     }];
-    let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(Arc::new(MemorySource::new(bytes)))];
+    let src: Arc<dyn BlockSource> = if incompressible {
+        Arc::new(MemorySource::with_incompressible(bytes))
+    } else {
+        Arc::new(MemorySource::new(bytes))
+    };
+    let sources: Vec<Option<Arc<dyn BlockSource>>> = vec![Some(src)];
     let t0 = Instant::now();
     let sent = connect_and_send(
         qr.addr,
@@ -179,6 +196,9 @@ async fn selftest_once(bytes: u64, streams: usize, block_size: u32) -> Result<(u
             progress: None,
             streams,
             block_size,
+            disable_compression: no_compress,
+            force_v3: false,
+            control: None,
         },
     )
     .await?;
@@ -421,6 +441,7 @@ async fn send(args: SendArgs) -> Result<()> {
             progress: None,
             streams: streams as usize,
             block_size,
+            ..Default::default()
         },
     )
     .await?;
@@ -479,13 +500,17 @@ async fn main() -> Result<()> {
             streams,
             block_kib,
             sweep,
+            incompressible,
+            no_compress,
         } => {
             let block_size = block_bytes(block_kib)?;
             if sweep {
                 let n = bytes.unwrap_or(268_435_456);
                 let mut rows: Vec<(u64, u64, f64, f64, f64)> = Vec::new();
                 for k in [1u64, 2, 4, 8] {
-                    let (done, secs) = selftest_once(n, k as usize, block_size).await?;
+                    let (done, secs) =
+                        selftest_once(n, k as usize, block_size, incompressible, no_compress)
+                            .await?;
                     let (mb, mib) = rate(done, secs);
                     rows.push((k, done, secs, mb, mib));
                 }
@@ -507,7 +532,9 @@ async fn main() -> Result<()> {
                 Ok(())
             } else {
                 let n = bytes.unwrap_or(536_870_912);
-                let (done, secs) = selftest_once(n, streams as usize, block_size).await?;
+                let (done, secs) =
+                    selftest_once(n, streams as usize, block_size, incompressible, no_compress)
+                        .await?;
                 let (mb, mib) = rate(done, secs);
                 println!("selftest ok: {done} bytes in {secs:.3}s = {mb:.2} MB/s ({mib:.2} MiB/s)");
                 Ok(())

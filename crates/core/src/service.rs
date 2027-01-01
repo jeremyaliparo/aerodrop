@@ -595,6 +595,20 @@ impl ServiceHandle {
     }
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        for (_, tx) in self.shared.offers.lock().unwrap().drain() {
+            let _ = tx.send(false);
+        }
+        let controls: Vec<Arc<TransferControl>> = self
+            .shared
+            .controls
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for c in controls {
+            c.cancel();
+        }
         if let Some(h) = self.shared.mdns_browse_handle.lock().unwrap().take() {
             h.abort();
         }
@@ -604,6 +618,18 @@ impl ServiceHandle {
         }
         for h in self.shared.abort_handles.lock().unwrap().drain(..) {
             h.abort();
+        }
+    }
+    /// Shut down the service and wait briefly for active transfers to abort and
+    /// delete partial files before process exit.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        self.shutdown();
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if self.shared.controls.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
     /// Pair this device with a server described by its QR info; stores the result.
@@ -1269,9 +1295,11 @@ async fn outbound_items(shared: Arc<Shared>, target_id: String, items: Vec<SendI
 }
 
 async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
-    match expand_paths(&paths) {
-        Ok((entries, sources)) => outbound_entries(shared, target_id, entries, sources).await,
-        Err(e) => {
+    let paths_clone = paths.clone();
+    let expanded = tokio::task::spawn_blocking(move || expand_paths(&paths_clone)).await;
+    match expanded {
+        Ok(Ok((entries, sources))) => outbound_entries(shared, target_id, entries, sources).await,
+        Ok(Err(e)) => {
             let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
             let files: Vec<String> = paths
                 .iter()
@@ -1284,6 +1312,22 @@ async fn outbound(shared: Arc<Shared>, target_id: String, paths: Vec<PathBuf>) {
                 target: target_id,
                 ok: false,
                 message: format!("expand failed: {e:#}"),
+                files,
+            });
+        }
+        Err(e) => {
+            let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+            let files: Vec<String> = paths
+                .iter()
+                .take(MAX_EVENT_FILES)
+                .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                .collect();
+            shared.emit(Event::Finished {
+                transfer_id,
+                direction: Direction::Outgoing,
+                target: target_id,
+                ok: false,
+                message: format!("expand task failed: {e}"),
                 files,
             });
         }
@@ -3377,13 +3421,13 @@ mod tests {
                 .await
             });
             let tid = loop {
-                match a.rx.recv().await.expect("event channel open") {
-                    Event::TransferStarted {
-                        transfer_id,
-                        direction: Direction::Incoming,
-                        ..
-                    } => break transfer_id,
-                    _ => {}
+                if let Event::TransferStarted {
+                    transfer_id,
+                    direction: Direction::Incoming,
+                    ..
+                } = a.rx.recv().await.expect("event channel open")
+                {
+                    break transfer_id;
                 }
             };
             assert!(a.handle.cancel_transfer(tid));
@@ -3623,5 +3667,81 @@ mod tests {
         // Default route breaks ties between two physical LAN interfaces.
         let dual = vec![("wlan0".into(), wifi), ("eth0".into(), eth)];
         assert_eq!(pick_best_lan_ip(&dual, Some(eth)), Some(eth));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_active_transfer_and_cleans_partials() {
+        struct GateSource {
+            len: u64,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl BlockSource for GateSource {
+            fn len(&self) -> u64 {
+                self.len
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                buf.fill(0x33);
+                Ok(buf.len())
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let (_td, hello, _auth) = paired_client(&a, "sender").await;
+            let qr = a.handle.pairing_qr();
+            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let src = Arc::new(GateSource {
+                len: 3 * 1024 * 1024,
+                gate: gate.clone(),
+            });
+            let task = tokio::spawn(async move {
+                connect_and_send(
+                    qr.addr,
+                    qr.fp,
+                    &hello,
+                    vec![Entry {
+                        rel_path: "shutdown_part.bin".into(),
+                        is_dir: false,
+                        size: 3 * 1024 * 1024,
+                    }],
+                    vec![Some(src as Arc<dyn BlockSource>)],
+                    crate::transfer::SendOpts {
+                        progress: None,
+                        streams: 2,
+                        block_size: DEFAULT_BLOCK_SIZE,
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            loop {
+                if let Event::TransferStarted {
+                    direction: Direction::Incoming,
+                    ..
+                } = a.rx.recv().await.expect("event channel open")
+                {
+                    break;
+                }
+            }
+            let h = a.handle.clone();
+            tokio::task::spawn_blocking(move || h.shutdown_and_wait(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            {
+                let (lock, cv) = &*gate;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            assert!(task.await.unwrap().is_err());
+            assert!(!a.downloads().join("shutdown_part.bin").exists());
+            assert!(walk_parts(&a.downloads()).is_empty());
+        })
+        .await
+        .unwrap();
     }
 }

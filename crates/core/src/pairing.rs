@@ -53,9 +53,8 @@ fn hex32(s: &str, field: &str) -> Result<[u8; 32]> {
 impl PairingQr {
     pub fn uri(&self) -> String {
         format!(
-            "aerodrop://{}:{}?fp={}&t={}&id={}&n={}",
-            self.ip,
-            self.port,
+            "aerodrop://{}?fp={}&t={}&id={}&n={}",
+            SocketAddr::new(self.ip, self.port),
             hex::encode(self.fp),
             hex::encode(self.token),
             self.id,
@@ -123,6 +122,21 @@ mod tests {
             uri.starts_with("aerodrop://192.168.1.20:47820?fp="),
             "{uri}"
         );
+        assert_eq!(PairingQr::parse(&uri).unwrap(), q);
+    }
+
+    #[test]
+    fn roundtrip_ipv6() {
+        let q = PairingQr {
+            ip: "2001:db8::1".parse().unwrap(),
+            port: 47820,
+            fp: [3u8; 32],
+            token: [5u8; 32],
+            id: "v6node".into(),
+            name: "IPv6 Peer".into(),
+        };
+        let uri = q.uri();
+        assert!(uri.starts_with("aerodrop://[2001:db8::1]:47820?fp="), "{uri}");
         assert_eq!(PairingQr::parse(&uri).unwrap(), q);
     }
 

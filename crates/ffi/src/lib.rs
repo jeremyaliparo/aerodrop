@@ -335,13 +335,19 @@ pub struct FfiSendItem {
 struct Inner {
     handle: Option<ServiceHandle>,
     runtime: Option<tokio::runtime::Runtime>,
+    events_tx: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
     forwarder: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(uniffi::Object)]
 pub struct FfiService {
     inner: Mutex<Inner>,
-    listener: Arc<dyn FfiEventListener>,
+}
+
+impl Drop for FfiService {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl FfiService {
@@ -390,9 +396,9 @@ impl FfiService {
                 Some(Arc::new(TargetAdapter { inner: t }) as Arc<dyn ReceiveTarget>);
         }
         let handle = runtime
-            .block_on(Service::start(cfg, etx))
+            .block_on(Service::start(cfg, etx.clone()))
             .map_err(|e| FfiError::from(format!("{e:#}")))?;
-        let listener_fwd = listener.clone();
+        let listener_fwd = listener;
         let forwarder = std::thread::spawn(move || {
             while let Some(ev) = erx.blocking_recv() {
                 listener_fwd.on_event(map_event(ev));
@@ -402,9 +408,9 @@ impl FfiService {
             inner: Mutex::new(Inner {
                 handle: Some(handle),
                 runtime: Some(runtime),
+                events_tx: Some(etx),
                 forwarder: Some(forwarder),
             }),
-            listener,
         }))
     }
 
@@ -452,23 +458,25 @@ impl FfiService {
             name: parsed.name.clone(),
         };
         let handle = self.handle()?;
-        let runtime = {
+        let (runtime, events_tx) = {
             let inner = self
                 .inner
                 .lock()
                 .map_err(|_| FfiError::from("lock poisoned"))?;
-            inner
+            let rt = inner
                 .runtime
                 .as_ref()
                 .map(|r| r.handle().clone())
-                .ok_or_else(|| FfiError::from("service shut down"))?
+                .ok_or_else(|| FfiError::from("service shut down"))?;
+            let tx = inner
+                .events_tx
+                .clone()
+                .ok_or_else(|| FfiError::from("service shut down"))?;
+            (rt, tx)
         };
-        let listener = self.listener.clone();
         runtime.spawn(async move {
             if let Err(e) = handle.pair_with(&info).await {
-                listener.on_event(FfiEvent::Error {
-                    message: format!("pairing failed: {e:#}"),
-                });
+                let _ = events_tx.send(Event::Error(format!("pairing failed: {e:#}")));
             }
         });
         Ok(())
@@ -488,25 +496,40 @@ impl FfiService {
     pub fn send_items(&self, target: String, items: Vec<FfiSendItem>) -> Result<(), FfiError> {
         #[cfg(unix)]
         {
-            // Validate ALL names before taking ownership of any fd; on failure
-            // close every fd (ownership transferred via detachFd) and bail.
+            fn close_unique_fds(items: &[FfiSendItem]) {
+                let mut closed = std::collections::HashSet::new();
+                for it in items {
+                    if it.fd >= 0 && closed.insert(it.fd) {
+                        // SAFETY: caller transferred ownership of each fd to us
+                        // (documented on FfiSendItem); deduplicated close prevents double-close.
+                        unsafe {
+                            libc::close(it.fd);
+                        }
+                    }
+                }
+            }
+            // Validate ALL names, fd sign, and fd uniqueness before taking ownership
+            // of any fd; on failure close each unique non-negative fd once and bail.
+            let mut seen_fds = std::collections::HashSet::with_capacity(items.len());
             for item in &items {
                 let single_name = !item.name.is_empty()
                     && !item.name.contains('/')
                     && !item.name.contains('\\')
                     && aerodrop_core::paths::sanitize_rel_path(&item.name).is_ok();
                 if !single_name {
-                    for it in &items {
-                        // SAFETY: caller transferred ownership of each fd to us
-                        // (documented on FfiSendItem); close releases it.
-                        unsafe {
-                            libc::close(it.fd);
-                        }
-                    }
+                    close_unique_fds(&items);
                     return Err(FfiError::from(format!(
                         "invalid file name: {:?}",
                         item.name
                     )));
+                }
+                if item.fd < 0 {
+                    close_unique_fds(&items);
+                    return Err(FfiError::from(format!("invalid fd {}", item.fd)));
+                }
+                if !seen_fds.insert(item.fd) {
+                    close_unique_fds(&items);
+                    return Err(FfiError::from(format!("duplicate fd {}", item.fd)));
                 }
             }
             let mut send_items = Vec::with_capacity(items.len());
@@ -514,17 +537,12 @@ impl FfiService {
                 // SAFETY: fcntl(F_GETFD) validates the fd is open before wrapping.
                 let valid = unsafe { libc::fcntl(item.fd, libc::F_GETFD) } != -1;
                 if !valid {
-                    // Close all not-yet-wrapped fds; already-wrapped sources in
+                    // Close all not-yet-wrapped unique fds; already-wrapped sources in
                     // `send_items` close their fds when dropped on return.
-                    for it in &items[i..] {
-                        // SAFETY: fds are owned by us (detachFd); safe to close.
-                        unsafe {
-                            libc::close(it.fd);
-                        }
-                    }
+                    close_unique_fds(&items[i..]);
                     return Err(FfiError::from(format!("invalid fd {}", item.fd)));
                 }
-                // SAFETY: fd validated open above; ownership transferred to us.
+                // SAFETY: fd validated open and unique above; ownership transferred to us.
                 let source: Arc<dyn BlockSource> =
                     Arc::new(unsafe { FdSource::from_raw_fd(item.fd, item.size) });
                 send_items.push(SendItem {
@@ -585,13 +603,14 @@ impl FfiService {
             Ok(g) => g,
             Err(_) => return,
         };
+        let _ = inner.events_tx.take();
         if let Some(handle) = inner.handle.take() {
             handle.shutdown();
         }
         if let Some(runtime) = inner.runtime.take() {
             runtime.shutdown_background();
         }
-        // Detach the forwarder thread; it exits once the event channel closes.
+        // Detach the forwarder thread; it exits once all event senders drop.
         let _ = inner.forwarder.take();
     }
 }
@@ -805,6 +824,29 @@ mod tests {
             assert_eq!(unsafe { libc::fcntl(fd1, libc::F_GETFD) }, -1);
             // SAFETY: same as above.
             assert_eq!(unsafe { libc::fcntl(fd2, libc::F_GETFD) }, -1);
+
+            // Duplicate fd must be rejected and closed once without double-close.
+            let dup_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            assert!(dup_fd >= 0);
+            let err_dup = b
+                .send_items(
+                    a.device_id().unwrap(),
+                    vec![
+                        FfiSendItem {
+                            name: "first.bin".into(),
+                            size: 0,
+                            fd: dup_fd,
+                        },
+                        FfiSendItem {
+                            name: "second.bin".into(),
+                            size: 0,
+                            fd: dup_fd,
+                        },
+                    ],
+                )
+                .unwrap_err();
+            assert!(err_dup.message().contains("duplicate fd"), "{err_dup}");
+            assert_eq!(unsafe { libc::fcntl(dup_fd, libc::F_GETFD) }, -1);
         }
 
         a.shutdown();

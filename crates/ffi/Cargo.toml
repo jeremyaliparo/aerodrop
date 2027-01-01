@@ -10,10 +10,15 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
 
 [dependencies]
 aerodrop-core = { path = "../core" }
-uniffi = { version = "0.33", features = ["cli"] }
+uniffi = "0.33"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 hex = "0.4"
 thiserror = "2"

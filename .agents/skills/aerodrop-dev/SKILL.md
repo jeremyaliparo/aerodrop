@@ -33,7 +33,7 @@ After modifying `crates/ffi/src/lib.rs`, regenerate bindings into `android/app/s
 
 ```bash
 cargo build --release -p aerodrop-ffi
-cargo run -p aerodrop-ffi --bin uniffi-bindgen -- generate \
+cargo run -p aerodrop-ffi --features bindgen --bin uniffi-bindgen -- generate \
   --library ../.cargo-target/release/libaerodrop_ffi.so \
   --language kotlin \
   --out-dir android/app/src/main/java/com/aerodrop/ffi/generated

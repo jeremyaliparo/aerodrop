@@ -2,7 +2,11 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 fn is_reserved(component: &str) -> bool {
-    let base = component.split('.').next().unwrap_or("");
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     let base = base.to_ascii_uppercase();
     matches!(
         base.as_str(),
@@ -53,7 +57,7 @@ pub fn sanitize_rel_path(rel: &str) -> Result<String> {
         if comp == "." || comp == ".." {
             bail!("dot component in path: {rel:?}");
         }
-        if comp.chars().count() > 255 {
+        if comp.len() > 255 {
             bail!("component too long: {rel:?}");
         }
         if comp.ends_with('.') || comp.ends_with(' ') {
@@ -74,7 +78,7 @@ pub fn sanitize_rel_path(rel: &str) -> Result<String> {
     Ok(normalized)
 }
 
-fn with_suffix(path: &Path, n: u64) -> PathBuf {
+fn bump_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let name = path
         .file_name()
@@ -85,22 +89,15 @@ fn with_suffix(path: &Path, n: u64) -> PathBuf {
         _ => (&name[..], ""),
     };
     // `a (1).txt` -> `a (2).txt` rather than `a (1) (1).txt`
-    let base = if stem.ends_with(')') {
+    if stem.ends_with(')') {
         if let Some(open) = stem.rfind(" (") {
             let num = &stem[open + 2..stem.len() - 1];
             if let Ok(cur) = num.parse::<u64>() {
-                if cur == n.saturating_sub(1) || n == 1 {
-                    // continue numbering from existing suffix
-                    let next = if n == 1 { cur + 1 } else { n };
-                    return parent.join(format!("{}{} ({}){}", &stem[..open], "", next, ext));
-                }
+                return parent.join(format!("{} ({}){}", &stem[..open], cur + 1, ext));
             }
         }
-        stem
-    } else {
-        stem
-    };
-    parent.join(format!("{} ({}){}", base, n, ext))
+    }
+    parent.join(format!("{stem} (1){ext}"))
 }
 
 /// A path under `dest_root` for `rel` that does not exist yet (never overwrites).
@@ -110,17 +107,10 @@ pub fn unique_path(dest_root: &Path, rel: &str) -> PathBuf {
     for comp in rel.split(['/', '\\']).filter(|c| !c.is_empty()) {
         candidate.push(comp);
     }
-    if !candidate.exists() {
-        return candidate;
+    while std::fs::symlink_metadata(&candidate).is_ok() {
+        candidate = bump_path(&candidate);
     }
-    let mut n = 1u64;
-    loop {
-        let c = with_suffix(&candidate, n);
-        if !c.exists() {
-            return c;
-        }
-        n += 1;
-    }
+    candidate
 }
 
 #[cfg(test)]
@@ -168,6 +158,8 @@ mod tests {
             "COM1",
             "lpt9.dat",
             "dir/CON.txt",
+            "CON .txt",
+            "NUL  .dat",
             "trailing.",
             "trailing ",
             "dir./x",
@@ -180,6 +172,7 @@ mod tests {
             assert!(sanitize_rel_path(bad).is_err(), "should reject {bad:?}");
         }
         assert!(sanitize_rel_path(&"a".repeat(256)).is_err());
+        assert!(sanitize_rel_path(&"é".repeat(130)).is_err(), "UTF-8 >255 bytes");
         let long = format!("{}/{}", "a".repeat(100), "b".repeat(150));
         assert!(sanitize_rel_path(&long).is_err(), "total >240 utf16");
     }
@@ -193,6 +186,8 @@ mod tests {
         fs::write(root.join("a (1).txt"), b"x").unwrap();
         assert_eq!(unique_path(root, "a.txt"), root.join("a (2).txt"));
         assert_eq!(unique_path(root, "a (1).txt"), root.join("a (2).txt"));
+        fs::write(root.join("a (2).txt"), b"x").unwrap();
+        assert_eq!(unique_path(root, "a (1).txt"), root.join("a (3).txt"));
         fs::write(root.join("notes"), b"x").unwrap();
         assert_eq!(unique_path(root, "notes"), root.join("notes (1)"));
         assert_eq!(

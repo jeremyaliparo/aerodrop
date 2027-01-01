@@ -207,7 +207,7 @@ impl BlockSource for MemorySource {
         let mut done = 0usize;
         while done < want {
             let pos = ((offset + done as u64) % blen) as usize;
-            let n = want.min(self.buf.len() - pos);
+            let n = (want - done).min(self.buf.len() - pos);
             buf[done..done + n].copy_from_slice(&self.buf[pos..pos + n]);
             done += n;
         }
@@ -361,5 +361,18 @@ mod tests {
         sink.write_at(0, &payload).unwrap();
         drop(sink);
         assert_eq!(std::fs::read(&out).unwrap(), payload);
+    }
+
+    #[test]
+    fn memory_source_read_at_wraps_across_buffer_boundary() {
+        let src = MemorySource::with_pattern(10 * 1024 * 1024);
+        let start = (4 * 1024 * 1024 - 123) as u64;
+        let len = 1024 * 1024usize;
+        let mut buf = vec![0u8; len];
+        assert_eq!(src.read_at(start, &mut buf).unwrap(), len);
+        for (i, &b) in buf.iter().enumerate() {
+            let pos = ((start + i as u64) % (4 * 1024 * 1024)) as usize;
+            assert_eq!(b, (pos % 251) as u8, "mismatch at offset {i}");
+        }
     }
 }

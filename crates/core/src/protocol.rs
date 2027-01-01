@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_CONTROL: u32 = 64 * 1024 * 1024;
+pub const MAX_PRE_AUTH_CONTROL: u32 = 4 * 1024;
+pub const MAX_OFFER_CONTROL: u32 = 16 * 1024 * 1024;
+pub const MAX_SMALL_CONTROL: u32 = 1024 * 1024;
+pub const MAX_OFFER_ENTRIES: usize = 100_000;
+pub const MAX_TOTAL_BLOCKS: u32 = 2_000_000;
 pub const MAX_BLOCK: u32 = 16 * 1024 * 1024;
 pub const TAG_CONTROL: u8 = 0x01;
 pub const TAG_DATA: u8 = 0x02;
@@ -95,16 +100,22 @@ impl BlockLayout {
         if block_size == 0 || block_size > MAX_BLOCK {
             bail!("invalid block_size {block_size}");
         }
+        if entries.len() > MAX_OFFER_ENTRIES {
+            bail!("too many entries: {}", entries.len());
+        }
         let mut first = Vec::with_capacity(entries.len());
         let mut total: u64 = 0;
         for e in &entries {
             first.push(total as u32);
             if !e.is_dir {
-                total += e.size.div_ceil(block_size as u64);
+                let blocks = e.size.div_ceil(block_size as u64);
+                total = total
+                    .checked_add(blocks)
+                    .ok_or_else(|| anyhow::anyhow!("block count overflow"))?;
+                if total > MAX_TOTAL_BLOCKS as u64 {
+                    bail!("too many blocks: {total}");
+                }
             }
-        }
-        if total > u32::MAX as u64 {
-            bail!("too many blocks");
         }
         Ok(Self {
             entries,
@@ -160,7 +171,10 @@ pub async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, msg: &Message) -> R
     Ok(())
 }
 
-pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<Message> {
+pub async fn read_message_limited<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_len: u32,
+) -> Result<Message> {
     let mut tag = [0u8; 1];
     r.read_exact(&mut tag).await?;
     if tag[0] != TAG_CONTROL {
@@ -169,12 +183,19 @@ pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<Message> {
     let mut lenb = [0u8; 4];
     r.read_exact(&mut lenb).await?;
     let len = u32::from_be_bytes(lenb);
-    if len > MAX_CONTROL {
-        bail!("control frame too large: {len}");
+    if len > max_len {
+        bail!("control frame too large: {len} > {max_len}");
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf).await?;
+    let mut buf = Vec::with_capacity((len as usize).min(64 * 1024));
+    let n = (&mut *r).take(len as u64).read_to_end(&mut buf).await?;
+    if n != len as usize {
+        bail!("truncated control frame: {n} < {len}");
+    }
     Ok(postcard::from_bytes(&buf)?)
+}
+
+pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<Message> {
+    read_message_limited(r, MAX_CONTROL).await
 }
 
 /// Write the 9-byte data frame header with explicit tag (`TAG_DATA` or
@@ -380,5 +401,36 @@ mod tests {
         assert_eq!(hdr[0], TAG_DATA_LZ4);
         assert_eq!(u32::from_be_bytes(hdr[1..5].try_into().unwrap()), 42);
         assert_eq!(u32::from_be_bytes(hdr[5..9].try_into().unwrap()), 1234);
+    }
+
+    #[test]
+    fn layout_rejects_overflow_and_excessive_blocks() {
+        assert!(BlockLayout::new(vec![entry(u64::MAX), entry(u64::MAX)], 1).is_err());
+        assert!(BlockLayout::new(vec![entry(MAX_TOTAL_BLOCKS as u64 + 1)], 1).is_err());
+        let too_many: Vec<Entry> = (0..=MAX_OFFER_ENTRIES).map(|_| dir()).collect();
+        assert!(BlockLayout::new(too_many, 1024).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_message_limited_enforces_cap_and_truncation() {
+        let (mut a, mut b) = duplex(1024);
+        a.write_all(&[TAG_CONTROL]).await.unwrap();
+        a.write_all(&(MAX_PRE_AUTH_CONTROL + 1).to_be_bytes())
+            .await
+            .unwrap();
+        a.flush().await.unwrap();
+        assert!(read_message_limited(&mut b, MAX_PRE_AUTH_CONTROL)
+            .await
+            .is_err());
+
+        let (mut a, mut b) = duplex(1024);
+        a.write_all(&[TAG_CONTROL]).await.unwrap();
+        a.write_all(&(1024u32 * 1024).to_be_bytes()).await.unwrap();
+        a.write_all(&[0u8; 10]).await.unwrap();
+        drop(a);
+        let err = read_message_limited(&mut b, MAX_CONTROL)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
 }

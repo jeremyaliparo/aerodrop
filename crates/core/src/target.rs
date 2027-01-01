@@ -22,6 +22,10 @@ struct OpenEntry {
     fin: PathBuf,
 }
 
+fn path_occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 fn part_path(final_path: &Path) -> PathBuf {
     let mut s = final_path.as_os_str().to_os_string();
     s.push(".aerodrop-part");
@@ -66,25 +70,6 @@ impl DirTarget {
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, OpenEntry>> {
         self.open_files.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn unique_final(&self, rel_path: &str) -> PathBuf {
-        let reserved: Vec<PathBuf> = self.lock().values().map(|e| e.fin.clone()).collect();
-        let mut candidate = self.dest_root.clone();
-        for comp in rel_path.split('/').filter(|c| !c.is_empty()) {
-            candidate.push(comp);
-        }
-        loop {
-            if candidate.is_dir() {
-                return candidate;
-            }
-            if candidate.exists() || part_path(&candidate).exists() || reserved.contains(&candidate)
-            {
-                candidate = bump(&candidate);
-            } else {
-                return candidate;
-            }
-        }
-    }
 }
 
 impl ReceiveTarget for DirTarget {
@@ -94,14 +79,45 @@ impl ReceiveTarget for DirTarget {
         rel_path: &str,
         size: u64,
     ) -> std::result::Result<Arc<dyn BlockSink>, String> {
-        let fin = self.unique_final(rel_path);
-        if let Some(parent) = fin.parent() {
+        let mut candidate = self.dest_root.clone();
+        for comp in rel_path.split('/').filter(|c| !c.is_empty()) {
+            candidate.push(comp);
+        }
+        if let Some(parent) = candidate.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let part = part_path(&fin);
-        let sink = FileSink::create(&part, size).map_err(|e| e.to_string())?;
-        self.lock().insert(file_id, OpenEntry { part, fin });
-        Ok(Arc::new(sink))
+        loop {
+            let (fin, part) = {
+                let mut guard = self.lock();
+                while path_occupied(&candidate)
+                    || path_occupied(&part_path(&candidate))
+                    || guard.values().any(|e| e.fin == candidate)
+                {
+                    candidate = bump(&candidate);
+                }
+                let fin = candidate.clone();
+                let part = part_path(&fin);
+                guard.insert(
+                    file_id,
+                    OpenEntry {
+                        part: part.clone(),
+                        fin: fin.clone(),
+                    },
+                );
+                (fin, part)
+            };
+            match FileSink::create_new(&part, size) {
+                Ok(sink) => return Ok(Arc::new(sink)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    self.lock().remove(&file_id);
+                    candidate = bump(&fin);
+                }
+                Err(e) => {
+                    self.lock().remove(&file_id);
+                    return Err(e.to_string());
+                }
+            }
+        }
     }
 
     fn commit(&self, file_id: u64) -> std::result::Result<(), String> {
@@ -130,5 +146,71 @@ impl ReceiveTarget for DirTarget {
         if let Some(entry) = self.lock().remove(&file_id) {
             let _ = std::fs::remove_file(&entry.part);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_collision_bumps_to_unique_filename() {
+        let td = tempfile::tempdir().unwrap();
+        let dest = td.path().to_path_buf();
+        let dir_path = dest.join("foo.txt");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        std::fs::write(dir_path.join("child"), b"keep").unwrap();
+
+        let target = DirTarget::new(dest.clone());
+        let sink = target.open(1, "foo.txt", 4).unwrap();
+        sink.write_at(0, b"data").unwrap();
+        drop(sink);
+        target.commit(1).unwrap();
+
+        assert!(dir_path.is_dir());
+        assert_eq!(std::fs::read(dir_path.join("child")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dest.join("foo (1).txt")).unwrap(), b"data");
+        let leftovers: Vec<_> = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".aerodrop-part"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn concurrent_opens_produce_distinct_files() {
+        let td = tempfile::tempdir().unwrap();
+        let dest = td.path().to_path_buf();
+        let target = Arc::new(DirTarget::new(dest.clone()));
+
+        let handles: Vec<_> = (0u64..8)
+            .map(|id| {
+                let t = target.clone();
+                std::thread::spawn(move || {
+                    let sink = t.open(id, "same.txt", 4).unwrap();
+                    let bytes = (id as u32).to_le_bytes();
+                    sink.write_at(0, &bytes).unwrap();
+                    drop(sink);
+                    id
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let id = h.join().unwrap();
+            target.commit(id).unwrap();
+        }
+
+        let mut got = Vec::new();
+        for entry in std::fs::read_dir(&dest).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".aerodrop-part"), "leftover part {name}");
+            let data = std::fs::read(entry.path()).unwrap();
+            got.push(u32::from_le_bytes(data.try_into().unwrap()));
+        }
+        got.sort();
+        assert_eq!(got, (0u32..8).collect::<Vec<_>>());
     }
 }

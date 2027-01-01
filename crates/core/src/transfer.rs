@@ -1,9 +1,9 @@
 use crate::io::{BlockSink, BlockSource, NullSink};
 use crate::lz4;
 use crate::protocol::{
-    bitset_has, read_message, write_data_header_with_tag, write_message, BlockLayout, Entry,
-    Message, DATA_HEADER_LEN, INLINE_MAX_BYTES, MAX_BLOCK, MAX_CONTROL, PROTOCOL_V3,
-    PROTOCOL_VERSION, TAG_CONTROL, TAG_DATA, TAG_DATA_LZ4,
+    bitset_has, read_message_limited, write_data_header_with_tag, write_message, BlockLayout,
+    Entry, Message, DATA_HEADER_LEN, INLINE_MAX_BYTES, MAX_BLOCK, MAX_CONTROL, MAX_SMALL_CONTROL,
+    PROTOCOL_V3, PROTOCOL_VERSION, TAG_CONTROL, TAG_DATA, TAG_DATA_LZ4,
 };
 use anyhow::{bail, Result};
 use ring::rand::SecureRandom as _;
@@ -12,20 +12,30 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
 
 pub const BLOCK_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_BLOCK_SIZE: u32 = 1024 * 1024;
 /// Default parallel data streams. On shared 5 GHz Wi-Fi each stream caps at
-/// ~5–9 MB/s, so aggregate scales with K: measured PC→phone K=4 23 MB/s →
-/// K=24 60–65 MB/s, phone→PC K=4 32 MB/s → K=24 58 MB/s.
+/// ~5-9 MB/s, so aggregate scales with K: measured PC->phone K=4 23 MB/s ->
+/// K=24 60-65 MB/s, phone->PC K=4 32 MB/s -> K=24 58 MB/s.
 pub const DEFAULT_STREAMS: usize = 24;
 /// Above this file count, receiver opens files lazily and closes each sink fd
 /// as soon as its last block finishes writing (keeps open fds far below OS limits).
 pub const LAZY_OPEN_THRESHOLD: usize = 64;
+pub(crate) const MAX_ATTACH_STREAMS: usize = 64;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const OFFER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(75);
+const DONE_TIMEOUT: Duration = Duration::from_secs(60);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const POST_COMPLETE_DRAIN: Duration = Duration::from_secs(10);
+const OPEN_STRIPES: usize = 64;
 
 pub type ProgressFn = Arc<dyn Fn(u64) + Send + Sync>;
 pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
@@ -266,11 +276,16 @@ pub(crate) async fn tls_client_with_cfg(
     addr: SocketAddr,
     cfg: Arc<rustls::ClientConfig>,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("connect timed out"))??;
     tune_tcp(&tcp);
     let connector = tokio_rustls::TlsConnector::from(cfg);
     let server_name = rustls::pki_types::ServerName::try_from("aerodrop".to_string())?;
-    Ok(connector.connect(server_name, tcp).await?)
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| anyhow::anyhow!("tls handshake timed out"))??;
+    Ok(tls)
 }
 
 pub(crate) async fn tls_client(
@@ -289,8 +304,19 @@ pub async fn pair(
     hello: &HelloParams,
 ) -> Result<PairedInfo> {
     let mut control = tls_client(addr, pinned_fp).await?;
-    write_message(&mut control, &hello.message(Some(pair_token))).await?;
-    match read_message(&mut control).await? {
+    tokio::time::timeout(
+        IO_IDLE_TIMEOUT,
+        write_message(&mut control, &hello.message(Some(pair_token))),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("pair send timed out"))??;
+    let msg = tokio::time::timeout(
+        IO_IDLE_TIMEOUT,
+        read_message_limited(&mut control, MAX_SMALL_CONTROL),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("pair read timed out"))??;
+    match msg {
         Message::Paired {
             device_id,
             name,
@@ -380,37 +406,55 @@ pub async fn connect_and_send(
     };
     let client_cfg = crate::tls::client_config(pinned_fp)?;
     let mut control = tls_client_with_cfg(addr, client_cfg.clone()).await?;
-    write_message(&mut control, &hello.message_with_version(hello.auth, requested_ver)).await?;
-    write_message(
-        &mut control,
-        &Message::Offer {
-            entries: entries.clone(),
-            block_size,
-        },
+    tokio::time::timeout(
+        IO_IDLE_TIMEOUT,
+        write_message(
+            &mut control,
+            &hello.message_with_version(hello.auth, requested_ver),
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| anyhow::anyhow!("hello send timed out"))??;
+    tokio::time::timeout(
+        IO_IDLE_TIMEOUT,
+        write_message(
+            &mut control,
+            &Message::Offer {
+                entries: entries.clone(),
+                block_size,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("offer send timed out"))??;
 
     let (token, have_blocks, use_v4) = tokio::select! {
         biased;
         _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
-        res = read_message(&mut control) => match res? {
-            Message::Accept {
-                accept: true,
-                token,
-            } => (token, Vec::new(), false),
-            Message::AcceptV4 {
-                accept: true,
-                token,
-                have_blocks,
-            } => (token, have_blocks, !opts.force_v3),
-            Message::Accept { accept: false, .. } | Message::AcceptV4 { accept: false, .. } => {
-                return Ok(SendOutcome::Rejected)
+        res = tokio::time::timeout(
+            OFFER_ACCEPT_TIMEOUT,
+            read_message_limited(&mut control, MAX_SMALL_CONTROL),
+        ) => {
+            let msg = res.map_err(|_| anyhow::anyhow!("offer response timed out"))??;
+            match msg {
+                Message::Accept {
+                    accept: true,
+                    token,
+                } => (token, Vec::new(), false),
+                Message::AcceptV4 {
+                    accept: true,
+                    token,
+                    have_blocks,
+                } => (token, have_blocks, !opts.force_v3),
+                Message::Accept { accept: false, .. } | Message::AcceptV4 { accept: false, .. } => {
+                    return Ok(SendOutcome::Rejected)
+                }
+                Message::Done { ok: false, message } => {
+                    bail!("{}", message.unwrap_or_else(|| "rejected".into()))
+                }
+                other => bail!("expected Accept, got {other:?}"),
             }
-            Message::Done { ok: false, message } => {
-                bail!("{}", message.unwrap_or_else(|| "rejected".into()))
-            }
-            other => bail!("expected Accept, got {other:?}"),
-        },
+        }
     };
 
     let layout = Arc::new(BlockLayout::new(entries.clone(), block_size)?);
@@ -500,7 +544,13 @@ pub async fn connect_and_send(
             let wr = tokio::select! {
                 biased;
                 _ = wait_ctrl_cancel(&opts.control) => Err(anyhow::anyhow!("cancelled")),
-                res = control.write_all(&slab[..frame_len]) => res.map_err(Into::into),
+                res = tokio::time::timeout(
+                    IO_IDLE_TIMEOUT,
+                    control.write_all(&slab[..frame_len]),
+                ) => match res {
+                    Ok(r) => r.map_err(Into::into),
+                    Err(_) => Err(anyhow::anyhow!("inline write timed out")),
+                },
             };
             pool.put(slab);
             wr?;
@@ -510,13 +560,19 @@ pub async fn connect_and_send(
                 p(total);
             }
         }
-        control.flush().await?;
+        tokio::select! {
+            biased;
+            _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
+            res = tokio::time::timeout(IO_IDLE_TIMEOUT, control.flush()) => {
+                res.map_err(|_| anyhow::anyhow!("inline flush timed out"))??;
+            }
+        }
     } else if !needed.is_empty() {
         let streams = effective_streams(opts.streams, remaining_bytes, needed.len() as u32);
         let needed = Arc::new(needed);
         let next = Arc::new(AtomicU32::new(0));
         let total_needed = needed.len() as u32;
-        let mut workers = Vec::with_capacity(streams);
+        let mut workers: JoinSet<Result<()>> = JoinSet::new();
         for _ in 0..streams {
             let (needed, next, sent_bytes, hashes, layout, sources, progress, pool, cfg, ctrl) = (
                 needed.clone(),
@@ -530,9 +586,23 @@ pub async fn connect_and_send(
                 client_cfg.clone(),
                 opts.control.clone(),
             );
-            workers.push(tokio::spawn(async move {
-                let mut stream = tls_client_with_cfg(addr, cfg).await?;
-                write_message(&mut stream, &Message::Attach { token }).await?;
+            workers.spawn(async move {
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = wait_ctrl_cancel(&ctrl) => bail!("cancelled"),
+                    res = tls_client_with_cfg(addr, cfg) => res?,
+                };
+                let attach_msg = Message::Attach { token };
+                tokio::select! {
+                    biased;
+                    _ = wait_ctrl_cancel(&ctrl) => bail!("cancelled"),
+                    res = tokio::time::timeout(
+                        IO_IDLE_TIMEOUT,
+                        write_message(&mut stream, &attach_msg),
+                    ) => {
+                        res.map_err(|_| anyhow::anyhow!("attach send timed out"))??;
+                    }
+                }
                 let mut lz4_scratch = Vec::new();
                 loop {
                     check_cancelled(&ctrl)?;
@@ -571,7 +641,13 @@ pub async fn connect_and_send(
                     let write_res = tokio::select! {
                         biased;
                         _ = wait_ctrl_cancel(&ctrl) => Err(anyhow::anyhow!("cancelled")),
-                        res = stream.write_all(&slab[..frame_len]) => res.map_err(Into::into),
+                        res = tokio::time::timeout(
+                            IO_IDLE_TIMEOUT,
+                            stream.write_all(&slab[..frame_len]),
+                        ) => match res {
+                            Ok(r) => r.map_err(Into::into),
+                            Err(_) => Err(anyhow::anyhow!("data write timed out")),
+                        },
                     };
                     pool.put(slab);
                     write_res?;
@@ -581,32 +657,39 @@ pub async fn connect_and_send(
                         p(total);
                     }
                 }
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
-                // Drain until peer closes so dropping the socket can't RST unread tickets.
-                let mut sink_buf = [0u8; 1024];
-                loop {
-                    match stream.read(&mut sink_buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => continue,
+                let drain = async {
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    // Drain until peer closes so dropping the socket can't RST unread tickets.
+                    let mut sink_buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut sink_buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => continue,
+                        }
                     }
+                };
+                tokio::select! {
+                    biased;
+                    _ = wait_ctrl_cancel(&ctrl) => {}
+                    _ = tokio::time::timeout(DRAIN_TIMEOUT, drain) => {}
                 }
                 Ok::<(), anyhow::Error>(())
-            }));
+            });
         }
         let mut worker_err: Option<anyhow::Error> = None;
-        for w in workers {
-            match w.await {
+        while let Some(res) = workers.join_next().await {
+            match res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    if worker_err.is_none() {
-                        worker_err = Some(e);
-                    }
+                    worker_err = Some(e);
+                    workers.abort_all();
+                    break;
                 }
                 Err(e) => {
-                    if worker_err.is_none() {
-                        worker_err = Some(e.into());
-                    }
+                    worker_err = Some(e.into());
+                    workers.abort_all();
+                    break;
                 }
             }
         }
@@ -617,11 +700,19 @@ pub async fn connect_and_send(
 
     let block_hashes = hashes.into_dense(total_blocks as usize)?;
 
-    write_message(&mut control, &Message::Complete { block_hashes }).await?;
+    tokio::time::timeout(
+        IO_IDLE_TIMEOUT,
+        write_message(&mut control, &Message::Complete { block_hashes }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("complete send timed out"))??;
     let done_msg = tokio::select! {
         biased;
         _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
-        res = read_message(&mut control) => res?,
+        res = tokio::time::timeout(
+            DONE_TIMEOUT,
+            read_message_limited(&mut control, MAX_SMALL_CONTROL),
+        ) => res.map_err(|_| anyhow::anyhow!("done read timed out"))??,
     };
     match done_msg {
         Message::Done { ok: true, .. } => Ok(SendOutcome::Sent {
@@ -666,12 +757,14 @@ struct SinkManager {
     entries: Vec<Entry>,
     sanitized: Vec<String>,
     slots: Mutex<Vec<Option<Arc<dyn BlockSink>>>>,
+    open_stripes: [tokio::sync::Mutex<()>; OPEN_STRIPES],
+    opened_flags: Vec<AtomicBool>,
     remaining_blocks: Vec<AtomicU32>,
     opened: Mutex<Vec<u64>>,
 }
 
 impl SinkManager {
-    fn get_or_open(&self, file_index: usize) -> Result<Arc<dyn BlockSink>> {
+    async fn get_or_open(&self, file_index: usize) -> Result<Arc<dyn BlockSink>> {
         {
             let guard = self.slots.lock().unwrap();
             if let Some(Some(s)) = guard.get(file_index) {
@@ -684,17 +777,42 @@ impl SinkManager {
         if self.discard {
             return Ok(Arc::new(NullSink));
         }
+        let _stripe = self.open_stripes[file_index & (OPEN_STRIPES - 1)]
+            .lock()
+            .await;
+        {
+            let guard = self.slots.lock().unwrap();
+            if let Some(Some(s)) = guard.get(file_index) {
+                return Ok(s.clone());
+            }
+        }
+        if self
+            .opened_flags
+            .get(file_index)
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            bail!("sink for file {file_index} already closed");
+        }
         let t = self
             .target
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("missing receive target"))?;
-        let e = &self.entries[file_index];
-        let rel = &self.sanitized[file_index];
+        let size = self.entries[file_index].size;
+        let rel = self.sanitized[file_index].clone();
         let file_id = file_index as u64;
-        let sink = t
-            .open(file_id, rel, e.size)
-            .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
-        sink.set_len(e.size)?;
+        let sink = tokio::task::spawn_blocking(move || -> Result<Arc<dyn BlockSink>> {
+            let sink = t
+                .open(file_id, &rel, size)
+                .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
+            if let Err(e) = sink.set_len(size) {
+                drop(sink);
+                t.abort(file_id);
+                return Err(e.into());
+            }
+            Ok(sink)
+        })
+        .await??;
+        self.opened_flags[file_index].store(true, Ordering::Release);
         self.opened.lock().unwrap().push(file_id);
         let mut guard = self.slots.lock().unwrap();
         guard[file_index] = Some(sink.clone());
@@ -731,6 +849,16 @@ struct IngestCtx {
     progress: Option<ProgressFn>,
     reorder_tx: Option<mpsc::Sender<PendingWrite>>,
     control: Option<Arc<TransferControl>>,
+    started_at: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl IngestCtx {
+    #[inline]
+    fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(self.started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 async fn ingest_data_frame<S>(
@@ -747,7 +875,14 @@ where
         other => bail!("expected data tag, got {other:#x}"),
     };
     let mut hdr = [0u8; 8];
-    stream.read_exact(&mut hdr).await?;
+    tokio::select! {
+        biased;
+        _ = wait_ctrl_cancel(&ctx.control) => bail!("cancelled"),
+        res = tokio::time::timeout(IO_IDLE_TIMEOUT, stream.read_exact(&mut hdr)) => {
+            res.map_err(|_| anyhow::anyhow!("data header read timed out"))??;
+        }
+    }
+    ctx.touch_activity();
     let block_idx = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
     let wire_len = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
     if wire_len > MAX_BLOCK {
@@ -768,12 +903,25 @@ where
     }
 
     let mut payload = ctx.pool.take(wire_len as usize);
-    if let Err(e) = stream.read_exact(&mut payload[..wire_len as usize]).await {
+    let read_res = tokio::select! {
+        biased;
+        _ = wait_ctrl_cancel(&ctx.control) => Err(anyhow::anyhow!("cancelled")),
+        res = tokio::time::timeout(
+            IO_IDLE_TIMEOUT,
+            stream.read_exact(&mut payload[..wire_len as usize]),
+        ) => match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(anyhow::anyhow!("data payload read timed out")),
+        },
+    };
+    if let Err(e) = read_res {
         ctx.pool.put(payload);
-        return Err(e.into());
+        return Err(e);
     }
+    ctx.touch_activity();
 
-    let sink = ctx.sinks.get_or_open(file_index)?;
+    let sink = ctx.sinks.get_or_open(file_index).await?;
     let expected_usize = expected_len as usize;
     let wire_usize = wire_len as usize;
 
@@ -861,17 +1009,19 @@ where
         let n = tokio::select! {
             biased;
             _ = wait_ctrl_cancel(&ctx.control) => bail!("cancelled"),
-            res = stream.read(&mut tag) => match res {
-                Ok(n) => n,
-                Err(_) if ctx.filled_blocks.load(Ordering::Acquire) == ctx.total_blocks => {
+            res = tokio::time::timeout(IO_IDLE_TIMEOUT, stream.read(&mut tag)) => match res {
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) | Err(_) if ctx.filled_blocks.load(Ordering::Acquire) == ctx.total_blocks => {
                     return Ok(())
                 }
-                Err(e) => return Err(e.into()),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => bail!("data stream timed out"),
             },
         };
         if n == 0 {
             return Ok(());
         }
+        ctx.touch_activity();
         ingest_data_frame(tag[0], &mut stream, &ctx).await?;
     }
 }
@@ -901,7 +1051,7 @@ pub async fn receive_data_phase<S>(
     sanitized: &[String],
     block_size: u32,
     token: [u8; 16],
-    mut attach_rx: mpsc::UnboundedReceiver<ServerStream>,
+    mut attach_rx: mpsc::Receiver<ServerStream>,
     opts: DataPhaseOpts,
 ) -> Result<u64>
 where
@@ -1021,6 +1171,9 @@ where
         cb();
     }
 
+    let opened_flags: Vec<AtomicBool> = (0..entries.len())
+        .map(|i| AtomicBool::new(eager_opened.contains(&(i as u64))))
+        .collect();
     let sink_mgr = Arc::new(SinkManager {
         lazy,
         discard,
@@ -1028,6 +1181,8 @@ where
         entries: entries.to_vec(),
         sanitized: sanitized.to_vec(),
         slots: Mutex::new(eager_sinks),
+        open_stripes: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+        opened_flags,
         remaining_blocks,
         opened: Mutex::new(eager_opened),
     });
@@ -1077,6 +1232,8 @@ where
         (None, None)
     };
 
+    let started_at = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
     let ingest_ctx = Arc::new(IngestCtx {
         layout: layout.clone(),
         sinks: sink_mgr.clone(),
@@ -1089,11 +1246,17 @@ where
         progress: opts.progress.clone(),
         reorder_tx: reorder_tx.clone(),
         control: opts.control.clone(),
+        started_at,
+        last_activity_ms: last_activity_ms.clone(),
     });
 
     let (mut rd, mut wr) = tokio::io::split(control);
     let (tx, mut rx) = oneshot::channel::<Result<Message>>();
     let ctrl_ctx = ingest_ctx.clone();
+    let max_complete_len = ((total_blocks as u64)
+        .saturating_mul(32)
+        .saturating_add(4096))
+    .min(MAX_CONTROL as u64) as u32;
     let ctrl_handle = tokio::spawn(async move {
         let res = async {
             loop {
@@ -1107,17 +1270,29 @@ where
                 match tag[0] {
                     TAG_CONTROL => {
                         let mut lenb = [0u8; 4];
-                        rd.read_exact(&mut lenb).await?;
+                        tokio::time::timeout(IO_IDLE_TIMEOUT, rd.read_exact(&mut lenb))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("control length read timed out"))??;
                         let len = u32::from_be_bytes(lenb);
-                        if len > MAX_CONTROL {
-                            bail!("control frame too large: {len}");
+                        if len > max_complete_len {
+                            bail!("control frame too large: {len} > {max_complete_len}");
                         }
-                        let mut buf = vec![0u8; len as usize];
-                        rd.read_exact(&mut buf).await?;
+                        let mut buf = Vec::with_capacity((len as usize).min(64 * 1024));
+                        let n = tokio::time::timeout(
+                            IO_IDLE_TIMEOUT,
+                            (&mut rd).take(len as u64).read_to_end(&mut buf),
+                        )
+                        .await
+                        .map_err(|_| anyhow::anyhow!("control payload read timed out"))??;
+                        if n != len as usize {
+                            bail!("truncated control frame: {n} < {len}");
+                        }
+                        ctrl_ctx.touch_activity();
                         let msg: Message = postcard::from_bytes(&buf)?;
                         return Ok(msg);
                     }
                     t @ (TAG_DATA | TAG_DATA_LZ4) if use_v4 => {
+                        ctrl_ctx.touch_activity();
                         ingest_data_frame(t, &mut rd, &ctrl_ctx).await?;
                     }
                     other => bail!("unexpected frame tag on control stream: {other:#x}"),
@@ -1131,6 +1306,9 @@ where
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
     let mut complete_hashes: Option<Vec<[u8; 32]>> = None;
     let mut loop_err: Option<String> = None;
+    let mut attached_count: usize = 0;
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    idle_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -1145,21 +1323,61 @@ where
                     Ok(Ok(Message::Complete { block_hashes })) => {
                         complete_hashes = Some(block_hashes);
                     }
-                    Ok(Ok(other)) => loop_err = Some(format!("expected Complete, got {other:?}")),
-                    Ok(Err(e)) => loop_err = Some(format!("{e:#}")),
-                    Err(_) => loop_err = Some("control connection closed".into()),
+                    Ok(Ok(other)) => {
+                        loop_err = Some(format!("expected Complete, got {other:?}"));
+                        tasks.abort_all();
+                    }
+                    Ok(Err(e)) => {
+                        loop_err = Some(format!("{e:#}"));
+                        tasks.abort_all();
+                    }
+                    Err(_) => {
+                        loop_err = Some("control connection closed".into());
+                        tasks.abort_all();
+                    }
                 }
                 break;
             }
             attached = attach_rx.recv() => {
                 match attached {
                     Some(stream) => {
-                        tasks.spawn(data_reader_task(stream, ingest_ctx.clone()));
+                        if attached_count < MAX_ATTACH_STREAMS {
+                            attached_count += 1;
+                            ingest_ctx.touch_activity();
+                            tasks.spawn(data_reader_task(stream, ingest_ctx.clone()));
+                        } else {
+                            drop(stream);
+                        }
                     }
                     None => {
                         loop_err = Some("data channel closed".into());
+                        tasks.abort_all();
                         break;
                     }
+                }
+            }
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        loop_err = Some(format!("data stream failed: {e:#}"));
+                        tasks.abort_all();
+                        break;
+                    }
+                    Err(e) => {
+                        loop_err = Some(format!("data task failed: {e}"));
+                        tasks.abort_all();
+                        break;
+                    }
+                }
+            }
+            _ = idle_tick.tick() => {
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(last_ms) > IO_IDLE_TIMEOUT.as_millis() as u64 {
+                    loop_err = Some("transfer timed out".into());
+                    tasks.abort_all();
+                    break;
                 }
             }
         }
@@ -1168,13 +1386,26 @@ where
     ctrl_handle.abort();
     let _ = ctrl_handle.await;
 
-    while let Some(res) = tasks.join_next().await {
-        if loop_err.is_none() {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => loop_err = Some(format!("data stream failed: {e:#}")),
-                Err(e) => loop_err = Some(format!("data task failed: {e}")),
+    if loop_err.is_some() {
+        tasks.abort_all();
+    }
+    let drain_res = tokio::time::timeout(POST_COMPLETE_DRAIN, async {
+        while let Some(res) = tasks.join_next().await {
+            if loop_err.is_none() {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => loop_err = Some(format!("data stream failed: {e:#}")),
+                    Err(e) => loop_err = Some(format!("data task failed: {e}")),
+                }
             }
+        }
+    })
+    .await;
+    if drain_res.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        if loop_err.is_none() {
+            loop_err = Some("data streams did not close after Complete".into());
         }
     }
     drop(reorder_tx);

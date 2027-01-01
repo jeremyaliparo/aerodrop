@@ -76,6 +76,19 @@ impl FileSink {
         file.set_len(size)?;
         Ok(Self { file })
     }
+
+    pub fn create_new(path: &std::path::Path, size: u64) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        if let Err(e) = file.set_len(size) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(Self { file })
+    }
 }
 
 impl BlockSink for FileSink {
@@ -86,12 +99,25 @@ impl BlockSink for FileSink {
         #[cfg(windows)]
         {
             use std::os::windows::fs::FileExt;
-            self.file.seek_write(buf, offset).map(|_| ())
+            let mut written = 0usize;
+            while written < buf.len() {
+                let n = self
+                    .file
+                    .seek_write(&buf[written..], offset + written as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write_at",
+                    ));
+                }
+                written += n;
+            }
+            Ok(())
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file.write_at(buf, offset).map(|_| ())
+            self.file.write_all_at(buf, offset)
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -317,5 +343,23 @@ mod tests {
         let s = NullSink;
         s.set_len(123).unwrap();
         s.write_at(0, b"x").unwrap();
+    }
+
+    #[test]
+    fn file_sink_create_new_rejects_existing_and_writes_full_buffer() {
+        let td = tempfile::tempdir().unwrap();
+        let existing = td.path().join("exists.bin");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let err = FileSink::create_new(&existing, 16).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        let out = td.path().join("big.bin");
+        let len = 2 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let sink = FileSink::create_new(&out, len as u64).unwrap();
+        sink.write_at(0, &payload).unwrap();
+        drop(sink);
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
     }
 }

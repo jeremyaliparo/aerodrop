@@ -2,7 +2,10 @@ use crate::identity::Identity;
 use crate::io::{BlockSource, FileSource, LazyFileSource};
 use crate::pairing::PairingQr;
 use crate::paths::sanitize_rel_path;
-use crate::protocol::{read_message, write_message, Entry, Message, PROTOCOL_V3, PROTOCOL_VERSION};
+use crate::protocol::{
+    read_message_limited, write_message, BlockLayout, Entry, Message, MAX_OFFER_CONTROL,
+    MAX_OFFER_ENTRIES, MAX_PRE_AUTH_CONTROL, PROTOCOL_V3, PROTOCOL_VERSION,
+};
 use crate::transfer::{
     connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams,
     ProgressFn, SendOutcome, ServerStream, TransferControl, DEFAULT_BLOCK_SIZE,
@@ -113,7 +116,53 @@ pub enum Event {
 
 const MAX_DEVICE_NAME_CHARS: usize = 48;
 const MAX_EVENT_FILES: usize = 50;
+const MAX_CONCURRENT_CONNS: usize = 128;
 const DEVICE_NAME_FILE: &str = "device_name.txt";
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn sanitize_peer_name(raw: &str) -> String {
+    if let Ok(clean) = sanitize_device_name(raw) {
+        return clean;
+    }
+    let filtered: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_DEVICE_NAME_CHARS)
+        .collect();
+    if filtered.is_empty() {
+        "Device".to_string()
+    } else {
+        filtered
+    }
+}
+
+struct ActiveTransferGuard {
+    shared: Arc<Shared>,
+    device_id: String,
+}
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .shared
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.as_deref() == Some(self.device_id.as_str()) {
+            *active = None;
+        }
+    }
+}
 
 /// Validate and normalize a user-chosen device display name.
 pub fn sanitize_device_name(raw: &str) -> anyhow::Result<String> {
@@ -228,7 +277,7 @@ struct Shared {
     pair_token: Mutex<[u8; 32]>,
     addr: SocketAddr,
     events: mpsc::UnboundedSender<Event>,
-    attach_map: Arc<Mutex<HashMap<[u8; 16], mpsc::UnboundedSender<ServerStream>>>>,
+    attach_map: Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<ServerStream>>>>,
     offers: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     controls: Mutex<HashMap<u64, Arc<TransferControl>>>,
     active: Mutex<Option<String>>,
@@ -587,13 +636,19 @@ impl Service {
 
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, cfg: Arc<rustls::ServerConfig>) {
     let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNS));
     while !shared.shutdown.load(Ordering::SeqCst) {
         match listener.accept().await {
             Ok((tcp, _)) => {
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
                 crate::transfer::tune_tcp(&tcp);
                 let sh = shared.clone();
                 let acc = acceptor.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     handle_conn(tcp, acc, sh).await;
                 });
             }
@@ -601,6 +656,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, cfg: Arc<rustls
                 if shared.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }
@@ -613,7 +669,11 @@ async fn handle_conn(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, shared
         Ok(Ok(s)) => s,
         _ => return,
     };
-    let first = match tokio::time::timeout(Duration::from_secs(5), read_message(&mut stream)).await
+    let first = match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_message_limited(&mut stream, MAX_PRE_AUTH_CONTROL),
+    )
+    .await
     {
         Ok(Ok(m)) => m,
         _ => return,
@@ -622,9 +682,9 @@ async fn handle_conn(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, shared
         Message::Attach { token } => {
             let tx = shared.attach_map.lock().unwrap().get(&token).cloned();
             if let Some(tx) = tx {
-                let _ = tx.send(stream);
+                let _ = tx.try_send(stream);
             }
-            // unknown token: drop stream (close)
+            // unknown token or full attach queue: drop stream (close)
         }
         Message::Hello {
             version,
@@ -679,7 +739,8 @@ async fn handle_hello<S>(
     let negotiated_ver = version.min(PROTOCOL_VERSION);
     let peer_ip = peer.map(|a| a.ip());
     // Pairing path.
-    let is_pair_token = matches!(auth, Some(a) if a == *shared.pair_token.lock().unwrap());
+    let is_pair_token =
+        matches!(auth, Some(a) if ct_eq_32(&a, &shared.pair_token.lock().unwrap()));
     if is_pair_token {
         let (Some(server_fp), true) = (server_fp, listen_port > 0) else {
             let _ = write_message(
@@ -692,11 +753,22 @@ async fn handle_hello<S>(
             .await;
             return;
         };
+        if device_id != hex::encode(server_fp) {
+            let _ = write_message(
+                &mut stream,
+                &Message::Done {
+                    ok: false,
+                    message: Some("unauthorized".into()),
+                },
+            )
+            .await;
+            return;
+        }
         // Check + rotate under one lock so a second concurrent Hello with the
         // same token cannot also pair.
         let new_auth = {
             let mut guard = shared.pair_token.lock().unwrap();
-            if auth != Some(*guard) {
+            if !matches!(auth, Some(a) if ct_eq_32(&a, &guard)) {
                 None
             } else {
                 let cur = *guard;
@@ -724,7 +796,9 @@ async fn handle_hello<S>(
             return;
         };
         let last = peer_ip.map(|ip| SocketAddr::new(ip, listen_port));
-        let device = TrustedDevice::new(device_id.clone(), name.clone(), server_fp, new_auth, last);
+        let clean_name = sanitize_peer_name(&name);
+        let device =
+            TrustedDevice::new(device_id.clone(), clean_name, server_fp, new_auth, last);
         if let Err(e) = shared.store.upsert(device.clone()) {
             shared.emit(Event::Error(format!("pairing store failed: {e:#}")));
             let _ = write_message(
@@ -768,6 +842,17 @@ async fn handle_hello<S>(
         .await;
         return;
     };
+    if device_id != dev.device_id {
+        let _ = write_message(
+            &mut stream,
+            &Message::Done {
+                ok: false,
+                message: Some("unauthorized".into()),
+            },
+        )
+        .await;
+        return;
+    }
     let mut trust_dirty = false;
     if let Ok(clean_peer_name) = sanitize_device_name(&name) {
         if dev.name != clean_peer_name {
@@ -790,13 +875,13 @@ async fn handle_hello<S>(
         }
         shared.emit_trusted();
     }
-    // Busy gate.
+    // Busy gate (keyed on verified device_id and released by RAII guard).
     let is_busy = {
         let mut active = shared.active.lock().unwrap();
         if active.is_some() {
             true
         } else {
-            *active = Some(device_id.clone());
+            *active = Some(dev.device_id.clone());
             false
         }
     };
@@ -811,19 +896,19 @@ async fn handle_hello<S>(
         .await;
         return;
     }
+    let _active_guard = ActiveTransferGuard {
+        shared: shared.clone(),
+        device_id: dev.device_id.clone(),
+    };
     session(
         stream,
         shared.clone(),
-        name,
+        dev.name.clone(),
         dev.device_id.clone(),
         dev.auto_accept,
         negotiated_ver,
     )
     .await;
-    let mut active = shared.active.lock().unwrap();
-    if active.as_deref() == Some(dev.device_id.as_str()) {
-        *active = None;
-    }
 }
 
 async fn session<S>(
@@ -836,7 +921,11 @@ async fn session<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let offer = match tokio::time::timeout(Duration::from_secs(30), read_message(&mut stream)).await
+    let offer = match tokio::time::timeout(
+        Duration::from_secs(30),
+        read_message_limited(&mut stream, MAX_OFFER_CONTROL),
+    )
+    .await
     {
         Ok(Ok(Message::Offer {
             entries,
@@ -845,6 +934,17 @@ async fn session<S>(
         _ => return,
     };
     let (entries, block_size) = offer;
+    if entries.len() > MAX_OFFER_ENTRIES {
+        let _ = write_message(
+            &mut stream,
+            &Message::Accept {
+                accept: false,
+                token: [0; 16],
+            },
+        )
+        .await;
+        return;
+    }
     let mut sanitized = Vec::with_capacity(entries.len());
     for e in &entries {
         match sanitize_rel_path(&e.rel_path) {
@@ -862,8 +962,25 @@ async fn session<S>(
             }
         }
     }
+    let total_bytes = match entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .try_fold(0u64, |acc, e| acc.checked_add(e.size))
+    {
+        Some(total) if BlockLayout::new(entries.clone(), block_size).is_ok() => total,
+        _ => {
+            let _ = write_message(
+                &mut stream,
+                &Message::Accept {
+                    accept: false,
+                    token: [0; 16],
+                },
+            )
+            .await;
+            return;
+        }
+    };
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
-    let total_bytes: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
     let accept = if auto_accept {
         true
     } else {
@@ -898,7 +1015,8 @@ async fn session<S>(
     }
     let files = entry_file_names(&entries);
     let token: [u8; 16] = rand_bytes();
-    let (attach_tx, attach_rx) = mpsc::unbounded_channel::<ServerStream>();
+    let (attach_tx, attach_rx) =
+        mpsc::channel::<ServerStream>(crate::transfer::MAX_ATTACH_STREAMS);
     shared.attach_map.lock().unwrap().insert(token, attach_tx);
     let ctrl = Arc::new(TransferControl::new());
     shared.controls.lock().unwrap().insert(transfer_id, ctrl.clone());
@@ -1614,7 +1732,7 @@ mod tests {
     use super::*;
     use crate::identity::Identity;
     use crate::io::{BlockSource, FileSource, MemorySource};
-    use crate::protocol::Entry;
+    use crate::protocol::{read_message, Entry, MAX_TOTAL_BLOCKS, TAG_CONTROL};
     use crate::transfer::{pair, tls_client, HelloParams};
     use std::fs;
 
@@ -2390,15 +2508,60 @@ mod tests {
         .unwrap();
     }
 
+    struct CommitDirCollisionTarget {
+        inner: crate::target::DirTarget,
+        collide_path: PathBuf,
+    }
+
+    impl crate::target::ReceiveTarget for CommitDirCollisionTarget {
+        fn open(
+            &self,
+            file_id: u64,
+            rel_path: &str,
+            size: u64,
+        ) -> std::result::Result<Arc<dyn crate::io::BlockSink>, String> {
+            self.inner.open(file_id, rel_path, size)
+        }
+        fn commit(&self, file_id: u64) -> std::result::Result<(), String> {
+            fs::create_dir_all(&self.collide_path).map_err(|e| e.to_string())?;
+            fs::write(self.collide_path.join("child.txt"), b"x").map_err(|e| e.to_string())?;
+            self.inner.commit(file_id)
+        }
+        fn abort(&self, file_id: u64) {
+            self.inner.abort(file_id);
+        }
+    }
+
     #[tokio::test]
     async fn rename_failure_cleans_up_parts() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let a = start_node("Alice", false).await;
-            // A non-empty directory blocks the final name b.txt: commit rename
-            // must fail and leave no .part behind.
-            fs::create_dir_all(a.downloads().join("b.txt")).unwrap();
-            fs::write(a.downloads().join("b.txt").join("child.txt"), b"x").unwrap();
-            let (_td, hello, _auth) = paired_client(&a, "sender").await;
+            let dir = tempfile::tempdir().unwrap();
+            let dl = dir.path().join("downloads");
+            let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+            let mut cfg = ServiceConfig::new("Alice", dir.path().to_path_buf());
+            cfg.bind = IpAddr::from([127, 0, 0, 1]);
+            cfg.port = 0;
+            cfg.advertise_ip = Some(IpAddr::from([127, 0, 0, 1]));
+            cfg.enable_mdns = false;
+            cfg.receive_target = Some(Arc::new(CommitDirCollisionTarget {
+                inner: crate::target::DirTarget::new(dl.clone()),
+                collide_path: dl.join("b.txt"),
+            }));
+            let handle = Service::start(cfg, etx).await.unwrap();
+            let h2 = handle.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = erx.recv().await {
+                    if let Event::Offer { transfer_id, .. } = ev {
+                        h2.respond_offer(transfer_id, true);
+                    }
+                }
+            });
+
+            let (_td, mut hello) = ephemeral_hello("sender").await;
+            let qr = handle.pairing_qr();
+            let paired = pair(qr.addr, qr.fp, qr.token, &hello).await.unwrap();
+            hello.auth = Some(paired.auth);
+
             let entries = vec![Entry {
                 rel_path: "b.txt".into(),
                 is_dir: false,
@@ -2407,8 +2570,8 @@ mod tests {
             let sources: Vec<Option<Arc<dyn BlockSource>>> =
                 vec![Some(Arc::new(MemorySource::new(4)))];
             let err = connect_and_send(
-                a.handle.local_addr(),
-                a.handle.fingerprint(),
+                handle.local_addr(),
+                handle.fingerprint(),
                 &hello,
                 entries,
                 sources,
@@ -2422,8 +2585,308 @@ mod tests {
             .await
             .unwrap_err();
             assert!(format!("{err:#}").contains("receiver rejected"), "{err:#}");
-            assert!(walk_parts(a.dir.path()).is_empty(), "no .part leftovers");
-            assert!(a.downloads().join("b.txt").is_dir());
+            assert!(walk_parts(dir.path()).is_empty(), "no .part leftovers");
+            assert!(dl.join("b.txt").is_dir());
+            handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn existing_dir_collision_bumps_to_unique_filename() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let a = start_node("Alice", false).await;
+            let dir_path = a.downloads().join("b.txt");
+            fs::create_dir_all(&dir_path).unwrap();
+            fs::write(dir_path.join("child.txt"), b"keep").unwrap();
+            let (_td, hello, _auth) = paired_client(&a, "sender").await;
+            let out = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello,
+                vec![Entry {
+                    rel_path: "b.txt".into(),
+                    is_dir: false,
+                    size: 4,
+                }],
+                vec![Some(Arc::new(MemorySource::new(4)))],
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out, SendOutcome::Sent { bytes: 4 }));
+            assert!(dir_path.is_dir());
+            assert_eq!(fs::read(dir_path.join("child.txt")).unwrap(), b"keep");
+            assert_eq!(fs::read(a.downloads().join("b (1).txt")).unwrap(), vec![0u8; 4]);
+            assert!(walk_parts(&a.downloads()).is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_lazy_striped_multi_block_files_open_once() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut a = start_node_recording("Alice", calls.clone()).await;
+            let (_td, hello, _auth) = paired_client(&a, "sender").await;
+
+            let file_count = 70usize;
+            let big_size = 3 * 1024 * 1024u64;
+            let mut entries = Vec::with_capacity(file_count);
+            let mut sources: Vec<Option<Arc<dyn BlockSource>>> = Vec::with_capacity(file_count);
+            for i in 0..file_count {
+                let sz = if i < 8 { big_size } else { 1024u64 };
+                entries.push(Entry {
+                    rel_path: format!("batch/f_{i:03}.bin"),
+                    is_dir: false,
+                    size: sz,
+                });
+                let src: Arc<dyn BlockSource> = if i < 8 {
+                    Arc::new(MemorySource::with_incompressible(sz))
+                } else {
+                    Arc::new(MemorySource::with_pattern(sz))
+                };
+                sources.push(Some(src));
+            }
+            let out = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello,
+                entries,
+                sources,
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 16,
+                    block_size: DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out, SendOutcome::Sent { .. }));
+            let (ok, msg) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok, "{msg}");
+
+            let calls_snap = calls.lock().unwrap().clone();
+            let mut opens: HashMap<u64, usize> = HashMap::new();
+            let mut commits: HashMap<u64, usize> = HashMap::new();
+            for c in &calls_snap {
+                if let Some(rest) = c.strip_prefix("open:") {
+                    let id: u64 = rest.split(':').next().unwrap().parse().unwrap();
+                    *opens.entry(id).or_default() += 1;
+                } else if let Some(rest) = c.strip_prefix("commit:") {
+                    let id: u64 = rest.parse().unwrap();
+                    *commits.entry(id).or_default() += 1;
+                }
+            }
+            assert_eq!(opens.len(), file_count);
+            assert_eq!(commits.len(), file_count);
+            for i in 0..file_count as u64 {
+                assert_eq!(opens.get(&i).copied(), Some(1), "file_id {i} opened multiple times");
+                assert_eq!(commits.get(&i).copied(), Some(1), "file_id {i} committed multiple times");
+            }
+            let mut expect_big = vec![0u8; big_size as usize];
+            MemorySource::with_incompressible(big_size)
+                .read_at(0, &mut expect_big)
+                .unwrap();
+            for i in 0..8usize {
+                let got = fs::read(a.downloads().join(format!("batch/f_{i:03}.bin"))).unwrap();
+                assert_eq!(got, expect_big, "big file {i} corrupted");
+            }
+            let mut expect_small = vec![0u8; 1024];
+            MemorySource::with_pattern(1024)
+                .read_at(0, &mut expect_small)
+                .unwrap();
+            for i in 8..file_count {
+                let got = fs::read(a.downloads().join(format!("batch/f_{i:03}.bin"))).unwrap();
+                assert_eq!(got, expect_small, "small file {i} corrupted");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mismatched_device_id_does_not_lock_busy_gate() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let auth = crate::trust::TrustStore::load_or_empty(b.dir.path())
+                .unwrap()
+                .find_by_id(&a.handle.device_id())
+                .unwrap()
+                .auth;
+            let bad_hello = HelloParams {
+                name: "Bob".into(),
+                device_id: "deadbeef".into(),
+                auth: Some(auth),
+                server_fp: Some(b.handle.fingerprint()),
+                listen_port: b.handle.local_addr().port(),
+            };
+            let mut s = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+                .await
+                .unwrap();
+            write_message(&mut s, &bad_hello.message(bad_hello.auth))
+                .await
+                .unwrap();
+            match read_message(&mut s).await.unwrap() {
+                Message::Done { ok: false, message } => {
+                    assert_eq!(message.as_deref(), Some("unauthorized"));
+                }
+                other => panic!("expected unauthorized Done, got {other:?}"),
+            }
+            drop(s);
+
+            // Subsequent legitimate transfer from Bob must succeed (busy gate not leaked).
+            let src = b.dir.path().join("ok.txt");
+            fs::write(&src, b"still works").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(fs::read(a.downloads().join("ok.txt")).unwrap(), b"still works");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_spoofed_device_id_rejected_without_overwriting_trusted() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let a = start_node("Alice", false).await;
+            let b = start_node("Bob", false).await;
+            let c = start_node("Carol", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let bob_before = a
+                .handle
+                .trusted()
+                .into_iter()
+                .find(|t| t.device_id == b.handle.device_id())
+                .unwrap();
+
+            let qr = a.handle.pairing_qr();
+            let spoof = HelloParams {
+                name: "Spoof".into(),
+                device_id: b.handle.device_id(),
+                auth: None,
+                server_fp: Some(c.handle.fingerprint()),
+                listen_port: c.handle.local_addr().port(),
+            };
+            let err = pair(qr.addr, qr.fp, qr.token, &spoof).await.unwrap_err();
+            assert!(format!("{err:#}").contains("unauthorized"), "{err:#}");
+
+            let bob_after = a
+                .handle
+                .trusted()
+                .into_iter()
+                .find(|t| t.device_id == b.handle.device_id())
+                .unwrap();
+            assert_eq!(bob_after.server_fp, bob_before.server_fp);
+            assert_eq!(bob_after.name, bob_before.name);
+            // Current QR token must not have been rotated by rejected spoof.
+            c.handle.pair_with(&qr).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_auth_oversized_frame_rejected() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+
+            let mut s = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+                .await
+                .unwrap();
+            s.write_all(&[TAG_CONTROL]).await.unwrap();
+            s.write_all(&(MAX_PRE_AUTH_CONTROL + 1).to_be_bytes())
+                .await
+                .unwrap();
+            s.flush().await.unwrap();
+            assert!(read_message(&mut s).await.is_err());
+
+            let src = b.dir.path().join("after_dos.txt");
+            fs::write(&src, b"healthy").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(a.downloads().join("after_dos.txt")).unwrap(),
+                b"healthy"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_offer_rejected_before_prompt() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            a.accept.store(2, Ordering::SeqCst);
+            let (_td, hello, _auth) = paired_client(&a, "bad-offer").await;
+
+            // Overflowing total_bytes
+            let out1 = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello,
+                vec![
+                    Entry {
+                        rel_path: "a.bin".into(),
+                        is_dir: false,
+                        size: u64::MAX,
+                    },
+                    Entry {
+                        rel_path: "b.bin".into(),
+                        is_dir: false,
+                        size: u64::MAX,
+                    },
+                ],
+                vec![],
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out1, SendOutcome::Rejected));
+
+            // Excessive block count with block_size = 1
+            let out2 = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello,
+                vec![Entry {
+                    rel_path: "huge.bin".into(),
+                    is_dir: false,
+                    size: MAX_TOTAL_BLOCKS as u64 + 1,
+                }],
+                vec![],
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out2, SendOutcome::Rejected));
+
+            assert_no_offer(&mut a.rx, Duration::from_millis(300)).await;
         })
         .await
         .unwrap();

@@ -16,7 +16,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
-#[command(name = "aero-bench", about = "AeroDrop LAN transfer benchmark")]
+#[command(name = "aero-bench", about = "aerodrop LAN transfer benchmark")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

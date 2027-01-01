@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "AeroDrop"
+rootProject.name = "aerodrop"
 include(":app")

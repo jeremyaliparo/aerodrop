@@ -101,7 +101,7 @@ fun sanitizeRelPath(relPath: String): List<String> {
     return parts
 }
 
-class AeroDropController(private val appContext: Context) : FfiEventListener, FfiReceiveTarget {
+class AerodropController(private val appContext: Context) : FfiEventListener, FfiReceiveTarget {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
@@ -179,7 +179,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
                     }
                 } catch (e: Exception) {
                     synchronized(startLock) { startRequested = false }
-                    toast("Failed to start AeroDrop service: ${e.message}")
+                    toast("Failed to start aerodrop service: ${e.message}")
                 }
             }.start()
         }
@@ -354,7 +354,7 @@ class AeroDropController(private val appContext: Context) : FfiEventListener, Ff
         val filename = parts.last()
         val subdirs = parts.dropLast(1)
         val relativePath = buildString {
-            append("Download/AeroDrop/")
+            append("Download/aerodrop/")
             if (subdirs.isNotEmpty()) {
                 append(subdirs.joinToString("/"))
                 append('/')

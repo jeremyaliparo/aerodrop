@@ -1,4 +1,4 @@
-# AeroDrop
+# aerodrop
 
 Fast LAN file transfer between Android and Windows: TLS 1.3 (rustls + ring)
 over TCP, per-device self-signed identity, receiver pins the sender's
@@ -44,7 +44,7 @@ State lives in `%APPDATA%\aerodrop` (identity, `trusted.json`); received
 files go to your Downloads folder: `%USERPROFILE%\Downloads\aerodrop`.
 Override the config location with `--config-dir <dir>`. Listening on
 `0.0.0.0:47820` — allow
-AeroDrop through the Windows Firewall prompt on first run (private network).
+aerodrop through the Windows Firewall prompt on first run (private network).
 Pair by scanning the QR code shown in the app. Hidden flags:
 `--print-pairing-uri` (print `pairing_uri=<uri>` to stdout, keep running) and
 `--demo-queue <path>` (hidden; pre-fills the send queue, for staging captures).
@@ -70,7 +70,7 @@ slice 5b.)
 
 Kotlin + Jetpack Compose app in `android/` (applicationId `com.aerodrop.app`),
 talking to `aerodrop-core` through the UniFFI crate in `crates/ffi`.
-Files received on the phone land in `Downloads/AeroDrop` (via MediaStore);
+Files received on the phone land in `Downloads/aerodrop` (via MediaStore);
 files are sent by fd (`send_items`) from the share sheet or the in-app picker.
 
 Prerequisites: Android SDK (platform 36, build-tools 36.0.0, NDK 28.x) at
@@ -86,15 +86,15 @@ adb install -r android\app\build\outputs\apk\debug\app-debug.apk
 ```
 
 (The Gradle build also has a `buildRustLib` task that runs the cargo-ndk
-command for you.) Pair by scanning the PC's AeroDrop QR code with the phone
+command for you.) Pair by scanning the PC's aerodrop QR code with the phone
 (ML Kit code scanner from Google Play services — needs Play services present
 on the device); phone and PC must be on the same Wi-Fi, and the PC firewall
-must allow AeroDrop. No Gradle wrapper is committed — use the installed
+must allow aerodrop. No Gradle wrapper is committed — use the installed
 Gradle above.
 
 ## Performance / speed troubleshooting
 
-Every AeroDrop connection sets `TCP_NODELAY` and 4 MiB send/receive socket
+Every aerodrop connection sets `TCP_NODELAY` and 4 MiB send/receive socket
 buffers (both directions, control + data streams), and the Android app holds
 a high-performance Wi-Fi lock while running - default OS buffers (~64 KB)
 otherwise cap throughput at roughly `buffers ÷ RTT` per stream regardless of

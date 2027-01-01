@@ -240,7 +240,7 @@ impl Render for AeroApp {
                     div()
                         .text_2xl()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("AeroDrop"),
+                        .child("aerodrop"),
                 )
                 .child(
                     div()
@@ -268,11 +268,11 @@ impl Render for AeroApp {
                                         div()
                                             .text_lg()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Couldn't start AeroDrop"),
+                                            .child("Couldn't start aerodrop"),
                                     )
                                     .child(format!("{err} — is another instance running?"))
                                     .child(div().text_color(rgb(MUTED)).child(
-                                        "Close the other instance, then relaunch AeroDrop.",
+                                        "Close the other instance, then relaunch aerodrop.",
                                     )),
                             ),
                         ),
@@ -836,7 +836,7 @@ impl AeroApp {
             div()
                 .text_sm()
                 .text_color(rgb(MUTED))
-                .child("Scan with AeroDrop on your phone"),
+                .child("Scan with aerodrop on your phone"),
         );
         if let Some(qr) = &self.state.qr {
             col = col.child(

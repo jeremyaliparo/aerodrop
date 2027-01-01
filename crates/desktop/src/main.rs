@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
-#[command(name = "aerodrop", about = "AeroDrop desktop")]
+#[command(name = "aerodrop", about = "aerodrop desktop")]
 struct Opts {
     /// Config directory (identity, trusted devices, downloads).
     #[arg(long)]
@@ -125,7 +125,7 @@ fn main() -> Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(780.), px(560.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("AeroDrop".into()),
+                    title: Some("aerodrop".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

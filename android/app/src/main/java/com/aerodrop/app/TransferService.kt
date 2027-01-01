@@ -18,12 +18,12 @@ class TransferService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
-            CHANNEL_ID, "AeroDrop", NotificationManager.IMPORTANCE_LOW,
+            CHANNEL_ID, "aerodrop", NotificationManager.IMPORTANCE_LOW,
         )
         manager.createNotificationChannel(channel)
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AeroDrop")
-            .setContentText("AeroDrop is ready — listening for transfers")
+            .setContentTitle("aerodrop")
+            .setContentText("aerodrop is ready — listening for transfers")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setOngoing(true)
             .build()

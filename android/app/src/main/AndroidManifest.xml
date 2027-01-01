@@ -11,8 +11,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
-        android:name=".AeroDropApp"
-        android:label="AeroDrop"
+        android:name=".AerodropApp"
+        android:label="aerodrop"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:supportsRtl="true">
 
@@ -28,7 +28,7 @@
         <activity
             android:name=".ShareActivity"
             android:exported="true"
-            android:label="Send with AeroDrop">
+            android:label="Send with aerodrop">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />

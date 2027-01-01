@@ -60,11 +60,11 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val controller = (application as AeroDropApp).controller
+        val controller = (application as AerodropApp).controller
         controller.ensureStarted()
         TransferService.start(this)
         setContent {
-            AeroDropTheme {
+            AerodropTheme {
                 MainScreen(controller)
             }
         }
@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun AeroDropTheme(content: @Composable () -> Unit) {
+fun AerodropTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = lightColorScheme(
             primary = Color(0xFF2563EB),
@@ -96,7 +96,7 @@ fun fmtBytes(n: ULong): String {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(controller: AeroDropController) {
+fun MainScreen(controller: AerodropController) {
     val state by controller.state.collectAsState()
     val context = LocalContext.current
     val activity = context as? Activity
@@ -135,7 +135,7 @@ fun MainScreen(controller: AeroDropController) {
         topBar = {
             TopAppBar(title = {
                 Column {
-                    Text("AeroDrop", style = MaterialTheme.typography.titleLarge)
+                    Text("aerodrop", style = MaterialTheme.typography.titleLarge)
                     Text(
                         Build.MODEL ?: "Android phone",
                         style = MaterialTheme.typography.bodySmall,

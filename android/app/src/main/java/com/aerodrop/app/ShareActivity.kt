@@ -25,7 +25,7 @@ import androidx.compose.ui.unit.dp
 class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val controller = (application as AeroDropApp).controller
+        val controller = (application as AerodropApp).controller
         controller.ensureStarted()
         TransferService.start(this)
 
@@ -43,7 +43,7 @@ class ShareActivity : ComponentActivity() {
         }
 
         setContent {
-            AeroDropTheme {
+            AerodropTheme {
                 val state by controller.state.collectAsState()
                 Column(
                     modifier = Modifier
@@ -55,7 +55,7 @@ class ShareActivity : ComponentActivity() {
                     Text("Send to…", style = MaterialTheme.typography.titleLarge)
                     if (state.trusted.isEmpty()) {
                         Text(
-                            "No paired devices yet. Open AeroDrop, scan a PC's QR code to pair, then share again.",
+                            "No paired devices yet. Open aerodrop, scan a PC's QR code to pair, then share again.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

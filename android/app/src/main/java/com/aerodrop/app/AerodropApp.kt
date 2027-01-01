@@ -5,14 +5,14 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 
-class AeroDropApp : Application() {
-    lateinit var controller: AeroDropController
+class AerodropApp : Application() {
+    lateinit var controller: AerodropController
         private set
 
     override fun onCreate() {
         super.onCreate()
         instance = this
-        controller = AeroDropController(applicationContext)
+        controller = AerodropController(applicationContext)
         controller.ensureStarted()
         try {
             val wifi = getSystemService(WIFI_SERVICE) as WifiManager
@@ -36,11 +36,11 @@ class AeroDropApp : Application() {
             val wifiLock = wifi.createWifiLock(mode, "aerodrop-transfer")
             wifiLock.setReferenceCounted(false)
             wifiLock.acquire()
-        }.onFailure { e -> Log.w("AeroDrop", "WifiLock acquire failed", e) }
+        }.onFailure { e -> Log.w("aerodrop", "WifiLock acquire failed", e) }
     }
 
     companion object {
-        lateinit var instance: AeroDropApp
+        lateinit var instance: AerodropApp
             private set
     }
 }

@@ -113,6 +113,8 @@ pub struct AeroApp {
     update_state: UpdateUiState,
     update_modal_open: bool,
     settings_open: bool,
+    legal_open: bool,
+    legal_tab: u8,
     autostart_enabled: bool,
     context_menu_enabled: bool,
     tray: Option<TrayController>,
@@ -586,6 +588,8 @@ impl AeroApp {
             update_state: UpdateUiState::Idle,
             update_modal_open: false,
             settings_open: false,
+            legal_open: false,
+            legal_tab: 0,
             autostart_enabled,
             context_menu_enabled,
             tray,
@@ -1621,6 +1625,9 @@ impl AeroApp {
                         self.update_modal_open = false;
                         cx.notify();
                     }
+                } else if self.legal_open {
+                    self.legal_open = false;
+                    cx.notify();
                 } else if self.settings_open {
                     self.settings_open = false;
                     cx.notify();
@@ -1921,6 +1928,11 @@ impl Render for AeroApp {
         // Settings modal overlay.
         if self.settings_open {
             root = root.child(self.settings_modal(pal, cx));
+        }
+
+        // Legal notices and GPLv3 license modal overlay.
+        if self.legal_open {
+            root = root.child(self.legal_modal(pal, cx));
         }
 
         // App updater modal overlay.
@@ -5057,6 +5069,63 @@ impl AeroApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_auto_check_updates(cx);
                                 })),
+                            )
+                            .child(
+                                div()
+                                    .id("set-legal")
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .hover(move |s| s.border_color(pal.border_strong))
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text_primary)
+                                                    .child("Licenses & copyright"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(pal.text_muted)
+                                                    .child("Copyright (C) 2026-2027 Jeremy Aliparo. View GPLv3 and third-party notices."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py(px(3.))
+                                            .rounded_full()
+                                            .bg(pal.accent_soft)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent_cyan)
+                                            .child("GPLv3"),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        this.legal_open = true;
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
@@ -5087,6 +5156,211 @@ impl AeroApp {
                                     .child("Done")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn legal_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let tab = self.legal_tab;
+        let active_lines: &'static Vec<String> = if tab == 0 {
+            static NOTICE_GPL_LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            NOTICE_GPL_LINES.get_or_init(|| {
+                let mut out: Vec<String> = LEGAL_NOTICE.lines().map(|s| s.to_string()).collect();
+                out.push(String::new());
+                out.extend(LEGAL_GPL.lines().map(|s| s.to_string()));
+                out
+            })
+        } else {
+            static THIRD_PARTY_LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            THIRD_PARTY_LINES
+                .get_or_init(|| LEGAL_THIRD_PARTY.lines().map(|s| s.to_string()).collect())
+        };
+        let line_count = active_lines.len();
+        let text_color = pal.text_secondary;
+        let list = uniform_list("legal-scroll", line_count, move |range, _, _| {
+            range
+                .map(|i| {
+                    let line = active_lines
+                        .get(i)
+                        .map(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    div()
+                        .h(px(17.))
+                        .text_xs()
+                        .text_color(text_color)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(line)
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full();
+
+        div()
+            .absolute()
+            .inset_0()
+            .px_4()
+            .py_6()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(640.))
+                    .h(px(520.))
+                    .max_h_full()
+                    .overflow_hidden()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child("Licenses & copyright"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child("Copyright (C) 2026-2027 Jeremy Aliparo · GPL-3.0-or-later"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("legal-tab-gpl")
+                                            .cursor_pointer()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .bg(if tab == 0 {
+                                                pal.accent_soft
+                                            } else {
+                                                pal.bg_subtle
+                                            })
+                                            .border_1()
+                                            .border_color(if tab == 0 {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.border_subtle
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if tab == 0 {
+                                                pal.accent_cyan
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .child("Notice & GPLv3")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.legal_tab = 0;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("legal-tab-third-party")
+                                            .cursor_pointer()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .bg(if tab == 1 {
+                                                pal.accent_soft
+                                            } else {
+                                                pal.bg_subtle
+                                            })
+                                            .border_1()
+                                            .border_color(if tab == 1 {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.border_subtle
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if tab == 1 {
+                                                pal.accent_cyan
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .child("Third-Party Licenses")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.legal_tab = 1;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child("CLI: aerodrop --license"),
+                            )
+                            .child(
+                                primary_btn("legal-close", pal)
+                                    .px_3p5()
+                                    .py(px(5.))
+                                    .text_xs()
+                                    .child("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.legal_open = false;
                                         cx.notify();
                                     })),
                             ),
@@ -6062,6 +6336,10 @@ impl AeroApp {
     }
 }
 
+const LEGAL_NOTICE: &str = include_str!("../../../NOTICE");
+const LEGAL_GPL: &str = include_str!("../../../LICENSE");
+const LEGAL_THIRD_PARTY: &str = include_str!("../../../THIRD_PARTY_LICENSES.txt");
+
 fn open_folder(path: &PathBuf) {
     #[cfg(windows)]
     {
@@ -6097,5 +6375,23 @@ fn open_external_url(url: &str) {
     #[cfg(not(windows))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod legal_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_legal_notices_are_present() {
+        assert!(LEGAL_NOTICE.contains("Copyright (C) 2026-2027 Jeremy Aliparo"));
+        assert!(LEGAL_NOTICE.contains("GNU General Public License"));
+        assert!(LEGAL_GPL.contains("GNU GENERAL PUBLIC LICENSE"));
+        assert!(LEGAL_GPL.contains("Version 3, 29 June 2007"));
+        assert!(LEGAL_THIRD_PARTY.contains("gpui"));
+        assert!(LEGAL_THIRD_PARTY.contains("rustls"));
+        assert!(LEGAL_THIRD_PARTY.contains("ring"));
+        assert!(LEGAL_THIRD_PARTY.contains("androidx.camera:camera-core"));
+        assert!(LEGAL_THIRD_PARTY.contains("com.google.zxing:core"));
     }
 }

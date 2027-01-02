@@ -60,6 +60,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(layout.buildDirectory.dir("generated/legalAssets"))
+        }
+    }
     applicationVariants.configureEach {
         val ver = versionName ?: defaultConfig.versionName ?: "0.0.0"
         val isRelease = buildType.name == "release"
@@ -108,11 +113,16 @@ tasks.register<Exec>("buildRustLib") {
     inputs.file(rootProject.file("../Cargo.toml"))
     outputs.dir("src/main/jniLibs")
 }
+tasks.register<Copy>("syncLegalAssets") {
+    from(rootProject.file("../LICENSE"), rootProject.file("../NOTICE"), rootProject.file("../THIRD_PARTY_LICENSES.txt"))
+    into(layout.buildDirectory.dir("generated/legalAssets/legal"))
+}
 tasks.named("preBuild") {
-    dependsOn("buildRustLib")
+    dependsOn("buildRustLib", "syncLegalAssets")
 }
 
 dependencies {
+    val cameraxVersion = "1.4.2"
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.0")
@@ -121,8 +131,12 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.zxing:core:3.5.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("net.java.dev.jna:jna:5.17.0@aar")
-    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     testImplementation("junit:junit:4.13.2")
 }

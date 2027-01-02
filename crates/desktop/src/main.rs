@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026-2027 Jeremy Aliparo
+
 // Release builds are GUI-subsystem so double-clicking the exe opens no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -45,6 +48,9 @@ struct Opts {
     /// Start hidden in the system tray (used by start-at-login).
     #[arg(long)]
     minimized: bool,
+    /// Print copyright, GPL-3.0-or-later license, and third-party notices, then exit.
+    #[arg(long)]
+    license: bool,
     /// Optional positional paths to queue for sending.
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
@@ -104,6 +110,14 @@ fn device_name() -> String {
 
 fn main() -> Result<()> {
     let opts = Opts::parse();
+    if opts.license {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{}", include_str!("../../../NOTICE"));
+        let _ = writeln!(out, "\n{}", include_str!("../../../LICENSE"));
+        let _ = writeln!(out, "\n{}", include_str!("../../../THIRD_PARTY_LICENSES.txt"));
+        let _ = out.flush();
+        return Ok(());
+    }
     aerodrop_core::update::cleanup_old_binary_async();
     let config_dir = opts.config_dir.clone().unwrap_or_else(default_config_dir);
     let mut initial_send_paths = opts.send.clone();

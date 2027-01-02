@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026-2027 Jeremy Aliparo
+
 use aerodrop_core::io::BlockSink;
 #[cfg(unix)]
 use aerodrop_core::io::{BlockSource, FdSink, FdSource};

@@ -144,4 +144,8 @@ Release builds ([`.github/workflows/release.yml`](.github/workflows/release.yml)
 
 ## License
 
-`aerodrop` is licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`).
+Copyright (C) 2026-2027 Jeremy Aliparo.
+
+`aerodrop` is licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`). See [NOTICE](NOTICE) for copyright and warranty notices and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for full third-party attributions (bundled in the Windows installer, via `aerodrop --license` / `aero-bench license`, in Desktop/Android Settings under **Licenses & copyright**, and inside Android APK `assets/legal/`).
+
+Both desktop and Android builds use 100% open-source GPLv3-compatible dependencies, including offline **CameraX + ZXing** QR scanning on Android with no Google Play Services dependency.

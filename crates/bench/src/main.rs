@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026-2027 Jeremy Aliparo
+
 use aerodrop_core::identity::Identity;
 use aerodrop_core::io::{BlockSource, FileSource, MemorySource};
 use aerodrop_core::pairing::PairingQr;
@@ -103,6 +106,8 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Print copyright, GPL-3.0-or-later license, and third-party notices.
+    License,
 }
 
 fn rate(bytes: u64, secs: f64) -> (f64, f64) {
@@ -547,6 +552,12 @@ async fn update_cmd(check_only: bool) -> Result<()> {
 async fn main() -> Result<()> {
     cleanup_old_binary();
     match Cli::parse().cmd {
+        Cmd::License => {
+            println!("{}", include_str!("../../../NOTICE"));
+            println!("\n{}", include_str!("../../../LICENSE"));
+            println!("\n{}", include_str!("../../../THIRD_PARTY_LICENSES.txt"));
+            Ok(())
+        }
         Cmd::Update { check } => update_cmd(check).await,
         Cmd::Pair {
             uri,

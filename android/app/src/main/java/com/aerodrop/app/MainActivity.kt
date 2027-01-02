@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026-2027 Jeremy Aliparo
+
 package com.aerodrop.app
 
 import android.Manifest
@@ -89,8 +92,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.delay
 import uniffi.aerodrop_ffi.FfiReceiveMode
 import java.io.File
@@ -179,6 +180,8 @@ fun MainScreen(controller: AerodropController) {
     var textTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var textDraft by remember { mutableStateOf("") }
     var showUpdateSheet by remember { mutableStateOf(false) }
+    var showLegalSheet by remember { mutableStateOf(false) }
+    var legalTab by remember { mutableStateOf(0) }
     var showUnknownSourcesDialog by remember { mutableStateOf(false) }
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
     var lastAutoLaunchedApkPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -265,22 +268,37 @@ fun MainScreen(controller: AerodropController) {
         }
     }
 
+    val qrScanLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val raw = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_VALUE)
+            if (!raw.isNullOrBlank()) {
+                showPairSheet = false
+                controller.pairWithUri(raw)
+            } else {
+                context.toast("No data in QR code")
+            }
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            qrScanLauncher.launch(Intent(context, QrScanActivity::class.java))
+        } else {
+            context.toast("Camera permission is needed to scan QR codes")
+        }
+    }
+
     val startQrScan = {
-        if (activity != null) {
-            val scanner = GmsBarcodeScanning.getClient(activity)
-            scanner.startScan()
-                .addOnSuccessListener { barcode: Barcode ->
-                    barcode.rawValue?.let {
-                        showPairSheet = false
-                        controller.pairWithUri(it)
-                    } ?: context.toast("No data in QR code")
-                }
-                .addOnFailureListener { e ->
-                    context.toast("Scan failed: ${e.message}")
-                }
-                .addOnCanceledListener {
-                    context.toast("Scan cancelled")
-                }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            qrScanLauncher.launch(Intent(context, QrScanActivity::class.java))
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
@@ -1582,6 +1600,53 @@ fun MainScreen(controller: AerodropController) {
                     }
                 }
 
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            showUpdateSheet = false
+                            showLegalSheet = true
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                "Licenses & copyright",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                "Copyright (C) 2026-2027 Jeremy Aliparo. View GPLv3 and third-party notices.",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                        Surface(
+                            color = pal.accentSoft,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                "GPLv3",
+                                color = pal.cyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
                 when (upd) {
                     UpdateUiState.Idle -> {
                         Text(
@@ -1727,6 +1792,122 @@ fun MainScreen(controller: AerodropController) {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Licenses & Copyright ModalBottomSheet (reads bundled legal/ APK assets)
+    if (showLegalSheet) {
+        val legalText = remember(legalTab, context) {
+            runCatching {
+                if (legalTab == 0) {
+                    val notice = context.assets.open("legal/NOTICE").bufferedReader().use { it.readText() }
+                    val gpl = context.assets.open("legal/LICENSE").bufferedReader().use { it.readText() }
+                    "$notice\n\n$gpl"
+                } else {
+                    context.assets.open("legal/THIRD_PARTY_LICENSES.txt").bufferedReader().use { it.readText() }
+                }
+            }.getOrElse {
+                "Copyright (C) 2026-2027 Jeremy Aliparo\nLicensed under GPL-3.0-or-later.\n\nSee LICENSE, NOTICE, and THIRD_PARTY_LICENSES.txt in the source repository."
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showLegalSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.elevated,
+            contentColor = pal.textPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Licenses & copyright",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = pal.textPrimary,
+                )
+                Text(
+                    "Copyright (C) 2026-2027 Jeremy Aliparo · GPL-3.0-or-later",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = pal.textMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (legalTab == 0) pal.accentSoft else pal.subtle,
+                        border = BorderStroke(1.dp, if (legalTab == 0) pal.accent else pal.borderSubtle),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { legalTab = 0 },
+                    ) {
+                        Text(
+                            "Notice & GPLv3",
+                            color = if (legalTab == 0) pal.cyan else pal.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = if (legalTab == 1) pal.accentSoft else pal.subtle,
+                        border = BorderStroke(1.dp, if (legalTab == 1) pal.accent else pal.borderSubtle),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { legalTab = 1 },
+                    ) {
+                        Text(
+                            "Third-Party Licenses",
+                            color = if (legalTab == 1) pal.cyan else pal.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            legalText.take(24000),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = pal.textSecondary,
+                        )
+                        if (legalText.length > 24000) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Truncated in preview. Full notices are bundled in assets/legal/THIRD_PARTY_LICENSES.txt.",
+                                fontSize = 10.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                    }
+                }
+                Button(
+                    onClick = { showLegalSheet = false },
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                ) {
+                    Text("Close", fontWeight = FontWeight.Medium)
                 }
             }
         }

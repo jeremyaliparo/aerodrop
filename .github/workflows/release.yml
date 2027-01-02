@@ -129,7 +129,7 @@ jobs:
           $ver = if ($env:TAG) { $env:TAG } else { "v$cargoVer" }
           if (-not $ver.StartsWith("v")) { $ver = "v$ver" }
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Copy-Item "target\$env:PROFILE_DIR\aerodrop.exe" "release-assets\aerodrop-windows-$ver.exe"
+          Copy-Item "target\$env:PROFILE_DIR\aerodrop.exe" "release-assets\aerodrop-windows-portable-$ver.exe"
           Copy-Item "target\$env:PROFILE_DIR\aero-bench.exe" "release-assets\aero-bench-windows-$ver.exe"
 
           $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
@@ -398,7 +398,7 @@ jobs:
           cd dist
           sha256sum \
             "aerodrop-setup-windows-${VER}.exe" \
-            "aerodrop-windows-${VER}.exe" \
+            "aerodrop-windows-portable-${VER}.exe" \
             "aero-bench-windows-${VER}.exe" \
             "aerodrop-linux-${VER}" \
             "aero-bench-linux-${VER}" \

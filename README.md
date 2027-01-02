@@ -28,7 +28,7 @@
 ## Quick Start
 
 1. **Download** the binaries for your devices from [GitHub Releases](https://github.com/jeremyaliparo/aerodrop/releases) (optional checksums in `SHA256SUMS-vX.Y.Z.txt`):
-   - **Windows (`x86_64`):** `aerodrop-setup-windows-vX.Y.Z.exe` (official per-user installer with optional tray autostart and right-click menu) or portable `aerodrop-windows-vX.Y.Z.exe`
+   - **Windows (`x86_64`):** `aerodrop-setup-windows-vX.Y.Z.exe` (official per-user installer with optional tray autostart and right-click menu) or `aerodrop-windows-portable-vX.Y.Z.exe` (portable standalone executable)
    - **Linux (`x86_64`):** `aerodrop-linux-vX.Y.Z` (`chmod +x` before running)
    - **Android 8.0+ (`arm64-v8a`):** `aerodrop-android-vX.Y.Z.apk`
 2. **Launch desktop:** Run `aerodrop` on Windows or Linux and allow local network access on **TCP port `47820`** (plus **UDP `5353`** for mDNS discovery).
@@ -132,7 +132,7 @@ Release builds ([`.github/workflows/release.yml`](.github/workflows/release.yml)
 
 | Platform | Assets (version-suffixed with `vX.Y.Z`) |
 | --- | --- |
-| Windows (`x86_64`) | `aerodrop-setup-windows-vX.Y.Z.exe`, `aerodrop-windows-vX.Y.Z.exe`, `aero-bench-windows-vX.Y.Z.exe` |
+| Windows (`x86_64`) | `aerodrop-setup-windows-vX.Y.Z.exe`, `aerodrop-windows-portable-vX.Y.Z.exe`, `aero-bench-windows-vX.Y.Z.exe` |
 | Linux (`x86_64`) | `aerodrop-linux-vX.Y.Z`, `aero-bench-linux-vX.Y.Z` |
 | Android (`arm64-v8a`) | `aerodrop-android-vX.Y.Z.apk` |
 | Checksums | `SHA256SUMS-vX.Y.Z.txt` |

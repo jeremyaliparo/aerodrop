@@ -168,11 +168,25 @@ pub fn asset_name_for(kind: UpdateKind, os: &str, arch: &str, tag: &str) -> Opti
         return None;
     }
     match (kind, os) {
-        (UpdateKind::Desktop, "windows") => Some(format!("aerodrop-windows-{tag}.exe")),
+        (UpdateKind::Desktop, "windows") => Some(format!("aerodrop-windows-portable-{tag}.exe")),
         (UpdateKind::Desktop, "linux") => Some(format!("aerodrop-linux-{tag}")),
         (UpdateKind::Bench, "windows") => Some(format!("aero-bench-windows-{tag}.exe")),
         (UpdateKind::Bench, "linux") => Some(format!("aero-bench-linux-{tag}")),
         _ => None,
+    }
+}
+
+fn asset_name_candidates_for(kind: UpdateKind, os: &str, arch: &str, tag: &str) -> Vec<String> {
+    if arch != "x86_64" {
+        return Vec::new();
+    }
+    if matches!((kind, os), (UpdateKind::Desktop, "windows")) {
+        vec![
+            format!("aerodrop-windows-portable-{tag}.exe"),
+            format!("aerodrop-windows-{tag}.exe"),
+        ]
+    } else {
+        asset_name_for(kind, os, arch, tag).into_iter().collect()
     }
 }
 
@@ -319,15 +333,16 @@ pub fn select_release_update(
     } else {
         format!("v{}", release.tag_name.trim_start_matches('V'))
     };
-    let expected_asset =
-        asset_name_for(kind, os, arch, &tag).ok_or(UpdateError::UnsupportedPlatform)?;
+    let candidates = asset_name_candidates_for(kind, os, arch, &tag);
+    if candidates.is_empty() {
+        return Err(UpdateError::UnsupportedPlatform);
+    }
     let expected_sums = format!("SHA256SUMS-{tag}.txt");
 
-    let asset = release
-        .assets
+    let asset = candidates
         .iter()
-        .find(|a| a.name == expected_asset)
-        .ok_or_else(|| UpdateError::MissingAsset(expected_asset.clone()))?;
+        .find_map(|name| release.assets.iter().find(|a| a.name == *name))
+        .ok_or_else(|| UpdateError::MissingAsset(candidates[0].clone()))?;
     let sums = release
         .assets
         .iter()
@@ -811,8 +826,8 @@ mod tests {
     #[test]
     fn asset_name_mapping() {
         assert_eq!(
-            asset_name_for(UpdateKind::Desktop, "windows", "x86_64", "v0.5.0").as_deref(),
-            Some("aerodrop-windows-v0.5.0.exe")
+            asset_name_for(UpdateKind::Desktop, "windows", "x86_64", "v0.7.0").as_deref(),
+            Some("aerodrop-windows-portable-v0.7.0.exe")
         );
         assert_eq!(
             asset_name_for(UpdateKind::Desktop, "linux", "x86_64", "v0.5.0").as_deref(),
@@ -871,6 +886,42 @@ mod tests {
 
     #[test]
     fn select_release_update_available_uptodate_and_skips_prerelease() {
+        let portable_json = r#"{
+            "tag_name": "v0.7.0",
+            "html_url": "https://github.com/jeremyaliparo/aerodrop/releases/tag/v0.7.0",
+            "body": "Nearby transfers",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "aerodrop-windows-portable-v0.7.0.exe",
+                    "browser_download_url": "https://github.com/jeremyaliparo/aerodrop/releases/download/v0.7.0/aerodrop-windows-portable-v0.7.0.exe",
+                    "url": "https://api.github.com/repos/jeremyaliparo/aerodrop/releases/assets/201",
+                    "size": 234567
+                },
+                {
+                    "name": "aerodrop-windows-v0.7.0.exe",
+                    "browser_download_url": "https://github.com/jeremyaliparo/aerodrop/releases/download/v0.7.0/aerodrop-windows-v0.7.0.exe",
+                    "size": 234567
+                },
+                {
+                    "name": "SHA256SUMS-v0.7.0.txt",
+                    "browser_download_url": "https://github.com/jeremyaliparo/aerodrop/releases/download/v0.7.0/SHA256SUMS-v0.7.0.txt",
+                    "url": "https://api.github.com/repos/jeremyaliparo/aerodrop/releases/assets/202",
+                    "size": 462
+                }
+            ]
+        }"#;
+        match select_release_update(portable_json, UpdateKind::Desktop, "windows", "x86_64", "0.6.0").unwrap() {
+            UpdateCheck::Available(info) => {
+                assert_eq!(info.version.to_string(), "0.7.0");
+                assert_eq!(info.asset_name, "aerodrop-windows-portable-v0.7.0.exe");
+                assert_eq!(info.asset_size, 234567);
+                assert_eq!(info.notes, "Nearby transfers");
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+
         let json = r#"{
             "tag_name": "v0.5.0",
             "html_url": "https://github.com/jeremyaliparo/aerodrop/releases/tag/v0.5.0",

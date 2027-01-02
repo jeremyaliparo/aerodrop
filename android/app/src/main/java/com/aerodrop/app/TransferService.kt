@@ -332,6 +332,70 @@ class TransferService : Service() {
             }
         }
 
+        fun showTextOfferNotification(context: Context, offer: UiTextOffer) {
+            runCatching {
+                ensureChannels(context)
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                val tid = offer.transferId.toLong()
+                val acceptIntent = Intent(context, TransferService::class.java).apply {
+                    action = ACTION_ACCEPT_OFFER
+                    putExtra(EXTRA_TRANSFER_ID, tid)
+                }
+                val declineIntent = Intent(context, TransferService::class.java).apply {
+                    action = ACTION_DECLINE_OFFER
+                    putExtra(EXTRA_TRANSFER_ID, tid)
+                }
+                val acceptPi = PendingIntent.getService(
+                    context,
+                    202,
+                    acceptIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val declinePi = PendingIntent.getService(
+                    context,
+                    203,
+                    declineIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val notif = NotificationCompat.Builder(context, CHANNEL_OFFERS)
+                    .setSmallIcon(R.drawable.ic_stat_aerodrop)
+                    .setLargeIcon(brandLargeIcon(context))
+                    .setColor(BRAND_ACCENT)
+                    .setContentTitle("Text from ${offer.fromName}")
+                    .setContentText(offer.preview)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(offer.preview))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setAutoCancel(true)
+                    .setTimeoutAfter(60_000L)
+                    .setContentIntent(openAppIntent(context))
+                    .addAction(0, "Decline", declinePi)
+                    .addAction(0, "Accept", acceptPi)
+                    .build()
+                manager.notify(OFFER_NOTIFICATION_ID, notif)
+            }
+        }
+
+        fun showTextReceivedNotification(context: Context, fromName: String, text: String) {
+            runCatching {
+                ensureChannels(context)
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                val preview = text.replace(Regex("[\\r\\n]+"), " ").take(180)
+                val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+                    .setSmallIcon(R.drawable.ic_stat_aerodrop)
+                    .setLargeIcon(brandLargeIcon(context))
+                    .setColor(STATUS_ONLINE)
+                    .setContentTitle("Text received from $fromName")
+                    .setContentText(preview)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
+                    .setAutoCancel(true)
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setContentIntent(openAppIntent(context))
+                    .build()
+                manager.notify(COMPLETE_NOTIFICATION_ID, notif)
+            }
+        }
+
         fun dismissOffer(context: Context) {
             runCatching {
                 val manager = context.getSystemService(NotificationManager::class.java) ?: return

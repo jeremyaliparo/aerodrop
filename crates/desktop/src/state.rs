@@ -1,6 +1,7 @@
+use crate::history::{self, HistoryDirection, HistoryKind, PersistedHistoryEntry, MAX_HISTORY_ENTRIES};
 use aerodrop_core::protocol::Entry;
 use aerodrop_core::service::{Direction, Event, PairingQrInfo, PeerInfo, TrustedInfo};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -145,14 +146,20 @@ impl TransferRow {
 }
 
 #[derive(Debug, Clone)]
-pub struct HistoryEntry {
-    pub direction: Direction,
-    pub target: String,
-    pub files: Vec<String>,
-    pub bytes: u64,
-    pub avg_mbps: Option<f64>,
-    pub ok: bool,
-    pub message: String,
+pub struct TextOfferInfo {
+    pub transfer_id: u64,
+    pub from_device_id: String,
+    pub from_name: String,
+    pub preview: String,
+    pub byte_len: u64,
+    pub received_at: Instant,
+}
+
+impl TextOfferInfo {
+    pub fn remaining_secs(&self, now: Instant) -> u64 {
+        let elapsed = now.duration_since(self.received_at).as_secs();
+        60u64.saturating_sub(elapsed)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,8 +198,12 @@ pub struct AppState {
     pub peers: Vec<PeerInfo>,
     pub qr: Option<PairingQrInfo>,
     pub offer: Option<OfferInfo>,
+    pub text_offer: Option<TextOfferInfo>,
+    pub latest_received_text: Option<(String, String)>,
     pub transfers: Vec<TransferRow>,
-    pub history: VecDeque<HistoryEntry>,
+    pub history: VecDeque<PersistedHistoryEntry>,
+    pub history_dirty: bool,
+    pending_outbound_paths: HashMap<String, VecDeque<Vec<PathBuf>>>,
     pub queue: Vec<QueuedItem>,
     pub toast: Option<(String, Instant)>,
     pub toast_kind: Option<ToastKind>,
@@ -520,21 +531,40 @@ impl AppState {
                     row.files = files;
                 }
                 row.finished = Some((ok, message.clone(), now));
-                let entry = HistoryEntry {
-                    direction: row.direction,
+                let target_device_id = self
+                    .trusted
+                    .iter()
+                    .find(|d| d.name == target || d.device_id == target)
+                    .map(|d| d.device_id.clone());
+                let source_paths = if direction == Direction::Outgoing {
+                    target_device_id
+                        .as_deref()
+                        .and_then(|id| {
+                            self.pending_outbound_paths
+                                .get_mut(id)
+                                .and_then(|q| q.pop_front())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let entry = PersistedHistoryEntry {
+                    direction: HistoryDirection::from(row.direction),
+                    kind: HistoryKind::Files,
                     target: row.target.clone(),
+                    target_device_id,
                     files: row.files.clone(),
+                    source_paths,
+                    text: None,
                     bytes: row.bytes,
                     avg_mbps: row.avg_mbps(),
                     ok,
                     message: message.clone(),
+                    timestamp_secs: history::now_unix_secs(),
                 };
                 let row_target = row.target.clone();
                 let is_cancelled = !ok && message.to_ascii_lowercase().contains("cancel");
-                self.history.push_front(entry);
-                while self.history.len() > 20 {
-                    self.history.pop_back();
-                }
+                self.push_history(entry);
                 if ok {
                     let verb = if direction == Direction::Incoming {
                         "Received from"
@@ -564,12 +594,114 @@ impl AppState {
                     self.transfers.remove(0);
                 }
             }
+            Event::TextOffer {
+                transfer_id,
+                from_device_id,
+                from_name,
+                preview,
+                byte_len,
+            } => {
+                let label = self.display_target(&from_name);
+                self.text_offer = Some(TextOfferInfo {
+                    transfer_id,
+                    from_device_id,
+                    from_name: label,
+                    preview,
+                    byte_len,
+                    received_at: now,
+                });
+            }
+            Event::TextReceived {
+                from_device_id,
+                from_name,
+                text,
+                ..
+            } => {
+                let label = self.display_target(&from_name);
+                self.latest_received_text = Some((label.clone(), text.clone()));
+                self.push_history(PersistedHistoryEntry {
+                    direction: HistoryDirection::Incoming,
+                    kind: HistoryKind::Text,
+                    target: label.clone(),
+                    target_device_id: Some(from_device_id),
+                    files: Vec::new(),
+                    source_paths: Vec::new(),
+                    bytes: text.len() as u64,
+                    text: Some(text),
+                    avg_mbps: None,
+                    ok: true,
+                    message: String::new(),
+                    timestamp_secs: history::now_unix_secs(),
+                });
+                self.toast_with_kind(format!("Text received from {label}"), ToastKind::Success, now);
+            }
+            Event::TextSent {
+                target,
+                text,
+                ok,
+                message,
+                ..
+            } => {
+                let label = self.display_target(&target);
+                let target_device_id = self
+                    .trusted
+                    .iter()
+                    .find(|d| d.name == target || d.device_id == target)
+                    .map(|d| d.device_id.clone());
+                self.push_history(PersistedHistoryEntry {
+                    direction: HistoryDirection::Outgoing,
+                    kind: HistoryKind::Text,
+                    target: label.clone(),
+                    target_device_id,
+                    files: Vec::new(),
+                    source_paths: Vec::new(),
+                    bytes: text.len() as u64,
+                    text: Some(text),
+                    avg_mbps: None,
+                    ok,
+                    message: message.clone(),
+                    timestamp_secs: history::now_unix_secs(),
+                });
+                if ok {
+                    self.toast_with_kind(format!("Sent text to {label}"), ToastKind::Success, now);
+                } else {
+                    self.toast_with_kind(
+                        format!("Send text failed: {message}"),
+                        ToastKind::Error,
+                        now,
+                    );
+                }
+            }
             Event::Error(msg) => self.toast_with_kind(msg, ToastKind::Error, now),
         }
     }
 
+    pub fn record_outbound_paths(&mut self, device_id: &str, paths: Vec<PathBuf>) {
+        self.pending_outbound_paths
+            .entry(device_id.to_string())
+            .or_default()
+            .push_back(paths);
+    }
+
+    pub fn push_history(&mut self, entry: PersistedHistoryEntry) {
+        self.history.push_front(entry);
+        while self.history.len() > MAX_HISTORY_ENTRIES {
+            self.history.pop_back();
+        }
+        self.history_dirty = true;
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_dirty = true;
+    }
+
     pub fn clear_offer(&mut self) {
         self.offer = None;
+    }
+
+    pub fn clear_text_offer(&mut self) {
+        self.text_offer = None;
     }
 
     pub fn begin_refresh_peers(&mut self) {
@@ -801,6 +933,55 @@ mod tests {
             t0,
         );
         assert_eq!(s.transfers[0].files, vec!["clip.mov".to_string()]);
+    }
+
+    #[test]
+    fn text_offer_received_and_sent_update_history() {
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        s.apply_event(
+            Event::TextOffer {
+                transfer_id: 1,
+                from_device_id: "d1".into(),
+                from_name: "Phone".into(),
+                preview: "hello".into(),
+                byte_len: 5,
+            },
+            t0,
+        );
+        assert_eq!(s.text_offer.as_ref().unwrap().from_name, "Phone");
+        s.clear_text_offer();
+        assert!(s.text_offer.is_none());
+
+        s.apply_event(
+            Event::TextReceived {
+                transfer_id: 1,
+                from_device_id: "d1".into(),
+                from_name: "Phone".into(),
+                text: "https://example.com".into(),
+            },
+            t0,
+        );
+        assert!(s.history_dirty);
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].kind, HistoryKind::Text);
+        assert_eq!(s.latest_received_text.as_ref().unwrap().1, "https://example.com");
+
+        s.history_dirty = false;
+        s.apply_event(
+            Event::TextSent {
+                transfer_id: 2,
+                target: "Phone".into(),
+                text: "hi back".into(),
+                ok: true,
+                message: String::new(),
+            },
+            t0,
+        );
+        assert!(s.history_dirty);
+        assert_eq!(s.history.len(), 2);
+        assert_eq!(s.history[0].direction, HistoryDirection::Outgoing);
+        assert_eq!(s.history[0].text.as_deref(), Some("hi back"));
     }
 
     #[test]

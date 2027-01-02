@@ -521,7 +521,7 @@ async fn update_cmd(check_only: bool) -> Result<()> {
                 let staged = download_and_verify_update(&info, |done, total| {
                     if total > 0 {
                         let pct = (done.saturating_mul(100) / total).min(100);
-                        if last_pct != Some(pct) && (pct == 100 || pct % 10 == 0) {
+                        if last_pct != Some(pct) && (pct == 100 || pct.is_multiple_of(10)) {
                             eprintln!("Downloading... {pct}% ({done}/{total} bytes)");
                             last_pct = Some(pct);
                         }

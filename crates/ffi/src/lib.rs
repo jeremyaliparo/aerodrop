@@ -180,6 +180,26 @@ pub enum FfiEvent {
         message: String,
         files: Vec<String>,
     },
+    TextOffer {
+        transfer_id: u64,
+        from_device_id: String,
+        from_name: String,
+        preview: String,
+        byte_len: u64,
+    },
+    TextReceived {
+        transfer_id: u64,
+        from_device_id: String,
+        from_name: String,
+        text: String,
+    },
+    TextSent {
+        transfer_id: u64,
+        target: String,
+        text: String,
+        ok: bool,
+        message: String,
+    },
     Paired {
         device: FfiTrustedInfo,
     },
@@ -260,6 +280,43 @@ fn map_event(ev: Event) -> FfiEvent {
             ok,
             message,
             files,
+        },
+        Event::TextOffer {
+            transfer_id,
+            from_device_id,
+            from_name,
+            preview,
+            byte_len,
+        } => FfiEvent::TextOffer {
+            transfer_id,
+            from_device_id,
+            from_name,
+            preview,
+            byte_len,
+        },
+        Event::TextReceived {
+            transfer_id,
+            from_device_id,
+            from_name,
+            text,
+        } => FfiEvent::TextReceived {
+            transfer_id,
+            from_device_id,
+            from_name,
+            text,
+        },
+        Event::TextSent {
+            transfer_id,
+            target,
+            text,
+            ok,
+            message,
+        } => FfiEvent::TextSent {
+            transfer_id,
+            target,
+            text,
+            ok,
+            message,
         },
         Event::Paired(info) => FfiEvent::Paired {
             device: FfiTrustedInfo::from(info),
@@ -490,6 +547,20 @@ impl FfiService {
     pub fn send_files(&self, target: String, paths: Vec<String>) -> Result<(), FfiError> {
         self.handle()?
             .send_files(target, paths.into_iter().map(PathBuf::from).collect());
+        Ok(())
+    }
+
+    pub fn send_text(&self, target: String, text: String) -> Result<(), FfiError> {
+        if text.trim().is_empty() {
+            return Err(FfiError::from("text is empty"));
+        }
+        if text.len() > aerodrop_core::MAX_TEXT_DROP_BYTES {
+            return Err(FfiError::from(format!(
+                "text exceeds maximum size of {} bytes",
+                aerodrop_core::MAX_TEXT_DROP_BYTES
+            )));
+        }
+        self.handle()?.send_text(target, text);
         Ok(())
     }
 
@@ -897,5 +968,37 @@ mod tests {
         assert!(a.peers().unwrap().is_empty());
 
         a.shutdown();
+    }
+
+    #[test]
+    fn send_text_delivers_events() {
+        let la = Arc::new(Collecting::default());
+        let lb = Arc::new(Collecting::default());
+        let ta = tempfile::tempdir().unwrap();
+        let tb = tempfile::tempdir().unwrap();
+        let a = FfiService::start(config("Alice", ta.path()), la.clone(), None).unwrap();
+        let b = FfiService::start(config("Bob", tb.path()), lb.clone(), None).unwrap();
+
+        a.pair_with_uri(b.pairing_qr().unwrap().uri).unwrap();
+        wait_for(&la.events, "Paired on A", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        wait_for(&lb.events, "Paired on B", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        b.set_auto_accept(a.device_id().unwrap(), true).unwrap();
+
+        assert!(a.send_text(b.device_id().unwrap(), "   ".into()).is_err());
+        a.send_text(b.device_id().unwrap(), "hello ffi".into())
+            .unwrap();
+        wait_for(&lb.events, "TextReceived on B", |e| {
+            matches!(e, FfiEvent::TextReceived { text, .. } if text == "hello ffi")
+        });
+        wait_for(&la.events, "TextSent on A", |e| {
+            matches!(e, FfiEvent::TextSent { ok: true, .. })
+        });
+
+        a.shutdown();
+        b.shutdown();
     }
 }

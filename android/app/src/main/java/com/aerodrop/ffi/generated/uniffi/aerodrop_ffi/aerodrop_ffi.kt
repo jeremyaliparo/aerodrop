@@ -823,6 +823,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_send_items(
     ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_send_text(
+    ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_auto_accept(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_device_name(
@@ -907,6 +909,8 @@ internal object UniffiLib {
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_send_files(`ptr`: Long,`target`: RustBuffer.ByValue,`paths`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_send_items(`ptr`: Long,`target`: RustBuffer.ByValue,`items`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_send_text(`ptr`: Long,`target`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_set_auto_accept(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`autoAccept`: Byte,uniffi_out_err: Pointer, 
     ): Unit
@@ -1084,6 +1088,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_send_items() and 0xFFFF) != 20612) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_send_text() and 0xFFFF) != 4096) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_set_auto_accept() and 0xFFFF) != 2978) {
@@ -2294,6 +2301,8 @@ public interface FfiServiceInterface {
     
     fun `sendItems`(`target`: kotlin.String, `items`: List<FfiSendItem>)
     
+    fun `sendText`(`target`: kotlin.String, `text`: kotlin.String)
+    
     fun `setAutoAccept`(`deviceId`: kotlin.String, `autoAccept`: kotlin.Boolean)
     
     fun `setDeviceName`(`name`: kotlin.String): kotlin.String
@@ -2591,6 +2600,21 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
         
         FfiConverterString.lower(`target`),
         FfiConverterSequenceTypeFfiSendItem.lower(`items`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `sendText`(`target`: kotlin.String, `text`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_send_text(
+        it,
+        
+        FfiConverterString.lower(`target`),
+        FfiConverterString.lower(`text`),_status)
 }
     }
     
@@ -3205,6 +3229,44 @@ sealed class FfiEvent {
         companion object
     }
     
+    data class TextOffer(
+        val `transferId`: kotlin.ULong, 
+        val `fromDeviceId`: kotlin.String, 
+        val `fromName`: kotlin.String, 
+        val `preview`: kotlin.String, 
+        val `byteLen`: kotlin.ULong) : FfiEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class TextReceived(
+        val `transferId`: kotlin.ULong, 
+        val `fromDeviceId`: kotlin.String, 
+        val `fromName`: kotlin.String, 
+        val `text`: kotlin.String) : FfiEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class TextSent(
+        val `transferId`: kotlin.ULong, 
+        val `target`: kotlin.String, 
+        val `text`: kotlin.String, 
+        val `ok`: kotlin.Boolean, 
+        val `message`: kotlin.String) : FfiEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
     data class Paired(
         val `device`: uniffi.aerodrop_ffi.FfiTrustedInfo) : FfiEvent()
         
@@ -3278,10 +3340,30 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 FfiConverterString.read(buf),
                 FfiConverterSequenceString.read(buf),
                 )
-            9 -> FfiEvent.Paired(
+            9 -> FfiEvent.TextOffer(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            10 -> FfiEvent.TextReceived(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            11 -> FfiEvent.TextSent(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterString.read(buf),
+                )
+            12 -> FfiEvent.Paired(
                 FfiConverterTypeFfiTrustedInfo.read(buf),
                 )
-            10 -> FfiEvent.Error(
+            13 -> FfiEvent.Error(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -3361,6 +3443,38 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 + FfiConverterSequenceString.allocationSize(value.`files`)
             )
         }
+        is FfiEvent.TextOffer -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`transferId`)
+                + FfiConverterString.allocationSize(value.`fromDeviceId`)
+                + FfiConverterString.allocationSize(value.`fromName`)
+                + FfiConverterString.allocationSize(value.`preview`)
+                + FfiConverterULong.allocationSize(value.`byteLen`)
+            )
+        }
+        is FfiEvent.TextReceived -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`transferId`)
+                + FfiConverterString.allocationSize(value.`fromDeviceId`)
+                + FfiConverterString.allocationSize(value.`fromName`)
+                + FfiConverterString.allocationSize(value.`text`)
+            )
+        }
+        is FfiEvent.TextSent -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`transferId`)
+                + FfiConverterString.allocationSize(value.`target`)
+                + FfiConverterString.allocationSize(value.`text`)
+                + FfiConverterBoolean.allocationSize(value.`ok`)
+                + FfiConverterString.allocationSize(value.`message`)
+            )
+        }
         is FfiEvent.Paired -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -3435,13 +3549,39 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 FfiConverterSequenceString.write(value.`files`, buf)
                 Unit
             }
-            is FfiEvent.Paired -> {
+            is FfiEvent.TextOffer -> {
                 buf.putInt(9)
+                FfiConverterULong.write(value.`transferId`, buf)
+                FfiConverterString.write(value.`fromDeviceId`, buf)
+                FfiConverterString.write(value.`fromName`, buf)
+                FfiConverterString.write(value.`preview`, buf)
+                FfiConverterULong.write(value.`byteLen`, buf)
+                Unit
+            }
+            is FfiEvent.TextReceived -> {
+                buf.putInt(10)
+                FfiConverterULong.write(value.`transferId`, buf)
+                FfiConverterString.write(value.`fromDeviceId`, buf)
+                FfiConverterString.write(value.`fromName`, buf)
+                FfiConverterString.write(value.`text`, buf)
+                Unit
+            }
+            is FfiEvent.TextSent -> {
+                buf.putInt(11)
+                FfiConverterULong.write(value.`transferId`, buf)
+                FfiConverterString.write(value.`target`, buf)
+                FfiConverterString.write(value.`text`, buf)
+                FfiConverterBoolean.write(value.`ok`, buf)
+                FfiConverterString.write(value.`message`, buf)
+                Unit
+            }
+            is FfiEvent.Paired -> {
+                buf.putInt(12)
                 FfiConverterTypeFfiTrustedInfo.write(value.`device`, buf)
                 Unit
             }
             is FfiEvent.Error -> {
-                buf.putInt(10)
+                buf.putInt(13)
                 FfiConverterString.write(value.`message`, buf)
                 Unit
             }

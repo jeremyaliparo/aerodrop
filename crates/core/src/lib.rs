@@ -13,10 +13,13 @@ pub mod trust;
 pub mod update;
 
 pub use pairing::PairingQr;
-pub use protocol::{BlockLayout, Entry, Message, INLINE_MAX_BYTES, PROTOCOL_V3, PROTOCOL_VERSION};
+pub use protocol::{
+    BlockLayout, Entry, Message, INLINE_MAX_BYTES, MAX_TEXT_DROP_BYTES, PROTOCOL_V3,
+    PROTOCOL_VERSION,
+};
 pub use service::{
-    Direction, Event, PairingQrInfo, PeerInfo, SendItem, Service, ServiceConfig, ServiceHandle,
-    TrustedInfo,
+    organized_receive_dir, sanitize_subfolder_name, Direction, Event, OrganizeMode, PairingQrInfo,
+    PeerInfo, SendItem, Service, ServiceConfig, ServiceHandle, TrustedInfo,
 };
 pub use target::{DirTarget, ReceiveTarget};
 pub use transfer::{

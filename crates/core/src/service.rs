@@ -4,7 +4,7 @@ use crate::pairing::PairingQr;
 use crate::paths::sanitize_rel_path;
 use crate::protocol::{
     read_message_limited, write_message, BlockLayout, Entry, Message, MAX_OFFER_CONTROL,
-    MAX_OFFER_ENTRIES, MAX_PRE_AUTH_CONTROL, PROTOCOL_V3, PROTOCOL_VERSION,
+    MAX_OFFER_ENTRIES, MAX_PRE_AUTH_CONTROL, MAX_TEXT_DROP_BYTES, PROTOCOL_V3, PROTOCOL_VERSION,
 };
 use crate::transfer::{
     connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams,
@@ -30,6 +30,15 @@ const MDNS_TYPE: &str = "_aerodrop._tcp.local.";
 pub enum Direction {
     Incoming,
     Outgoing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizeMode {
+    #[default]
+    Flat,
+    ByDevice,
+    ByDate,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +118,26 @@ pub enum Event {
         ok: bool,
         message: String,
         files: Vec<String>,
+    },
+    TextOffer {
+        transfer_id: u64,
+        from_device_id: String,
+        from_name: String,
+        preview: String,
+        byte_len: u64,
+    },
+    TextReceived {
+        transfer_id: u64,
+        from_device_id: String,
+        from_name: String,
+        text: String,
+    },
+    TextSent {
+        transfer_id: u64,
+        target: String,
+        text: String,
+        ok: bool,
+        message: String,
     },
     Paired(TrustedInfo),
     Error(String),
@@ -216,6 +245,87 @@ fn entry_file_names(entries: &[Entry]) -> Vec<String> {
     files
 }
 
+pub fn sanitize_subfolder_name(name: &str) -> String {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let filtered: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let mut trimmed = filtered.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.chars().count() > 64 {
+        trimmed = trimmed
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .trim_end_matches(['.', ' '])
+            .to_string();
+    }
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "Device".to_string();
+    }
+    let base = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if RESERVED.contains(&base.as_str()) {
+        format!("_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+fn utc_ymd_today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Howard Hinnant's civil_from_days algorithm (exact Gregorian UTC date, zero deps).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub fn organized_receive_dir(
+    base: &Path,
+    mode: OrganizeMode,
+    peer_name: &str,
+    date_ymd: &str,
+) -> PathBuf {
+    match mode {
+        OrganizeMode::Flat => base.to_path_buf(),
+        OrganizeMode::ByDevice => base.join(sanitize_subfolder_name(peer_name)),
+        OrganizeMode::ByDate => base.join(sanitize_subfolder_name(date_ymd)),
+    }
+}
+
+fn truncate_text_preview(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .take(max_chars + 1)
+        .collect();
+    if single_line.chars().count() > max_chars {
+        let mut out: String = single_line.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    } else {
+        single_line
+    }
+}
+
 pub struct ServiceConfig {
     pub name: String,
     pub config_dir: PathBuf,
@@ -226,6 +336,7 @@ pub struct ServiceConfig {
     pub streams: usize,
     pub discard: bool,
     pub downloads_dir: Option<PathBuf>,
+    pub organize_mode: OrganizeMode,
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
     pub receive_target: Option<Arc<dyn crate::target::ReceiveTarget>>,
 }
@@ -250,6 +361,7 @@ impl ServiceConfig {
             streams: crate::transfer::DEFAULT_STREAMS,
             discard: false,
             downloads_dir: None,
+            organize_mode: OrganizeMode::Flat,
             on_accepted: None,
             receive_target: None,
         }
@@ -265,12 +377,18 @@ enum Command {
         target: String,
         items: Vec<SendItem>,
     },
+    SendText {
+        target: String,
+        text: String,
+    },
     RefreshPeers,
 }
 
 struct Shared {
     config: ServiceConfig,
     device_name: Mutex<String>,
+    downloads_dir: Mutex<PathBuf>,
+    organize_mode: Mutex<OrganizeMode>,
     identity: Identity,
     device_id: String,
     store: Arc<TrustStore>,
@@ -404,10 +522,13 @@ impl Shared {
         self.emit(Event::Trusted(list));
     }
     fn downloads_dir(&self) -> PathBuf {
-        self.config
-            .downloads_dir
-            .clone()
-            .unwrap_or_else(|| self.config.config_dir.join("downloads"))
+        self.downloads_dir.lock().unwrap().clone()
+    }
+    fn resolve_receive_root(&self, peer_name: &str) -> PathBuf {
+        let base = self.downloads_dir();
+        let mode = *self.organize_mode.lock().unwrap();
+        let date = utc_ymd_today();
+        organized_receive_dir(&base, mode, peer_name, &date)
     }
     fn advertise_ip(&self) -> IpAddr {
         if let Some(ip) = self.config.advertise_ip {
@@ -557,6 +678,43 @@ impl ServiceHandle {
             items,
         });
     }
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.shared.downloads_dir()
+    }
+    pub fn set_downloads_dir(&self, dir: PathBuf) {
+        if !self.shared.config.discard {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        *self.shared.downloads_dir.lock().unwrap() = dir;
+    }
+    pub fn organize_mode(&self) -> OrganizeMode {
+        *self.shared.organize_mode.lock().unwrap()
+    }
+    pub fn set_organize_mode(&self, mode: OrganizeMode) {
+        *self.shared.organize_mode.lock().unwrap() = mode;
+    }
+    pub fn send_text(&self, target_device_id: String, text: String) {
+        if text.trim().is_empty() || text.len() > MAX_TEXT_DROP_BYTES {
+            let transfer_id = self.shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+            let msg = if text.trim().is_empty() {
+                "text is empty".to_string()
+            } else {
+                format!("text exceeds maximum size of {MAX_TEXT_DROP_BYTES} bytes")
+            };
+            self.shared.emit(Event::TextSent {
+                transfer_id,
+                target: target_device_id,
+                text,
+                ok: false,
+                message: msg,
+            });
+            return;
+        }
+        let _ = self.cmd_tx.send(Command::SendText {
+            target: target_device_id,
+            text,
+        });
+    }
     pub fn send_files(&self, target_device_id: String, paths: Vec<PathBuf>) {
         let _ = self.cmd_tx.send(Command::Send {
             target: target_device_id,
@@ -670,14 +828,15 @@ impl Service {
         let store = Arc::new(TrustStore::load_or_empty(&config.config_dir)?);
         let listener = TcpListener::bind((config.bind, config.port)).await?;
         let addr = listener.local_addr()?;
+        let initial_dl = config
+            .downloads_dir
+            .clone()
+            .unwrap_or_else(|| config.config_dir.join("downloads"));
+        let initial_organize = config.organize_mode;
         if !config.discard {
-            let dl = config
-                .downloads_dir
-                .clone()
-                .unwrap_or_else(|| config.config_dir.join("downloads"));
-            std::fs::create_dir_all(&dl)?;
+            std::fs::create_dir_all(&initial_dl)?;
             if config.receive_target.is_none() {
-                let legacy_resume = dl.join(".aerodrop-resume");
+                let legacy_resume = initial_dl.join(".aerodrop-resume");
                 if legacy_resume.is_dir() {
                     let _ = std::fs::remove_dir_all(&legacy_resume);
                 }
@@ -687,6 +846,8 @@ impl Service {
         let shared = Arc::new(Shared {
             config,
             device_name: Mutex::new(initial_name),
+            downloads_dir: Mutex::new(initial_dl),
+            organize_mode: Mutex::new(initial_organize),
             identity,
             device_id,
             store,
@@ -735,6 +896,12 @@ impl Service {
                             let sh = shared.clone();
                             tokio::spawn(async move {
                                 outbound_items(sh, target, items).await;
+                            });
+                        }
+                        Command::SendText { target, text } => {
+                            let sh = shared.clone();
+                            tokio::spawn(async move {
+                                outbound_text(sh, target, text).await;
                             });
                         }
                         Command::RefreshPeers => {
@@ -1044,7 +1211,7 @@ async fn session<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let offer = match tokio::time::timeout(
+    let (entries, block_size) = match tokio::time::timeout(
         Duration::from_secs(30),
         read_message_limited(&mut stream, MAX_OFFER_CONTROL),
     )
@@ -1054,9 +1221,12 @@ async fn session<S>(
             entries,
             block_size,
         })) => (entries, block_size),
+        Ok(Ok(Message::TextDrop { text })) => {
+            handle_text_drop(&mut stream, shared, from_name, from_id, auto_accept, text).await;
+            return;
+        }
         _ => return,
     };
-    let (entries, block_size) = offer;
     if entries.len() > MAX_OFFER_ENTRIES {
         let _ = write_message(
             &mut stream,
@@ -1165,7 +1335,7 @@ async fn session<S>(
         token,
         attach_rx,
         crate::transfer::DataPhaseOpts {
-            dest_root: shared.downloads_dir(),
+            dest_root: shared.resolve_receive_root(&from_name),
             discard: shared.config.discard,
             progress: Some(progress),
             on_accepted: shared.config.on_accepted.clone(),
@@ -1194,6 +1364,179 @@ async fn session<S>(
             message: format!("{e:#}"),
             files,
         }),
+    }
+}
+
+async fn handle_text_drop<S>(
+    stream: &mut S,
+    shared: Arc<Shared>,
+    from_name: String,
+    from_id: String,
+    auto_accept: bool,
+    text: String,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    if text.trim().is_empty() || text.len() > MAX_TEXT_DROP_BYTES {
+        let _ = write_message(
+            stream,
+            &Message::Done {
+                ok: false,
+                message: Some("invalid text".into()),
+            },
+        )
+        .await;
+        return;
+    }
+    let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+    let accept = if auto_accept {
+        true
+    } else {
+        let (tx, rx) = oneshot::channel::<bool>();
+        shared.offers.lock().unwrap().insert(transfer_id, tx);
+        shared.emit(Event::TextOffer {
+            transfer_id,
+            from_device_id: from_id.clone(),
+            from_name: from_name.clone(),
+            preview: truncate_text_preview(&text, 240),
+            byte_len: text.len() as u64,
+        });
+        let accepted = tokio::time::timeout(Duration::from_secs(60), rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+        shared.offers.lock().unwrap().remove(&transfer_id);
+        accepted
+    };
+    if accept {
+        let _ = write_message(
+            stream,
+            &Message::Done {
+                ok: true,
+                message: None,
+            },
+        )
+        .await;
+        shared.emit(Event::TextReceived {
+            transfer_id,
+            from_device_id: from_id,
+            from_name,
+            text,
+        });
+    } else {
+        let _ = write_message(
+            stream,
+            &Message::Done {
+                ok: false,
+                message: Some("declined".into()),
+            },
+        )
+        .await;
+    }
+}
+
+async fn outbound_text(shared: Arc<Shared>, target_id: String, text: String) {
+    let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
+    let trusted = shared.store.find_by_id(&target_id);
+    let target_label = trusted
+        .as_ref()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| target_id.clone());
+    let finish = |ok: bool, message: String| Event::TextSent {
+        transfer_id,
+        target: target_label.clone(),
+        text: text.clone(),
+        ok,
+        message,
+    };
+    let Some(trusted) = trusted else {
+        shared.emit(finish(false, "unknown target".into()));
+        return;
+    };
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    if let Some(peer) = shared
+        .peers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|p| p.device_id == target_id)
+    {
+        for &a in &peer.addrs {
+            if !candidates.contains(&a) {
+                candidates.push(a);
+            }
+        }
+        if !candidates.contains(&peer.addr) {
+            candidates.push(peer.addr);
+        }
+    }
+    if let Some(last) = trusted.last_addr {
+        if !candidates.contains(&last) {
+            candidates.push(last);
+        }
+    }
+    let Some(addr) = select_fastest_addr(&candidates).await else {
+        shared.emit(finish(false, "target address unknown".into()));
+        return;
+    };
+    let hello = HelloParams {
+        name: shared.current_name(),
+        device_id: shared.device_id.clone(),
+        auth: Some(trusted.auth),
+        server_fp: Some(shared.identity.fingerprint()),
+        listen_port: shared.addr.port(),
+    };
+    let mut control = match crate::transfer::tls_client(addr, trusted.server_fp).await {
+        Ok(s) => s,
+        Err(e) => {
+            shared.emit(finish(false, format!("{e:#}")));
+            return;
+        }
+    };
+    if let Err(e) = tokio::time::timeout(
+        Duration::from_secs(15),
+        write_message(&mut control, &hello.message(Some(trusted.auth))),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("hello timed out"))
+    .and_then(|r| r)
+    {
+        shared.emit(finish(false, format!("{e:#}")));
+        return;
+    }
+    if let Err(e) = tokio::time::timeout(
+        Duration::from_secs(15),
+        write_message(&mut control, &Message::TextDrop { text: text.clone() }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("send text timed out"))
+    .and_then(|r| r)
+    {
+        shared.emit(finish(false, format!("{e:#}")));
+        return;
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(70),
+        read_message_limited(&mut control, crate::protocol::MAX_SMALL_CONTROL),
+    )
+    .await
+    {
+        Ok(Ok(Message::Done { ok, message })) => {
+            shared.emit(finish(ok, message.unwrap_or_default()));
+        }
+        Ok(Err(_)) => {
+            shared.emit(finish(
+                false,
+                "peer does not support text drop (update aerodrop on that device)".into(),
+            ));
+        }
+        Ok(Ok(other)) => {
+            shared.emit(finish(false, format!("unexpected reply: {other:?}")));
+        }
+        Err(_) => {
+            shared.emit(finish(false, "timed out waiting for peer".into()));
+        }
     }
 }
 
@@ -3743,5 +4086,152 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn organized_receive_dir_handles_flat_device_and_date() {
+        let base = Path::new("/tmp/downloads");
+        assert_eq!(
+            organized_receive_dir(base, OrganizeMode::Flat, "Alice:PC?", "2027-01-02"),
+            base
+        );
+        assert_eq!(
+            organized_receive_dir(base, OrganizeMode::ByDevice, "Alice:PC?", "2027-01-02"),
+            base.join("AlicePC")
+        );
+        assert_eq!(
+            organized_receive_dir(base, OrganizeMode::ByDevice, "CON", "2027-01-02"),
+            base.join("_CON")
+        );
+        assert_eq!(
+            organized_receive_dir(base, OrganizeMode::ByDate, "Alice", "2027-01-02"),
+            base.join("2027-01-02")
+        );
+    }
+
+    #[tokio::test]
+    async fn text_drop_auto_accept_manual_and_decline() {
+        let mut a = start_node("Alice", false).await;
+        let mut b = start_node("Bob", false).await;
+        b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+
+        // Manual accept
+        b.handle.send_text(a.handle.device_id(), "hello world".into());
+        let offer_id = loop {
+            if let Event::TextOffer {
+                transfer_id,
+                preview,
+                byte_len,
+                ..
+            } = a.rx.recv().await.unwrap()
+            {
+                assert_eq!(preview, "hello world");
+                assert_eq!(byte_len, 11);
+                break transfer_id;
+            }
+        };
+        a.handle.respond_offer(offer_id, true);
+        loop {
+            if let Event::TextReceived { text, .. } = a.rx.recv().await.unwrap() {
+                assert_eq!(text, "hello world");
+                break;
+            }
+        }
+        loop {
+            if let Event::TextSent { ok, .. } = b.rx.recv().await.unwrap() {
+                assert!(ok);
+                break;
+            }
+        }
+
+        // Manual decline
+        b.handle.send_text(a.handle.device_id(), "nope".into());
+        let decline_id = loop {
+            if let Event::TextOffer { transfer_id, .. } = a.rx.recv().await.unwrap() {
+                break transfer_id;
+            }
+        };
+        a.handle.respond_offer(decline_id, false);
+        loop {
+            if let Event::TextSent { ok, message, .. } = b.rx.recv().await.unwrap() {
+                assert!(!ok);
+                assert_eq!(message, "declined");
+                break;
+            }
+        }
+
+        // Auto-accept skips TextOffer
+        a.handle.set_auto_accept(&b.handle.device_id(), true).unwrap();
+        b.handle.send_text(a.handle.device_id(), "https://example.com".into());
+        loop {
+            match a.rx.recv().await.unwrap() {
+                Event::TextOffer { .. } => panic!("unexpected TextOffer with auto_accept"),
+                Event::TextReceived { text, .. } => {
+                    assert_eq!(text, "https://example.com");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        loop {
+            if let Event::TextSent { ok, .. } = b.rx.recv().await.unwrap() {
+                assert!(ok);
+                break;
+            }
+        }
+
+        // Reject empty and oversized locally
+        b.handle.send_text(a.handle.device_id(), "   ".into());
+        loop {
+            if let Event::TextSent { ok, .. } = b.rx.recv().await.unwrap() {
+                assert!(!ok);
+                break;
+            }
+        }
+        b.handle
+            .send_text(a.handle.device_id(), "x".repeat(MAX_TEXT_DROP_BYTES + 1));
+        loop {
+            if let Event::TextSent { ok, .. } = b.rx.recv().await.unwrap() {
+                assert!(!ok);
+                break;
+            }
+        }
+
+        a.handle.shutdown();
+        b.handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn runtime_downloads_dir_and_organize_mode_route_files() {
+        let mut a = start_node("Alice", false).await;
+        let b = start_node("Bob", false).await;
+        b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+        a.handle.set_auto_accept(&b.handle.device_id(), true).unwrap();
+
+        let custom_dir = tempfile::tempdir().unwrap();
+        a.handle.set_downloads_dir(custom_dir.path().to_path_buf());
+        a.handle.set_organize_mode(OrganizeMode::ByDevice);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_file = src_dir.path().join("note.txt");
+        std::fs::write(&src_file, b"routed payload").unwrap();
+
+        b.handle.send_files(a.handle.device_id(), vec![src_file]);
+        loop {
+            if let Event::Finished {
+                direction: Direction::Incoming,
+                ok,
+                ..
+            } = a.rx.recv().await.unwrap()
+            {
+                assert!(ok);
+                break;
+            }
+        }
+        let landed = custom_dir.path().join("Bob").join("note.txt");
+        assert_eq!(std::fs::read(landed).unwrap(), b"routed payload");
+
+        a.handle.shutdown();
+        b.handle.shutdown();
     }
 }

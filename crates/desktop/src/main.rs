@@ -1,6 +1,7 @@
 // Release builds are GUI-subsystem so double-clicking the exe opens no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod history;
 mod icons;
 mod ipc;
 mod motion;
@@ -136,8 +137,14 @@ fn main() -> Result<()> {
         (Arc::new(Mutex::new(None)), None)
     };
 
+    let initial_prefs = theme::UiPrefs::load(&config_dir);
     let name = device_name();
-    let downloads = resolve_downloads_dir(&config_dir);
+    let default_downloads = resolve_downloads_dir(&config_dir);
+    let downloads = initial_prefs
+        .downloads_dir
+        .clone()
+        .unwrap_or_else(|| default_downloads.clone());
+    let initial_organize_mode = initial_prefs.organize_mode;
     let port = opts.port;
     let print_pairing_uri = opts.print_pairing_uri;
     let start_minimized = opts.minimized;
@@ -162,6 +169,7 @@ fn main() -> Result<()> {
         cfg.bind = IpAddr::from([0, 0, 0, 0]);
         cfg.enable_mdns = true;
         cfg.downloads_dir = Some(thread_downloads);
+        cfg.organize_mode = initial_organize_mode;
         match runtime.block_on(async move { Service::start(cfg, events_tx).await }) {
             Ok(h) => {
                 let _ = handle_tx.send(Ok(h));
@@ -223,6 +231,7 @@ fn main() -> Result<()> {
                             app_name.clone(),
                             ui_config_dir.clone(),
                             downloads.clone(),
+                            default_downloads.clone(),
                             print_pairing_uri,
                             demo_queue.clone(),
                             initial_send_paths.clone(),

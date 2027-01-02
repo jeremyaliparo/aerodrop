@@ -96,6 +96,18 @@ data class ActivityItem(
     val message: String,
     val uri: Uri? = null,
     val mime: String = "*/*",
+    val isText: Boolean = false,
+    val textContent: String? = null,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+data class UiTextOffer(
+    val transferId: ULong,
+    val fromDeviceId: String,
+    val fromName: String,
+    val preview: String,
+    val byteLen: ULong,
+    val receivedAtMs: Long = System.currentTimeMillis(),
 )
 
 data class UiOffer(
@@ -128,6 +140,7 @@ data class UiState(
     val transfers: List<UiTransfer> = emptyList(),
     val recentActivity: List<ActivityItem> = emptyList(),
     val offer: UiOffer? = null,
+    val textOffer: UiTextOffer? = null,
     val qr: FfiPairingQr? = null,
     val toast: String? = null,
     val toastAt: Long = 0L,
@@ -136,6 +149,7 @@ data class UiState(
     val deviceName: String = Build.MODEL ?: "Android phone",
     val refreshingPeers: Boolean = false,
     val autoCheckUpdates: Boolean = true,
+    val organizeMode: OrganizeMode = OrganizeMode.FLAT,
     val updateState: UpdateUiState = UpdateUiState.Idle,
 )
 
@@ -214,12 +228,16 @@ private data class LegacyOpenEntry(
 
 class AerodropController(private val appContext: Context) : FfiEventListener, FfiReceiveTarget {
     private val prefs = appContext.getSharedPreferences("aerodrop_prefs", Context.MODE_PRIVATE)
+    private val historyFile = File(appContext.filesDir, "history.json")
+    private val currentIncomingPeerName = AtomicReference<String?>(null)
     private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val autoCheckStarted = AtomicBoolean(false)
     private val _state = MutableStateFlow(
         UiState(
             themeMode = loadThemeMode(),
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
+            organizeMode = loadOrganizeMode(),
+            recentActivity = loadPersistedHistory(),
         ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -280,6 +298,61 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val raw = prefs.getString("theme_mode", ThemeMode.SYSTEM.name)
         return runCatching { ThemeMode.valueOf(raw ?: ThemeMode.SYSTEM.name) }
             .getOrDefault(ThemeMode.SYSTEM)
+    }
+
+    private fun loadOrganizeMode(): OrganizeMode {
+        val raw = prefs.getString("organize_mode", OrganizeMode.FLAT.name)
+        return runCatching { OrganizeMode.valueOf(raw ?: OrganizeMode.FLAT.name) }
+            .getOrDefault(OrganizeMode.FLAT)
+    }
+
+    private fun loadPersistedHistory(): List<ActivityItem> =
+        HistoryStore.load(historyFile).map { s ->
+            ActivityItem(
+                incoming = s.incoming,
+                target = s.target,
+                files = s.files,
+                size = s.size.coerceAtLeast(0L).toULong(),
+                avgMbps = s.avgMbps,
+                ok = s.ok,
+                cancelled = s.cancelled,
+                message = s.message,
+                isText = s.isText,
+                textContent = s.textContent,
+                timestampMs = s.timestampMs,
+            )
+        }
+
+    private fun persistHistoryAsync(items: List<ActivityItem>) {
+        val snapshot = items.take(HistoryStore.MAX_ITEMS).map { a ->
+            StoredHistoryItem(
+                incoming = a.incoming,
+                isText = a.isText,
+                target = a.target,
+                files = a.files,
+                textContent = a.textContent,
+                size = a.size.toLong(),
+                avgMbps = a.avgMbps,
+                ok = a.ok,
+                cancelled = a.cancelled,
+                message = a.message,
+                timestampMs = a.timestampMs,
+            )
+        }
+        updateScope.launch {
+            HistoryStore.save(historyFile, snapshot)
+        }
+    }
+
+    fun cycleOrganizeMode() {
+        val next = _state.value.organizeMode.next()
+        prefs.edit().putString("organize_mode", next.name).apply()
+        _state.update { it.copy(organizeMode = next) }
+    }
+
+    fun clearHistory() {
+        _state.update { it.copy(recentActivity = emptyList()) }
+        persistHistoryAsync(emptyList())
     }
 
     fun cycleTheme() {
@@ -636,7 +709,12 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     }
 
     fun respondOffer(transferId: ULong, accept: Boolean, alwaysAutoAcceptDeviceId: String? = null) {
-        _state.update { it.copy(offer = null) }
+        _state.update { s ->
+            s.copy(
+                offer = if (s.offer?.transferId == transferId) null else s.offer,
+                textOffer = if (s.textOffer?.transferId == transferId) null else s.textOffer,
+            )
+        }
         TransferService.dismissOffer(appContext)
         val svc = service ?: run { toast("Starting…"); return }
         try {
@@ -654,6 +732,31 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             if (s.offer?.transferId == transferId) s.copy(offer = null) else s
         }
         TransferService.dismissOffer(appContext)
+    }
+
+    fun dismissExpiredTextOffer(transferId: ULong) {
+        _state.update { s ->
+            if (s.textOffer?.transferId == transferId) s.copy(textOffer = null) else s
+        }
+        TransferService.dismissOffer(appContext)
+    }
+
+    fun sendTextAsync(deviceId: String, text: String, onDone: ((Boolean) -> Unit)? = null) {
+        val svc = service ?: run {
+            toast("Starting…")
+            onDone?.invoke(false)
+            return
+        }
+        updateScope.launch {
+            val ok = try {
+                svc.sendText(deviceId, text)
+                true
+            } catch (e: Exception) {
+                toast("Send text failed: ${e.message}")
+                false
+            }
+            onDone?.let { cb -> mainHandler.post { cb(ok) } }
+        }
     }
 
     fun openDownloaded(context: Context, item: ActivityItem) {
@@ -869,7 +972,62 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     )
                     s.copy(
                         transfers = list.takeLast(8),
-                        recentActivity = (listOf(item) + s.recentActivity).take(15),
+                        recentActivity = (listOf(item) + s.recentActivity).take(HistoryStore.MAX_ITEMS),
+                    )
+                }
+                is FfiEvent.TextOffer -> s.copy(
+                    textOffer = UiTextOffer(
+                        transferId = event.transferId,
+                        fromDeviceId = event.fromDeviceId,
+                        fromName = event.fromName,
+                        preview = event.preview,
+                        byteLen = event.byteLen,
+                        receivedAtMs = now,
+                    ),
+                )
+                is FfiEvent.TextReceived -> {
+                    val label = s.trusted.firstOrNull { it.deviceId == event.fromDeviceId }?.name
+                        ?: event.fromName
+                    val item = ActivityItem(
+                        incoming = true,
+                        target = label,
+                        files = emptyList(),
+                        size = event.text.toByteArray(Charsets.UTF_8).size.toULong(),
+                        avgMbps = null,
+                        ok = true,
+                        cancelled = false,
+                        message = "",
+                        isText = true,
+                        textContent = event.text,
+                        timestampMs = now,
+                    )
+                    s.copy(
+                        recentActivity = (listOf(item) + s.recentActivity).take(HistoryStore.MAX_ITEMS),
+                        toast = "Text received from $label",
+                        toastAt = now,
+                    )
+                }
+                is FfiEvent.TextSent -> {
+                    val label = s.trusted.firstOrNull { it.deviceId == event.target }?.name
+                        ?: event.target
+                    val item = ActivityItem(
+                        incoming = false,
+                        target = label,
+                        files = emptyList(),
+                        size = event.text.toByteArray(Charsets.UTF_8).size.toULong(),
+                        avgMbps = null,
+                        ok = event.ok,
+                        cancelled = false,
+                        message = event.message,
+                        isText = true,
+                        textContent = event.text,
+                        timestampMs = now,
+                    )
+                    val msg = if (event.ok) "Sent text to $label" else "Send text failed: ${event.message}"
+                    s.copy(
+                        recentActivity = (listOf(item) + s.recentActivity).take(HistoryStore.MAX_ITEMS),
+                        toast = msg,
+                        toastAt = now,
                     )
                 }
                 is FfiEvent.Paired -> {
@@ -892,8 +1050,26 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             is FfiEvent.PairingQr,
             is FfiEvent.Paired,
             -> pushIdleNotification(after)
-            is FfiEvent.Offer -> after.offer?.let { TransferService.showOfferNotification(appContext, it) }
-            is FfiEvent.TransferStarted -> refreshTransferWakeLock(true)
+            is FfiEvent.Offer -> {
+                currentIncomingPeerName.set(event.fromName)
+                after.offer?.let { TransferService.showOfferNotification(appContext, it) }
+            }
+            is FfiEvent.TextOffer -> {
+                after.textOffer?.let { TransferService.showTextOfferNotification(appContext, it) }
+            }
+            is FfiEvent.TextReceived -> {
+                persistHistoryAsync(after.recentActivity)
+                TransferService.showTextReceivedNotification(appContext, event.fromName, event.text)
+            }
+            is FfiEvent.TextSent -> {
+                persistHistoryAsync(after.recentActivity)
+            }
+            is FfiEvent.TransferStarted -> {
+                if (event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING) {
+                    currentIncomingPeerName.set(event.target)
+                }
+                refreshTransferWakeLock(true)
+            }
             is FfiEvent.Progress -> {
                 refreshTransferWakeLock(true)
                 val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
@@ -912,6 +1088,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 }
             }
             is FfiEvent.Finished -> {
+                persistHistoryAsync(after.recentActivity)
                 val stillActive = after.transfers.any { it.finished == null }
                 refreshTransferWakeLock(stillActive)
                 val item = after.recentActivity.firstOrNull()
@@ -958,10 +1135,19 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
             ?: "application/octet-stream"
 
+        val organizeSub = buildReceiveSubpath(
+            _state.value.organizeMode,
+            currentIncomingPeerName.get(),
+            todayYmdUtc(),
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val subdirs = parts.dropLast(1)
             val relativePath = buildString {
                 append("Download/aerodrop/")
+                if (!organizeSub.isNullOrEmpty()) {
+                    append(organizeSub)
+                    append('/')
+                }
                 if (subdirs.isNotEmpty()) {
                     append(subdirs.joinToString("/"))
                     append('/')
@@ -998,7 +1184,8 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             } else {
                 appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
             }
-            val root = File(baseDownloads, "aerodrop")
+            val baseRoot = File(baseDownloads, "aerodrop")
+            val root = if (!organizeSub.isNullOrEmpty()) File(baseRoot, organizeSub) else baseRoot
             val entry = synchronized(legacyOpenLock) {
                 val reserved = openLegacyFiles.values.map { it.finalFile }.toSet()
                 val finalFile = uniqueLegacyFile(root, parts, reserved)

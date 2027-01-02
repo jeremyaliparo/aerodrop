@@ -168,6 +168,8 @@ fun MainScreen(controller: AerodropController) {
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
     var forgetCandidate by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var textTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var textDraft by remember { mutableStateOf("") }
     var showUpdateSheet by remember { mutableStateOf(false) }
     var showUnknownSourcesDialog by remember { mutableStateOf(false) }
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -650,6 +652,18 @@ fun MainScreen(controller: AerodropController) {
                                         fontFamily = FontFamily.Monospace,
                                     )
                                 }
+                                OutlinedButton(
+                                    onClick = {
+                                        textDraft = ""
+                                        textTarget = dev.deviceId to dev.name
+                                    },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, pal.borderSubtle),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.height(36.dp),
+                                ) {
+                                    Text("Text", color = pal.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
                                 Button(
                                     onClick = {
                                         pendingDevice = dev.deviceId
@@ -710,16 +724,30 @@ fun MainScreen(controller: AerodropController) {
                 }
             }
 
-            // Unified Recent Activity (both received and sent transfers with exact file names)
+            // Unified Recent Activity (persisted file and text transfers)
             if (state.recentActivity.isNotEmpty()) {
-                Text(
-                    "RECENT ACTIVITY",
-                    color = pal.textMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.8.sp,
-                    modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 4.dp),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "RECENT ACTIVITY",
+                        color = pal.textMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp,
+                    )
+                    Text(
+                        "Clear",
+                        color = pal.textMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { controller.clearHistory() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = pal.surface,
@@ -727,7 +755,7 @@ fun MainScreen(controller: AerodropController) {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column {
-                        state.recentActivity.take(10).forEachIndexed { idx, item ->
+                        state.recentActivity.take(30).forEachIndexed { idx, item ->
                             if (idx > 0) {
                                 Box(
                                     modifier = Modifier
@@ -748,35 +776,43 @@ fun MainScreen(controller: AerodropController) {
                                 else -> pal.danger
                             }
                             val chipText = when {
+                                item.ok && item.isText -> "Text"
                                 item.ok -> "Verified"
                                 item.cancelled -> "Cancelled"
                                 else -> "Failed"
                             }
-                            val avgStr = if (item.ok) {
+                            val avgStr = if (item.ok && !item.isText) {
                                 item.avgMbps?.let {
                                     String.format(Locale.US, " · %.1f MB/s avg", it)
                                 } ?: ""
                             } else {
                                 ""
                             }
+                            val title = if (item.isText) {
+                                item.textContent?.replace(Regex("[\\r\\n]+"), " ")?.take(72) ?: "Text"
+                            } else {
+                                summarizeFiles(item.files)
+                            }
                             val sub = when {
+                                item.isText && item.ok -> "$arrow ${item.target} · Text · ${fmtBytes(item.size)}"
                                 item.ok -> "$arrow ${item.target} · ${fmtBytes(item.size)}$avgStr${if (item.uri != null) " · Tap to open" else ""}"
                                 item.cancelled -> "$arrow ${item.target} · ${fmtBytes(item.size)} before cancel"
                                 else -> "$arrow ${item.target} · ${item.message.ifBlank { "Error" }}"
                             }
+                            val detectedUrl = if (item.isText) item.textContent?.let(::extractFirstHttpUrl) else null
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = item.ok && item.uri != null) {
+                                    .clickable(enabled = !item.isText && item.ok && item.uri != null) {
                                         controller.openDownloaded(context, item)
                                     }
                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        summarizeFiles(item.files),
+                                        title,
                                         color = pal.textPrimary,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -791,6 +827,34 @@ fun MainScreen(controller: AerodropController) {
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                                if (item.isText && item.textContent != null) {
+                                    Text(
+                                        "Copy",
+                                        color = pal.accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                cm.setPrimaryClip(ClipData.newPlainText("aerodrop text", item.textContent))
+                                                context.toast("Copied text")
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    )
+                                    if (detectedUrl != null) {
+                                        Text(
+                                            "Open",
+                                            color = pal.cyan,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .clickable { openExternalHttpUrl(context, detectedUrl) }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        )
+                                    }
                                 }
                                 Surface(
                                     color = chipBg,
@@ -929,7 +993,7 @@ fun MainScreen(controller: AerodropController) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    "Software updates",
+                    "Settings & updates",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = pal.textPrimary,
@@ -940,6 +1004,48 @@ fun MainScreen(controller: AerodropController) {
                     fontFamily = FontFamily.Monospace,
                     color = pal.textMuted,
                 )
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { controller.cycleOrganizeMode() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                "Organize downloads",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                "Tap to cycle Flat, By device, or By date.",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                        Surface(
+                            color = pal.accentSoft,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                state.organizeMode.label(),
+                                color = pal.cyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
 
                 Surface(
                     color = pal.subtle,
@@ -1250,6 +1356,177 @@ fun MainScreen(controller: AerodropController) {
         )
     }
 
+    // Send Text or Link Dialog
+    textTarget?.let { (devId, devName) ->
+        AlertDialog(
+            onDismissRequest = { textTarget = null },
+            containerColor = pal.elevated,
+            titleContentColor = pal.textPrimary,
+            textContentColor = pal.textSecondary,
+            title = { Text("Send text to $devName") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = textDraft,
+                        onValueChange = { textDraft = it },
+                        placeholder = { Text("Paste a link or type a note…") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                            if (!clip.isNullOrBlank()) {
+                                textDraft = clip
+                            } else {
+                                context.toast("Clipboard is empty")
+                            }
+                        },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text("Paste from clipboard", color = pal.accent, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val payload = textDraft
+                        textTarget = null
+                        textDraft = ""
+                        controller.sendTextAsync(devId, payload)
+                    },
+                    enabled = textDraft.isNotBlank(),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                ) {
+                    Text("Send")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { textTarget = null }) {
+                    Text("Cancel", color = pal.textMuted)
+                }
+            },
+        )
+    }
+
+    // Incoming Text Offer ModalBottomSheet with 60 s countdown ring
+    state.textOffer?.let { offer ->
+        var nowMs by remember(offer.transferId) { mutableLongStateOf(System.currentTimeMillis()) }
+        var alwaysAuto by remember(offer.transferId) { mutableStateOf(false) }
+
+        LaunchedEffect(offer.transferId) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                val elapsed = ((nowMs - offer.receivedAtMs) / 1000L).coerceAtLeast(0L)
+                if (elapsed >= 60L) {
+                    controller.dismissExpiredTextOffer(offer.transferId)
+                    break
+                }
+                delay(250L)
+            }
+        }
+
+        val remSecs = (60L - ((nowMs - offer.receivedAtMs) / 1000L)).coerceIn(0L, 60L)
+        ModalBottomSheet(
+            onDismissRequest = { controller.respondOffer(offer.transferId, false) },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.elevated,
+            contentColor = pal.textPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Text from ${offer.fromName}",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = pal.textPrimary,
+                    )
+                    Text(
+                        "${fmtBytes(offer.byteLen)} · ${remSecs}s",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = pal.textMuted,
+                    )
+                }
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        offer.preview,
+                        fontSize = 13.sp,
+                        color = pal.textPrimary,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Switch(
+                        checked = alwaysAuto,
+                        onCheckedChange = { alwaysAuto = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = pal.accent,
+                            uncheckedTrackColor = pal.track,
+                        ),
+                    )
+                    Text(
+                        "Always auto-accept from ${offer.fromName}",
+                        fontSize = 12.sp,
+                        color = pal.textSecondary,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { controller.respondOffer(offer.transferId, false) },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, pal.borderStrong),
+                    ) {
+                        Text("Decline", color = pal.textPrimary)
+                    }
+                    Button(
+                        onClick = {
+                            controller.respondOffer(
+                                offer.transferId,
+                                true,
+                                if (alwaysAuto) offer.fromDeviceId else null,
+                            )
+                        },
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                    ) {
+                        Text("Accept", fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+    }
+
     // Incoming Offer ModalBottomSheet with live 60 s countdown ring
     state.offer?.let { offer ->
         var nowMs by remember(offer.transferId) { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1418,6 +1695,16 @@ fun MainScreen(controller: AerodropController) {
                 }
             }
         }
+    }
+}
+
+private fun openExternalHttpUrl(context: Context, url: String) {
+    val lower = url.lowercase(Locale.US)
+    if (!(lower.startsWith("https://") || lower.startsWith("http://"))) return
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }.onFailure {
+        context.toast("Could not open link")
     }
 }
 

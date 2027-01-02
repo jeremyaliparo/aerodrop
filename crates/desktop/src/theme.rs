@@ -1,6 +1,7 @@
+use aerodrop_core::OrganizeMode;
 use gpui::{rgba, Hsla, Rgba, WindowAppearance};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +62,10 @@ pub struct UiPrefs {
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    #[serde(default)]
+    pub downloads_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub organize_mode: OrganizeMode,
 }
 
 impl Default for UiPrefs {
@@ -71,6 +76,8 @@ impl Default for UiPrefs {
             last_update_check_secs: 0,
             close_to_tray: true,
             desktop_notifications: true,
+            downloads_dir: None,
+            organize_mode: OrganizeMode::Flat,
         }
     }
 }
@@ -227,6 +234,8 @@ mod tests {
             last_update_check_secs: 1_700_000_000,
             close_to_tray: false,
             desktop_notifications: false,
+            downloads_dir: Some(PathBuf::from("D:/Drops")),
+            organize_mode: OrganizeMode::ByDevice,
         };
         prefs.save(td.path());
         let loaded = UiPrefs::load(td.path());
@@ -235,6 +244,8 @@ mod tests {
         assert_eq!(loaded.last_update_check_secs, 1_700_000_000);
         assert!(!loaded.close_to_tray);
         assert!(!loaded.desktop_notifications);
+        assert_eq!(loaded.downloads_dir, Some(PathBuf::from("D:/Drops")));
+        assert_eq!(loaded.organize_mode, OrganizeMode::ByDevice);
 
         // Legacy prefs file without updater or tray fields defaults opt-out booleans to true.
         std::fs::write(UiPrefs::path(td.path()), r#"{"theme":"light"}"#).unwrap();
@@ -244,5 +255,7 @@ mod tests {
         assert_eq!(legacy.last_update_check_secs, 0);
         assert!(legacy.close_to_tray);
         assert!(legacy.desktop_notifications);
+        assert!(legacy.downloads_dir.is_none());
+        assert_eq!(legacy.organize_mode, OrganizeMode::Flat);
     }
 }

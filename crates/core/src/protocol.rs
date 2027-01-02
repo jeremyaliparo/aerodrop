@@ -6,6 +6,7 @@ pub const MAX_CONTROL: u32 = 64 * 1024 * 1024;
 pub const MAX_PRE_AUTH_CONTROL: u32 = 4 * 1024;
 pub const MAX_OFFER_CONTROL: u32 = 16 * 1024 * 1024;
 pub const MAX_SMALL_CONTROL: u32 = 1024 * 1024;
+pub const MAX_TEXT_DROP_BYTES: usize = 256 * 1024;
 pub const MAX_OFFER_ENTRIES: usize = 100_000;
 pub const MAX_TOTAL_BLOCKS: u32 = 2_000_000;
 pub const MAX_BLOCK: u32 = 16 * 1024 * 1024;
@@ -65,6 +66,11 @@ pub enum Message {
         accept: bool,
         token: [u8; 16],
         have_blocks: Vec<u8>,
+    },
+    /// UTF-8 text or URL drop sent over the authenticated TLS 1.3 control stream
+    /// (additive discriminant 8; existing v3/v4 discriminants remain unchanged).
+    TextDrop {
+        text: String,
     },
 }
 
@@ -409,6 +415,20 @@ mod tests {
         assert!(BlockLayout::new(vec![entry(MAX_TOTAL_BLOCKS as u64 + 1)], 1).is_err());
         let too_many: Vec<Entry> = (0..=MAX_OFFER_ENTRIES).map(|_| dir()).collect();
         assert!(BlockLayout::new(too_many, 1024).is_err());
+    }
+
+    #[tokio::test]
+    async fn text_drop_roundtrip() {
+        let msg = Message::TextDrop {
+            text: "https://example.com/hello\nline 2".into(),
+        };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &msg).await.unwrap();
+        let mut reader = &buf[..];
+        let decoded = read_message_limited(&mut reader, MAX_OFFER_CONTROL)
+            .await
+            .unwrap();
+        assert_eq!(decoded, msg);
     }
 
     #[tokio::test]

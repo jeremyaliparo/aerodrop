@@ -1,13 +1,15 @@
+use crate::history::{self, HistoryDirection, HistoryKind};
 use crate::icons;
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::motion;
 use crate::notifications;
 use crate::os_integration::{self, InstanceMutex};
-use crate::state::{summarize_files, AppState, FileKind, OfferInfo, ToastKind};
+use crate::state::{summarize_files, AppState, FileKind, OfferInfo, TextOfferInfo, ToastKind};
 use crate::theme::{Palette, ThemeMode, UiPrefs};
 use crate::tray::{self, TrayAction, TrayController};
 use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
+use aerodrop_core::{OrganizeMode, MAX_TEXT_DROP_BYTES};
 use aerodrop_core::update::{
     apply_staged_binary, check_for_update, download_and_verify_update, now_unix_secs,
     spawn_relaunch, UpdateCheck, UpdateError, UpdateInfo, UpdateKind, AUTO_CHECK_INTERVAL_SECS,
@@ -98,6 +100,7 @@ pub struct AeroApp {
     default_device_name: String,
     config_dir: PathBuf,
     downloads: PathBuf,
+    default_downloads: PathBuf,
     print_pairing_uri: bool,
     printed_uri: bool,
     startup_error: Option<String>,
@@ -119,6 +122,10 @@ pub struct AeroApp {
     rename_open: bool,
     rename_draft: String,
     rename_error: Option<String>,
+    text_send_open: bool,
+    text_draft: String,
+    text_target_id: Option<String>,
+    text_offer_auto_accept: bool,
     telemetry_open: bool,
     forget_confirm_id: Option<String>,
     offer_auto_accept: bool,
@@ -138,6 +145,7 @@ impl AeroApp {
         device_name: String,
         config_dir: PathBuf,
         downloads: PathBuf,
+        default_downloads: PathBuf,
         print_pairing_uri: bool,
         demo_queue: Vec<PathBuf>,
         initial_send_paths: Vec<PathBuf>,
@@ -152,6 +160,7 @@ impl AeroApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = AppState::new();
+        state.history = history::load_history(&config_dir);
         let has_demo_queue = !demo_queue.is_empty();
         if has_demo_queue {
             state.add_paths(demo_queue);
@@ -277,11 +286,37 @@ impl AeroApp {
                                     summarize_files(files),
                                 ));
                             }
+                            Event::TextOffer {
+                                from_name,
+                                preview,
+                                ..
+                            } => {
+                                pending_notifs.push((
+                                    format!("Text from {from_name}"),
+                                    preview.clone(),
+                                ));
+                            }
+                            Event::TextReceived {
+                                from_name,
+                                text,
+                                ..
+                            } => {
+                                let preview: String = text.chars().take(120).collect();
+                                pending_notifs.push((
+                                    format!("Text received from {from_name}"),
+                                    preview,
+                                ));
+                            }
                             _ => {}
                         }
                         this.state.apply_event(ev, now);
                     }
                     this.state.tick(now);
+
+                    if this.state.history_dirty {
+                        this.state.history_dirty = false;
+                        history::save_history(&this.config_dir, &this.state.history);
+                    }
 
                     if !pending_notifs.is_empty() && this.prefs.desktop_notifications {
                         let win_active = win_handle
@@ -421,6 +456,7 @@ impl AeroApp {
             default_device_name,
             config_dir,
             downloads,
+            default_downloads,
             print_pairing_uri,
             printed_uri: false,
             startup_error: None,
@@ -442,6 +478,10 @@ impl AeroApp {
             rename_open: false,
             rename_draft: String::new(),
             rename_error: None,
+            text_send_open: false,
+            text_draft: String::new(),
+            text_target_id: None,
+            text_offer_auto_accept: false,
             telemetry_open: false,
             forget_confirm_id: None,
             offer_auto_accept: false,
@@ -847,7 +887,10 @@ impl AeroApp {
             let _ = this.update(cx, |this, cx| {
                 if let Some(target_id) = send_to {
                     match &this.handle {
-                        Some(h) => h.send_files(target_id, paths),
+                        Some(h) => {
+                            this.state.record_outbound_paths(&target_id, paths.clone());
+                            h.send_files(target_id, paths);
+                        }
                         None => this.show_toast("Service still starting…", ToastKind::Warning, cx),
                     }
                 } else {
@@ -945,8 +988,166 @@ impl AeroApp {
         }
     }
 
+    fn respond_text_offer(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let Some(offer) = self.state.text_offer.clone() else {
+            return;
+        };
+        let auto_opt = self.text_offer_auto_accept;
+        match &self.handle {
+            Some(h) => {
+                if accept && auto_opt {
+                    let _ = h.set_auto_accept(&offer.from_device_id, true);
+                }
+                h.respond_offer(offer.transfer_id, accept);
+                self.state.clear_text_offer();
+                self.text_offer_auto_accept = false;
+            }
+            None => self.show_toast("Service still starting…", ToastKind::Warning, cx),
+        }
+        cx.notify();
+    }
+
+    fn default_text_target_id(&self) -> Option<String> {
+        self.state
+            .trusted
+            .iter()
+            .find(|d| self.state.is_online(&d.device_id))
+            .or_else(|| self.state.trusted.first())
+            .map(|d| d.device_id.clone())
+    }
+
+    fn open_text_composer(&mut self, prefill: String, cx: &mut Context<Self>) {
+        self.text_draft = prefill;
+        if self
+            .text_target_id
+            .as_deref()
+            .is_none_or(|id| !self.state.trusted.iter().any(|d| d.device_id == id))
+        {
+            self.text_target_id = self.default_text_target_id();
+        }
+        self.text_send_open = true;
+        cx.notify();
+    }
+
+    fn submit_text_drop(&mut self, cx: &mut Context<Self>) {
+        let draft = self.text_draft.clone();
+        if draft.trim().is_empty() {
+            self.show_toast("Enter text or a link first", ToastKind::Warning, cx);
+            return;
+        }
+        if draft.len() > MAX_TEXT_DROP_BYTES {
+            self.show_toast("Text exceeds 256 KiB limit", ToastKind::Error, cx);
+            return;
+        }
+        let Some(target) = self
+            .text_target_id
+            .clone()
+            .or_else(|| self.default_text_target_id())
+        else {
+            self.show_toast("Pair a device first", ToastKind::Warning, cx);
+            return;
+        };
+        match &self.handle {
+            Some(h) => {
+                h.send_text(target, draft);
+                self.text_draft.clear();
+                self.text_send_open = false;
+            }
+            None => self.show_toast("Service still starting…", ToastKind::Warning, cx),
+        }
+        cx.notify();
+    }
+
+    fn pick_downloads_dir_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new().pick_folder().await;
+            let Some(folder) = picked else { return };
+            let path = folder.path().to_path_buf();
+            let _ = this.update(cx, |this, cx| {
+                this.downloads = path.clone();
+                this.prefs.downloads_dir = Some(path.clone());
+                this.prefs.save(&this.config_dir);
+                if let Some(h) = &this.handle {
+                    h.set_downloads_dir(path.clone());
+                }
+                this.show_toast(
+                    format!("Receive folder set to {}", path.display()),
+                    ToastKind::Success,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn cycle_organize_mode(&mut self, cx: &mut Context<Self>) {
+        let next = match self.prefs.organize_mode {
+            OrganizeMode::Flat => OrganizeMode::ByDevice,
+            OrganizeMode::ByDevice => OrganizeMode::ByDate,
+            OrganizeMode::ByDate => OrganizeMode::Flat,
+        };
+        self.prefs.organize_mode = next;
+        self.prefs.save(&self.config_dir);
+        if let Some(h) = &self.handle {
+            h.set_organize_mode(next);
+        }
+        cx.notify();
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.text_send_open {
+            if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        if self.text_draft.len() + text.len() <= MAX_TEXT_DROP_BYTES {
+                            self.text_draft.push_str(&text);
+                        } else {
+                            self.show_toast("Text exceeds 256 KiB limit", ToastKind::Warning, cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => {
+                    self.text_send_open = false;
+                    cx.notify();
+                }
+                "enter" if ks.modifiers.control => {
+                    self.submit_text_drop(cx);
+                }
+                "enter" if ks.modifiers.shift => {
+                    if self.text_draft.len() < MAX_TEXT_DROP_BYTES {
+                        self.text_draft.push('\n');
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    self.submit_text_drop(cx);
+                }
+                "backspace" => {
+                    if ks.modifiers.control {
+                        self.text_draft.clear();
+                    } else {
+                        self.text_draft.pop();
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                        if let Some(ch_str) = &ks.key_char {
+                            if self.text_draft.len() + ch_str.len() <= MAX_TEXT_DROP_BYTES {
+                                self.text_draft.push_str(ch_str);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if self.rename_open {
             if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
                 if let Some(item) = cx.read_from_clipboard() {
@@ -1026,6 +1227,10 @@ impl AeroApp {
                                 ToastKind::Info,
                                 cx,
                             );
+                        } else if let Some(text) = item.text() {
+                            if !text.trim().is_empty() {
+                                self.open_text_composer(text, cx);
+                            }
                         }
                     }
                     return;
@@ -1040,6 +1245,8 @@ impl AeroApp {
             "escape" => {
                 if self.state.offer.is_some() {
                     self.respond_offer(false, cx);
+                } else if self.state.text_offer.is_some() {
+                    self.respond_text_offer(false, cx);
                 } else if self.update_modal_open {
                     if !matches!(
                         self.update_state,
@@ -1339,6 +1546,16 @@ impl Render for AeroApp {
         // App updater modal overlay.
         if self.update_modal_open {
             root = root.child(self.update_modal(pal, cx));
+        }
+
+        // Send text / link modal overlay.
+        if self.text_send_open {
+            root = root.child(self.text_send_modal(pal, cx));
+        }
+
+        // Incoming text drop offer modal overlay.
+        if let Some(toffer) = self.state.text_offer.clone() {
+            root = root.child(self.text_offer_modal(toffer, pal, cx));
         }
 
         // Incoming transfer offer modal overlay with live 60 s countdown ring.
@@ -1680,6 +1897,17 @@ impl AeroApp {
                     .child("+ Folder")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_folder_async(cx);
+                    })),
+            )
+            .child(
+                secondary_btn("add-text", pal)
+                    .px_2p5()
+                    .py(px(4.))
+                    .text_xs()
+                    .child("+ Text")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                        this.open_text_composer(String::new(), cx);
                     })),
             );
         if has_queue {
@@ -2148,28 +2376,143 @@ impl AeroApp {
             );
         }
 
-        // Persistent recent activity rows with transferred file names.
+        // Latest received text highlight card with Copy / Open URL / Dismiss actions.
+        if let Some((from_name, text)) = self.state.latest_received_text.clone() {
+            has_any = true;
+            let preview: String = text.chars().take(240).collect();
+            let detected_url = history::extract_first_http_url(&text);
+            let copy_text = text.clone();
+            let mut actions = div().flex().flex_row().items_center().gap_1p5();
+            actions = actions.child(
+                primary_btn("rx-text-copy", pal)
+                    .px_2p5()
+                    .py(px(3.))
+                    .text_xs()
+                    .child("Copy")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        this.show_toast("Copied text to clipboard", ToastKind::Success, cx);
+                    })),
+            );
+            if let Some(url) = detected_url {
+                actions = actions.child(
+                    secondary_btn("rx-text-open", pal)
+                        .px_2p5()
+                        .py(px(3.))
+                        .text_xs()
+                        .child("Open URL")
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            open_external_url(&url);
+                        })),
+                );
+            }
+            actions = actions.child(
+                secondary_btn("rx-text-dismiss", pal)
+                    .px_2()
+                    .py(px(3.))
+                    .text_xs()
+                    .child("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.latest_received_text = None;
+                        cx.notify();
+                    })),
+            );
+            col = col.child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(pal.accent_primary)
+                    .bg(pal.accent_soft)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_cyan)
+                                    .child(format!("Text from {from_name}")),
+                            )
+                            .child(actions),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_primary)
+                            .child(preview),
+                    ),
+            );
+        }
+
+        // Persistent recent activity rows with transferred file names and text snippets.
         if !self.state.history.is_empty() {
             has_any = true;
             let mut hcol = div()
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .overflow_hidden();
-            for (idx, entry) in self.state.history.iter().take(5).enumerate() {
-                let arrow = if entry.direction == Direction::Incoming {
-                    "↓"
-                } else {
-                    "↑"
-                };
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child(format!("HISTORY ({})", self.state.history.len())),
+                        )
+                        .child(
+                            div()
+                                .id("hist-clear")
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(pal.text_muted)
+                                .hover(move |s| s.text_color(pal.status_danger))
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.clear_history();
+                                    this.state.history_dirty = false;
+                                    history::save_history(&this.config_dir, &this.state.history);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            for (idx, entry) in self.state.history.iter().take(25).enumerate() {
+                let is_incoming = entry.direction == HistoryDirection::Incoming;
+                let arrow = if is_incoming { "↓" } else { "↑" };
                 let is_cancelled =
                     !entry.ok && entry.message.to_ascii_lowercase().contains("cancel");
-                let headline = if entry.files.is_empty() {
+                let is_text = entry.kind == HistoryKind::Text;
+                let headline = if is_text {
+                    entry
+                        .text
+                        .as_deref()
+                        .map(|t| t.replace(['\r', '\n'], " ").chars().take(64).collect::<String>())
+                        .unwrap_or_else(|| "Text".to_string())
+                } else if entry.files.is_empty() {
                     format!("{arrow} {}", entry.target)
                 } else {
                     summarize_files(&entry.files)
                 };
-                let subtitle = if entry.ok {
+                let subtitle = if is_text {
+                    if entry.ok {
+                        format!("{arrow} {} · Text · {}", entry.target, fmt_bytes(entry.bytes))
+                    } else {
+                        format!("{arrow} {} · Failed: {}", entry.target, entry.message)
+                    }
+                } else if entry.ok {
                     match entry.avg_mbps {
                         Some(avg) => format!(
                             "{arrow} {} · {} · avg {avg:.1} MB/s · BLAKE3 OK",
@@ -2198,13 +2541,121 @@ impl AeroApp {
                     pal.status_danger
                 };
                 let chip_label = if entry.ok {
-                    "Verified"
+                    if is_text { "Text" } else { "Verified" }
                 } else if is_cancelled {
                     "Cancelled"
                 } else {
                     "Failed"
                 };
                 let dl_path = self.downloads.clone();
+                let entry_text = entry.text.clone();
+                let entry_url = entry_text
+                    .as_deref()
+                    .and_then(history::extract_first_http_url);
+                let resend_paths: Vec<PathBuf> = entry
+                    .source_paths
+                    .iter()
+                    .filter(|p| p.exists())
+                    .cloned()
+                    .collect();
+                let resend_target = entry.target_device_id.clone();
+
+                let mut row_actions = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(chip_bg)
+                            .text_xs()
+                            .text_color(chip_fg)
+                            .child(chip_label),
+                    );
+                if is_text {
+                    if let Some(txt) = entry_text {
+                        let copy_t = txt.clone();
+                        row_actions = row_actions.child(
+                            div()
+                                .id(gpui::ElementId::Name(format!("hist-copy-{idx}").into()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(pal.accent_primary)
+                                .child("Copy")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_t.clone()));
+                                    this.show_toast("Copied to clipboard", ToastKind::Success, cx);
+                                })),
+                        );
+                        if let Some(url) = entry_url {
+                            row_actions = row_actions.child(
+                                div()
+                                    .id(gpui::ElementId::Name(format!("hist-url-{idx}").into()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(pal.accent_cyan)
+                                    .child("Open")
+                                    .on_click(cx.listener(move |_, _, _, _| {
+                                        open_external_url(&url);
+                                    })),
+                            );
+                        }
+                        if !is_incoming {
+                            row_actions = row_actions.child(
+                                div()
+                                    .id(gpui::ElementId::Name(format!("hist-resend-txt-{idx}").into()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(pal.text_secondary)
+                                    .child("Re-send")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        if let Some(id) = resend_target.clone() {
+                                            this.text_target_id = Some(id);
+                                        }
+                                        this.open_text_composer(txt.clone(), cx);
+                                    })),
+                            );
+                        }
+                    }
+                } else if entry.ok && is_incoming {
+                    row_actions = row_actions.child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("hist-open-{idx}").into()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(pal.accent_primary)
+                            .child("Open")
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                open_folder(&dl_path);
+                            })),
+                    );
+                } else if !is_incoming && !resend_paths.is_empty() {
+                    row_actions = row_actions.child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("hist-resend-{idx}").into()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(pal.accent_primary)
+                            .child("Re-send")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(target_id) = resend_target.clone() {
+                                    if let Some(h) = &this.handle {
+                                        this.state.record_outbound_paths(&target_id, resend_paths.clone());
+                                        h.send_files(target_id, resend_paths.clone());
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
+                                this.queue_paths_async(resend_paths.clone(), cx);
+                            })),
+                    );
+                }
+
                 hcol = hcol.child(
                     div()
                         .rounded_xl()
@@ -2248,37 +2699,7 @@ impl AeroApp {
                                         .child(subtitle),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .flex_none()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded_full()
-                                        .bg(chip_bg)
-                                        .text_xs()
-                                        .text_color(chip_fg)
-                                        .child(chip_label),
-                                )
-                                .when(entry.ok && entry.direction == Direction::Incoming, |el| {
-                                    el.child(
-                                        div()
-                                            .id(gpui::ElementId::Name(format!("hist-open-{idx}").into()))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(pal.accent_primary)
-                                            .child("Open")
-                                            .on_click(cx.listener(move |_, _, _, _| {
-                                                open_folder(&dl_path);
-                                            })),
-                                    )
-                                }),
-                        ),
+                        .child(row_actions),
                 );
             }
             col = col.child(hcol);
@@ -2470,6 +2891,7 @@ impl AeroApp {
                         match &this.handle {
                             Some(h) => {
                                 let paths = this.state.take_queue();
+                                this.state.record_outbound_paths(&target_id, paths.clone());
                                 h.send_files(target_id.clone(), paths);
                             }
                             None => this.show_toast("Starting…", ToastKind::Warning, cx),
@@ -2486,6 +2908,7 @@ impl AeroApp {
                         match &this.handle {
                             Some(h) => {
                                 let paths = this.state.take_queue();
+                                this.state.record_outbound_paths(&target_id, paths.clone());
                                 h.send_files(target_id.clone(), paths);
                             }
                             None => this.show_toast("Starting…", ToastKind::Warning, cx),
@@ -3306,6 +3729,138 @@ impl AeroApp {
                         })),
                     )
                     .child(
+                        div()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text_primary)
+                                                    .child("Receive folder"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(pal.text_muted)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(self.downloads.display().to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1p5()
+                                            .flex_none()
+                                            .when(self.prefs.downloads_dir.is_some(), |el| {
+                                                el.child(
+                                                    secondary_btn("set-dl-reset", pal)
+                                                        .px_2()
+                                                        .py(px(3.))
+                                                        .text_xs()
+                                                        .child("Reset")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let def = this.default_downloads.clone();
+                                                            this.downloads = def.clone();
+                                                            this.prefs.downloads_dir = None;
+                                                            this.prefs.save(&this.config_dir);
+                                                            if let Some(h) = &this.handle {
+                                                                h.set_downloads_dir(def);
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                secondary_btn("set-dl-change", pal)
+                                                    .px_2p5()
+                                                    .py(px(3.))
+                                                    .text_xs()
+                                                    .child("Change")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_downloads_dir_async(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("set-organize-mode")
+                            .cursor_pointer()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .hover(move |s| s.border_color(pal.border_strong))
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .child("Organize incoming files"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child("Click to cycle Flat, By device, or By date."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent_cyan)
+                                    .child(match self.prefs.organize_mode {
+                                        OrganizeMode::Flat => "Flat",
+                                        OrganizeMode::ByDevice => "By device",
+                                        OrganizeMode::ByDate => "By date",
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_organize_mode(cx);
+                            })),
+                    )
+                    .child(
                         toggle_row(
                             "set-auto-update",
                             "Auto-check for updates on startup",
@@ -3703,6 +4258,274 @@ impl AeroApp {
             )
     }
 
+    fn text_send_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let draft_len = self.text_draft.len();
+        let draft_display = if self.text_draft.is_empty() {
+            "Type or paste text or a link…".to_string()
+        } else {
+            format!("{}|", self.text_draft)
+        };
+        let mut peer_row = div().flex().flex_row().flex_wrap().gap_1p5();
+        for dev in &self.state.trusted {
+            let selected = self.text_target_id.as_deref() == Some(dev.device_id.as_str());
+            let id = dev.device_id.clone();
+            let online = self.state.is_online(&dev.device_id);
+            peer_row = peer_row.child(
+                div()
+                    .id(gpui::ElementId::Name(format!("txt-peer-{}", dev.device_id).into()))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if selected {
+                        pal.accent_primary
+                    } else {
+                        pal.border_subtle
+                    })
+                    .bg(if selected {
+                        pal.accent_soft
+                    } else {
+                        pal.bg_subtle
+                    })
+                    .text_xs()
+                    .text_color(if selected {
+                        pal.accent_cyan
+                    } else if online {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .child(dev.name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.text_target_id = Some(id.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(440.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("Send text or link"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child("Sent encrypted over TLS 1.3. Enter to send, Shift+Enter for newline."),
+                            ),
+                    )
+                    .child(if self.state.trusted.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(pal.status_warning)
+                            .child("No paired devices yet.")
+                    } else {
+                        peer_row
+                    })
+                    .child(
+                        div()
+                            .id("text-draft-scroll")
+                            .min_h(px(72.))
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.accent_primary)
+                            .bg(pal.bg_subtle)
+                            .p_3()
+                            .text_xs()
+                            .text_color(if self.text_draft.is_empty() {
+                                pal.text_muted
+                            } else {
+                                pal.text_primary
+                            })
+                            .child(draft_display),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{draft_len} / {MAX_TEXT_DROP_BYTES} B")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        secondary_btn("text-send-cancel", pal)
+                                            .px_3()
+                                            .py(px(5.))
+                                            .text_xs()
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.text_send_open = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        primary_btn("text-send-submit", pal)
+                                            .px_3p5()
+                                            .py(px(5.))
+                                            .text_xs()
+                                            .child("Send")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_text_drop(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn text_offer_modal(&self, offer: TextOfferInfo, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let now = Instant::now();
+        let rem_secs = offer.remaining_secs(now);
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(420.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(format!("Text from {}", offer.from_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{} · {rem_secs}s", fmt_bytes(offer.byte_len))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("text-offer-preview")
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .p_3()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(offer.preview),
+                    )
+                    .child(
+                        div()
+                            .id("text-offer-aa")
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(pal.text_secondary)
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if self.text_offer_auto_accept {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.border_strong
+                                    })
+                                    .bg(if self.text_offer_auto_accept {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.bg_subtle
+                                    }),
+                            )
+                            .child(format!("Always auto-accept from {}", offer.from_name))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.text_offer_auto_accept = !this.text_offer_auto_accept;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                secondary_btn("text-offer-decline", pal)
+                                    .text_xs()
+                                    .child("Decline")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.respond_text_offer(false, cx);
+                                    })),
+                            )
+                            .child(
+                                primary_btn("text-offer-accept", pal)
+                                    .text_xs()
+                                    .child("Accept")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.respond_text_offer(true, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     fn offer_modal(&self, offer: OfferInfo, pal: Palette, cx: &mut Context<Self>) -> Div {
         let now = Instant::now();
         let rem_secs = offer.remaining_secs(now);
@@ -3923,6 +4746,17 @@ fn open_folder(path: &PathBuf) {
 
 fn open_url(url: &str) {
     if !url.starts_with("https://github.com/") {
+        return;
+    }
+    open_external_url(url);
+}
+
+fn open_external_url(url: &str) {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return;
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return;
     }
     #[cfg(windows)]

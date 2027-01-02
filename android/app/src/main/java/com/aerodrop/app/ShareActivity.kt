@@ -52,14 +52,13 @@ class ShareActivity : ComponentActivity() {
         TransferService.start(this)
 
         val uris = extractUris(intent)
-        if (uris.isEmpty()) {
-            toast(
-                if (intent.action == Intent.ACTION_SEND && intent.hasExtra(Intent.EXTRA_TEXT)) {
-                    "Text sharing is not supported — share files instead"
-                } else {
-                    "No files in share intent"
-                },
-            )
+        val sharedText = if (uris.isEmpty() && intent.action == Intent.ACTION_SEND) {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        if (uris.isEmpty() && sharedText == null) {
+            toast("Nothing to share")
             finish()
             return
         }
@@ -72,8 +71,12 @@ class ShareActivity : ComponentActivity() {
                 var sending by remember { mutableStateOf(false) }
                 var totalSize by remember { mutableStateOf(0uL) }
 
-                LaunchedEffect(uris) {
-                    totalSize = withContext(Dispatchers.IO) { computeTotalSize(uris) }
+                LaunchedEffect(uris, sharedText) {
+                    if (uris.isNotEmpty()) {
+                        totalSize = withContext(Dispatchers.IO) { computeTotalSize(uris) }
+                    } else if (sharedText != null) {
+                        totalSize = sharedText.toByteArray(Charsets.UTF_8).size.toULong()
+                    }
                 }
 
                 LaunchedEffect(sentToName) {
@@ -108,9 +111,14 @@ class ShareActivity : ComponentActivity() {
                                     fontWeight = FontWeight.SemiBold,
                                     color = pal.textPrimary,
                                 )
-                                val sizePart = if (totalSize > 0uL) " · ${fmtBytes(totalSize)}" else ""
+                                val subtitle = if (sharedText != null) {
+                                    "Text · ${fmtBytes(totalSize)} ready"
+                                } else {
+                                    val sizePart = if (totalSize > 0uL) " · ${fmtBytes(totalSize)}" else ""
+                                    "${uris.size} item(s)$sizePart ready"
+                                }
                                 Text(
-                                    "${uris.size} item(s)$sizePart ready",
+                                    subtitle,
                                     fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace,
                                     color = pal.textMuted,
@@ -145,14 +153,37 @@ class ShareActivity : ComponentActivity() {
                             }
                         }
 
+                        if (sharedText != null) {
+                            Surface(
+                                color = pal.subtle,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, pal.borderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    sharedText.take(200),
+                                    color = pal.textSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
+                        }
+
                         if (sentToName != null) {
                             Surface(
                                 color = pal.onlineSoft,
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
+                                val label = if (sharedText != null) {
+                                    "✓ Sending text to $sentToName"
+                                } else {
+                                    "✓ Sending ${uris.size} item(s) to $sentToName in background"
+                                }
                                 Text(
-                                    "✓ Sending ${uris.size} item(s) to $sentToName in background",
+                                    label,
                                     color = pal.online,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
@@ -179,11 +210,21 @@ class ShareActivity : ComponentActivity() {
                                         .fillMaxWidth()
                                         .clickable(enabled = !sending) {
                                             sending = true
-                                            controller.sendUrisAsync(dev.deviceId, uris) { ok ->
-                                                if (ok) {
-                                                    sentToName = dev.name
-                                                } else {
-                                                    finish()
+                                            if (sharedText != null) {
+                                                controller.sendTextAsync(dev.deviceId, sharedText) { ok ->
+                                                    if (ok) {
+                                                        sentToName = dev.name
+                                                    } else {
+                                                        finish()
+                                                    }
+                                                }
+                                            } else {
+                                                controller.sendUrisAsync(dev.deviceId, uris) { ok ->
+                                                    if (ok) {
+                                                        sentToName = dev.name
+                                                    } else {
+                                                        finish()
+                                                    }
                                                 }
                                             }
                                         },

@@ -15,6 +15,8 @@ pub struct TrustedDevice {
     pub manual_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
     pub auto_accept: bool,
+    pub receive_dir: Option<PathBuf>,
+    pub auto_copy_text: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,10 @@ struct StoredDevice {
     added_at_secs: u64,
     #[serde(default)]
     auto_accept: bool,
+    #[serde(default)]
+    receive_dir: Option<String>,
+    #[serde(default)]
+    auto_copy_text: bool,
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -69,6 +75,8 @@ impl TrustedDevice {
             manual_addr: None,
             added_at_secs: now_secs(),
             auto_accept: false,
+            receive_dir: None,
+            auto_copy_text: false,
         }
     }
     fn to_stored(&self) -> StoredDevice {
@@ -87,6 +95,11 @@ impl TrustedDevice {
             }),
             added_at_secs: self.added_at_secs,
             auto_accept: self.auto_accept,
+            receive_dir: self
+                .receive_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            auto_copy_text: self.auto_copy_text,
         }
     }
     fn from_stored(s: StoredDevice) -> Option<Self> {
@@ -105,6 +118,12 @@ impl TrustedDevice {
                 .and_then(|a| a.ip.parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, a.port))),
             added_at_secs: s.added_at_secs,
             auto_accept: s.auto_accept,
+            receive_dir: s
+                .receive_dir
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .map(PathBuf::from),
+            auto_copy_text: s.auto_copy_text,
         })
     }
 }
@@ -228,6 +247,35 @@ impl TrustStore {
         Ok(true)
     }
 
+    pub fn set_receive_dir(
+        &self,
+        device_id: &str,
+        receive_dir: Option<PathBuf>,
+    ) -> Result<bool> {
+        let normalized = receive_dir.filter(|p| !p.as_os_str().is_empty());
+        let mut guard = self.devices.lock().unwrap();
+        let Some(d) = guard.iter_mut().find(|d| d.device_id == device_id) else {
+            return Ok(false);
+        };
+        if d.receive_dir != normalized {
+            d.receive_dir = normalized;
+            self.save_locked(&guard)?;
+        }
+        Ok(true)
+    }
+
+    pub fn set_auto_copy_text(&self, device_id: &str, auto_copy_text: bool) -> Result<bool> {
+        let mut guard = self.devices.lock().unwrap();
+        let Some(d) = guard.iter_mut().find(|d| d.device_id == device_id) else {
+            return Ok(false);
+        };
+        if d.auto_copy_text != auto_copy_text {
+            d.auto_copy_text = auto_copy_text;
+            self.save_locked(&guard)?;
+        }
+        Ok(true)
+    }
+
     pub fn remove(&self, device_id: &str) -> Result<bool> {
         let mut guard = self.devices.lock().unwrap();
         let before = guard.len();
@@ -313,7 +361,41 @@ mod tests {
         let store = TrustStore::load_or_empty(td.path()).unwrap();
         let got = store.find_by_id("id1").unwrap();
         assert!(!got.auto_accept);
+        assert!(got.receive_dir.is_none());
+        assert!(!got.auto_copy_text);
         assert_eq!(got.added_at_secs, 42);
+    }
+
+    #[test]
+    fn receive_dir_and_auto_copy_text_roundtrip() {
+        let td = tempfile::tempdir().unwrap();
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        store
+            .upsert(TrustedDevice::new(
+                "dev1".into(),
+                "Laptop".into(),
+                [5u8; 32],
+                [6u8; 32],
+                None,
+            ))
+            .unwrap();
+        let custom = PathBuf::from("D:/PhonePhotos");
+        assert!(store.set_receive_dir("dev1", Some(custom.clone())).unwrap());
+        assert!(store.set_auto_copy_text("dev1", true).unwrap());
+        assert!(!store.set_receive_dir("missing", Some(custom.clone())).unwrap());
+        assert!(!store.set_auto_copy_text("missing", true).unwrap());
+
+        let reloaded = TrustStore::load_or_empty(td.path()).unwrap();
+        let d = reloaded.find_by_id("dev1").unwrap();
+        assert_eq!(d.receive_dir.as_deref(), Some(custom.as_path()));
+        assert!(d.auto_copy_text);
+
+        assert!(reloaded.set_receive_dir("dev1", None).unwrap());
+        assert!(reloaded.set_auto_copy_text("dev1", false).unwrap());
+        let reloaded2 = TrustStore::load_or_empty(td.path()).unwrap();
+        let d2 = reloaded2.find_by_id("dev1").unwrap();
+        assert!(d2.receive_dir.is_none());
+        assert!(!d2.auto_copy_text);
     }
 
     #[test]

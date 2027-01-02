@@ -13,6 +13,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -170,6 +172,12 @@ fun MainScreen(controller: AerodropController) {
     var showPairSheet by remember { mutableStateOf(false) }
     var showWebDropSheet by remember { mutableStateOf(false) }
     var webDropAllowUpload by remember { mutableStateOf(true) }
+    var webDropAllowPreview by remember { mutableStateOf(false) }
+    var webDropOneTime by remember { mutableStateOf(false) }
+    var webDropPinEnabled by remember { mutableStateOf(false) }
+    var webDropPinCode by remember { mutableStateOf("") }
+    var webDropIdleSecs by remember { mutableStateOf(900L) }
+    var webDropNoteDraft by remember { mutableStateOf("") }
     var manualUri by remember { mutableStateOf("") }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
@@ -224,7 +232,22 @@ fun MainScreen(controller: AerodropController) {
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            controller.startWebDropAsync(uris, webDropAllowUpload)
+            val pin = if (webDropPinEnabled) {
+                webDropPinCode.takeIf { it.length == 4 }
+                    ?: String.format(Locale.US, "%04d", java.security.SecureRandom().nextInt(10_000)).also {
+                        webDropPinCode = it
+                    }
+            } else {
+                null
+            }
+            controller.startWebDropAsync(
+                uris = uris,
+                allowUpload = webDropAllowUpload,
+                allowPreview = webDropAllowPreview,
+                oneTime = webDropOneTime,
+                pin = pin,
+                idleTimeoutSecs = webDropIdleSecs,
+            )
         }
     }
 
@@ -865,8 +888,8 @@ fun MainScreen(controller: AerodropController) {
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                     ) {
                                         Text(
-                                            "IP",
-                                            color = if (!dev.manualAddr.isNullOrBlank()) pal.cyan else pal.textSecondary,
+                                            "Options",
+                                            color = if (!dev.manualAddr.isNullOrBlank() || dev.autoCopyText) pal.cyan else pal.textSecondary,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
@@ -1144,6 +1167,7 @@ fun MainScreen(controller: AerodropController) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1160,33 +1184,93 @@ fun MainScreen(controller: AerodropController) {
                         fontSize = 13.sp,
                         color = pal.textSecondary,
                     )
+                    val timeoutLabel = when (webDropIdleSecs) {
+                        300L -> "5 min"
+                        900L -> "15 min"
+                        3600L -> "1 hour"
+                        else -> "No timeout"
+                    }
                     Surface(
                         color = pal.subtle,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, pal.borderSubtle),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                "Allow guest uploads & text",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = pal.textPrimary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = webDropAllowUpload,
-                                onCheckedChange = { webDropAllowUpload = it },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = pal.accent,
-                                    uncheckedTrackColor = pal.track,
-                                ),
-                            )
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Allow guest uploads & text", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = pal.textPrimary, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = webDropAllowUpload,
+                                    onCheckedChange = { webDropAllowUpload = it },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = pal.accent, uncheckedTrackColor = pal.track),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Media preview & streaming", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = pal.textPrimary, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = webDropAllowPreview,
+                                    onCheckedChange = { webDropAllowPreview = it },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = pal.accent, uncheckedTrackColor = pal.track),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("One-time burn after download", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = pal.textPrimary, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = webDropOneTime,
+                                    onCheckedChange = { webDropOneTime = it },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = pal.accent, uncheckedTrackColor = pal.track),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Require 4-digit PIN", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = pal.textPrimary, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = webDropPinEnabled,
+                                    onCheckedChange = {
+                                        webDropPinEnabled = it
+                                        if (it && webDropPinCode.length != 4) {
+                                            webDropPinCode = String.format(Locale.US, "%04d", java.security.SecureRandom().nextInt(10_000))
+                                        }
+                                    },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = pal.accent, uncheckedTrackColor = pal.track),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        webDropIdleSecs = when (webDropIdleSecs) {
+                                            300L -> 900L
+                                            900L -> 3600L
+                                            3600L -> 0L
+                                            else -> 300L
+                                        }
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Idle timeout", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = pal.textPrimary)
+                                Surface(color = pal.accentSoft, shape = CircleShape) {
+                                    Text(timeoutLabel, color = pal.cyan, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                                }
+                            }
                         }
                     }
                     Button(
@@ -1198,7 +1282,24 @@ fun MainScreen(controller: AerodropController) {
                         Text("Pick files & start")
                     }
                     OutlinedButton(
-                        onClick = { controller.startWebDropAsync(emptyList(), webDropAllowUpload) },
+                        onClick = {
+                            val pin = if (webDropPinEnabled) {
+                                webDropPinCode.takeIf { it.length == 4 }
+                                    ?: String.format(Locale.US, "%04d", java.security.SecureRandom().nextInt(10_000)).also {
+                                        webDropPinCode = it
+                                    }
+                            } else {
+                                null
+                            }
+                            controller.startWebDropAsync(
+                                uris = emptyList(),
+                                allowUpload = webDropAllowUpload,
+                                allowPreview = webDropAllowPreview,
+                                oneTime = webDropOneTime,
+                                pin = pin,
+                                idleTimeoutSecs = webDropIdleSecs,
+                            )
+                        },
                         shape = CircleShape,
                         border = BorderStroke(1.dp, pal.borderSubtle),
                         modifier = Modifier.fillMaxWidth(),
@@ -1255,15 +1356,65 @@ fun MainScreen(controller: AerodropController) {
                                 fontFamily = FontFamily.Monospace,
                                 color = pal.textPrimary,
                             )
+                            if (!wd.pin.isNullOrBlank()) {
+                                Surface(
+                                    color = pal.accentSoft,
+                                    shape = CircleShape,
+                                ) {
+                                    Text(
+                                        "Session PIN: ${wd.pin}",
+                                        color = pal.cyan,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                            val timeoutTxt = when (wd.idleTimeoutSecs.toLong()) {
+                                0L -> "No timeout"
+                                300L -> "5 min idle timeout"
+                                3600L -> "1 hour idle timeout"
+                                else -> "15 min idle timeout"
+                            }
                             Text(
                                 if (wd.filesCount > 0u) {
-                                    "${wd.filesCount} file(s) · ${fmtBytes(wd.totalBytes)} · 15 min idle timeout"
+                                    "${wd.filesCount} file(s) · ${fmtBytes(wd.totalBytes)} · ${if (wd.oneTime) "One-time link" else timeoutTxt}"
                                 } else {
-                                    "Receive-only · 15 min idle timeout"
+                                    "Receive-only · $timeoutTxt"
                                 },
                                 fontSize = 11.sp,
                                 color = pal.textMuted,
                             )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = webDropNoteDraft,
+                            onValueChange = { webDropNoteDraft = it },
+                            placeholder = { Text("Push note or link to guests…", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                val note = webDropNoteDraft
+                                if (note.isNotBlank()) {
+                                    controller.webDropPushTextAsync(note) { ok ->
+                                        if (ok) webDropNoteDraft = ""
+                                    }
+                                }
+                            },
+                            enabled = webDropNoteDraft.isNotBlank(),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text("Push", fontSize = 12.sp)
                         }
                     }
                     Row(
@@ -1501,6 +1652,48 @@ fun MainScreen(controller: AerodropController) {
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { controller.toggleDnd() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                "Do Not Disturb",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                "Mute incoming file and text offers without stopping service.",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                        Surface(
+                            color = if (state.dnd) pal.onlineSoft else pal.track,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                if (state.dnd) "On" else "Off",
+                                color = if (state.dnd) pal.online else pal.textMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             )
                         }
@@ -2107,8 +2300,10 @@ fun MainScreen(controller: AerodropController) {
         )
     }
 
-    // Manual IP:port / VPN Address Dialog
+    // Device Options Dialog (Manual IP + Auto-copy received text)
     manualIpTarget?.let { (devId, devName, _) ->
+        val trustedDev = state.trusted.firstOrNull { it.deviceId == devId }
+        val autoCopyOn = trustedDev?.autoCopyText == true
         AlertDialog(
             onDismissRequest = {
                 manualIpTarget = null
@@ -2117,9 +2312,9 @@ fun MainScreen(controller: AerodropController) {
             containerColor = pal.elevated,
             titleContentColor = pal.textPrimary,
             textContentColor = pal.textSecondary,
-            title = { Text("Manual address for $devName") },
+            title = { Text("Options for $devName") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         "Tailscale, WireGuard, or cross-subnet IP (port defaults to 47820).",
                         fontSize = 12.sp,
@@ -2138,6 +2333,41 @@ fun MainScreen(controller: AerodropController) {
                     )
                     manualIpError?.let { err ->
                         Text(err, color = pal.danger, fontSize = 12.sp)
+                    }
+                    Surface(
+                        color = pal.subtle,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    "Auto-copy received text",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = pal.textPrimary,
+                                )
+                                Text(
+                                    "Skips private keys and sensitive secrets.",
+                                    fontSize = 11.sp,
+                                    color = pal.textMuted,
+                                )
+                            }
+                            Switch(
+                                checked = autoCopyOn,
+                                onCheckedChange = { controller.setPeerAutoCopyText(devId, it) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = pal.accent,
+                                    uncheckedTrackColor = pal.track,
+                                ),
+                            )
+                        }
                     }
                 }
             },
@@ -2541,6 +2771,51 @@ fun MainScreen(controller: AerodropController) {
                                 color = pal.textMuted,
                             )
                         }
+                    }
+                }
+
+                val freeBytes = remember(offer.transferId) {
+                    runCatching {
+                        StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+                    }.getOrNull()
+                }
+                val hasExec = remember(offer.transferId) {
+                    offer.entries.any { !it.isDir && isExecutableOrScript(it.relPath) }
+                }
+                if (freeBytes != null) {
+                    val lowSpace = offer.totalBytes > freeBytes.coerceAtLeast(0L).toULong()
+                    Surface(
+                        color = pal.subtle,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (lowSpace) pal.danger else pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (lowSpace) {
+                                "Low storage: ${fmtBytes(freeBytes.coerceAtLeast(0L).toULong())} free (${fmtBytes(offer.totalBytes)} incoming)"
+                            } else {
+                                "Storage available: ${fmtBytes(freeBytes.coerceAtLeast(0L).toULong())} free"
+                            },
+                            fontSize = 11.sp,
+                            color = if (lowSpace) pal.danger else pal.textMuted,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+                if (hasExec) {
+                    Surface(
+                        color = pal.subtle,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, pal.warning),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "Contains executable, script, or APK file(s). Only accept from trusted senders.",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = pal.warning,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
                     }
                 }
 

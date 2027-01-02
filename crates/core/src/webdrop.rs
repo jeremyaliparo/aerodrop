@@ -1,25 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026-2027 Jeremy Aliparo
+
 use crate::io::{BlockSource, FileSource};
 use crate::paths::sanitize_rel_path;
 use crate::protocol::MAX_TEXT_DROP_BYTES;
 use crate::target::{DirTarget, ReceiveTarget};
 use anyhow::{bail, Context, Result};
 use ring::rand::SecureRandom as _;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{broadcast, Semaphore};
 use tokio::task::AbortHandle;
 
 /// Default idle timeout before an active Guest Web Drop session expires.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_SSE_CONNS: usize = 8;
 const MAX_SHARED_FILES: usize = 500;
+const MAX_SCRATCHPAD_ITEMS: usize = 20;
+const MAX_PIN_FAILURES: u32 = 25;
 const IO_CHUNK: usize = 64 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -49,6 +56,34 @@ fn random_token_hex() -> String {
         .fill(&mut buf)
         .expect("CSPRNG failure");
     hex::encode(buf)
+}
+
+/// Generate a random 4-digit numeric PIN (`"0000".."9999"`) using a CSPRNG.
+pub fn generate_random_pin() -> String {
+    let mut buf = [0u8; 4];
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .expect("CSPRNG failure");
+    let n = u32::from_be_bytes(buf) % 10_000;
+    format!("{n:04}")
+}
+
+/// Validate a 4-digit ASCII PIN string.
+pub fn validate_pin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("PIN must be exactly 4 digits");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn compute_pin_cookie(token: &str, pin: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"aerodrop-webdrop-pin-v1:");
+    h.update(token.as_bytes());
+    h.update(b":");
+    h.update(pin.as_bytes());
+    hex::encode(h.finalize().as_bytes())
 }
 
 fn format_url(ip: IpAddr, port: u16, token: &str) -> String {
@@ -113,11 +148,8 @@ fn percent_encode_rfc5987(input: &str) -> String {
     out
 }
 
-fn content_disposition_attachment(name: &str) -> String {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("download");
+fn content_disposition_for(kind: &str, name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("download");
     let mut ascii = String::with_capacity(base.len());
     for ch in base.chars() {
         if ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | ';') {
@@ -134,7 +166,27 @@ fn content_disposition_attachment(name: &str) -> String {
         ascii.trim()
     };
     let encoded = percent_encode_rfc5987(base);
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+fn safe_preview_mime(name: &str) -> Option<&'static str> {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let (_, ext) = leaf.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "ogg" => Some("audio/ogg"),
+        "wav" => Some("audio/wav"),
+        "flac" => Some("audio/flac"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
 }
 
 fn sanitize_upload_name(raw: &str) -> String {
@@ -152,6 +204,44 @@ fn sanitize_upload_name(raw: &str) -> String {
     "guest-upload.bin".to_string()
 }
 
+fn sanitize_zip_entry_name(raw: &str, used: &mut HashSet<String>) -> String {
+    let cleaned = raw.replace('\\', "/");
+    let base = sanitize_rel_path(&cleaned).unwrap_or_else(|_| "file.bin".to_string());
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let (prefix, leaf) = match base.rsplit_once('/') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, base.as_str()),
+    };
+    let (stem, ext) = match leaf.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (leaf, String::new()),
+    };
+    for i in 1u64.. {
+        let candidate = match prefix {
+            Some(p) => format!("{p}/{stem} ({i}){ext}"),
+            None => format!("{stem} ({i}){ext}"),
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
 fn fmt_bytes_human(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -165,6 +255,45 @@ fn fmt_bytes_human(n: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[i])
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ByteRange {
+    Range(u64, u64), // inclusive start, inclusive end
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header: &str, total_size: u64) -> Option<ByteRange> {
+    let spec = header.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if total_size == 0 {
+        return Some(ByteRange::Unsatisfiable);
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(ByteRange::Unsatisfiable);
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some(ByteRange::Range(start, total_size - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_size {
+        return Some(ByteRange::Unsatisfiable);
+    }
+    if end_s.is_empty() {
+        return Some(ByteRange::Range(start, total_size - 1));
+    }
+    let end: u64 = end_s.parse().ok()?;
+    if end < start {
+        return Some(ByteRange::Unsatisfiable);
+    }
+    Some(ByteRange::Range(start, end.min(total_size - 1)))
 }
 
 #[derive(Clone)]
@@ -181,6 +310,28 @@ pub struct WebDropFile {
     pub source: WebDropSource,
 }
 
+/// Configurable options for a Guest Web Drop v2 session.
+#[derive(Debug, Clone)]
+pub struct WebDropOptions {
+    pub allow_upload: bool,
+    pub allow_preview: bool,
+    pub one_time: bool,
+    pub pin: Option<String>,
+    pub idle_timeout: Option<Duration>,
+}
+
+impl Default for WebDropOptions {
+    fn default() -> Self {
+        Self {
+            allow_upload: true,
+            allow_preview: false,
+            one_time: false,
+            pin: None,
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebDropInfo {
     pub url: String,
@@ -189,6 +340,10 @@ pub struct WebDropInfo {
     pub files_count: usize,
     pub total_bytes: u64,
     pub allow_upload: bool,
+    pub allow_preview: bool,
+    pub one_time: bool,
+    pub pin: Option<String>,
+    pub idle_timeout_secs: u64,
     pub expires_at_secs: u64,
 }
 
@@ -208,8 +363,16 @@ pub enum WebDropEvent {
         text: String,
         peer_ip: String,
     },
+    Burned,
     Expired,
     Stopped,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScratchpadItem {
+    pub id: u64,
+    pub from: String,
+    pub text: String,
 }
 
 pub struct WebDropConfig {
@@ -219,9 +382,12 @@ pub struct WebDropConfig {
     pub device_name: String,
     pub files: Vec<WebDropFile>,
     pub allow_upload: bool,
+    pub allow_preview: bool,
+    pub one_time: bool,
+    pub pin: Option<String>,
     pub downloads_dir: PathBuf,
     pub receive_target: Option<Arc<dyn ReceiveTarget>>,
-    pub idle_timeout: Duration,
+    pub idle_timeout: Option<Duration>,
 }
 
 /// Flatten files and directories into `WebDropFile` entries (skipping symlinks,
@@ -299,16 +465,33 @@ fn collect_dir_recursive(dir: &Path, prefix: &str, out: &mut Vec<WebDropFile>) {
     }
 }
 
+struct ServerHandles {
+    accept: Option<AbortHandle>,
+    watch: Option<AbortHandle>,
+}
+
 struct ServerState {
     token: String,
     device_name: String,
     files: Vec<WebDropFile>,
     allow_upload: bool,
+    allow_preview: bool,
+    one_time: bool,
+    pin: Option<String>,
+    pin_cookie: Option<String>,
+    failed_pin_attempts: AtomicU32,
     downloads_dir: PathBuf,
     receive_target: Option<Arc<dyn ReceiveTarget>>,
     started: Instant,
     last_activity_ms: AtomicU64,
     next_upload_id: AtomicU64,
+    next_note_id: AtomicU64,
+    scratchpad: Mutex<Vec<ScratchpadItem>>,
+    sse_tx: broadcast::Sender<ScratchpadItem>,
+    sse_sem: Arc<Semaphore>,
+    burned: AtomicBool,
+    stopped: Arc<AtomicBool>,
+    handles: Mutex<ServerHandles>,
     on_event: Arc<dyn Fn(WebDropEvent) + Send + Sync>,
 }
 
@@ -317,15 +500,65 @@ impl ServerState {
         self.last_activity_ms
             .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
+
+    fn append_note(&self, from: String, text: String) -> ScratchpadItem {
+        let id = self.next_note_id.fetch_add(1, Ordering::Relaxed);
+        let item = ScratchpadItem { id, from, text };
+        {
+            let mut list = self.scratchpad.lock().unwrap();
+            list.push(item.clone());
+            if list.len() > MAX_SCRATCHPAD_ITEMS {
+                let overflow = list.len() - MAX_SCRATCHPAD_ITEMS;
+                list.drain(0..overflow);
+            }
+        }
+        let _ = self.sse_tx.send(item.clone());
+        item
+    }
+
+    fn burn_now(&self) {
+        if !self.burned.swap(true, Ordering::AcqRel) {
+            if !self.stopped.swap(true, Ordering::AcqRel) {
+                let mut h = self.handles.lock().unwrap();
+                if let Some(a) = h.accept.take() {
+                    a.abort();
+                }
+                if let Some(w) = h.watch.take() {
+                    w.abort();
+                }
+                drop(h);
+                (self.on_event)(WebDropEvent::Burned);
+            }
+        }
+    }
+
+    fn is_pin_authorized(&self, req: &ParsedRequest) -> bool {
+        let (Some(pin), Some(expected_cookie)) = (&self.pin, &self.pin_cookie) else {
+            return true;
+        };
+        if let Some(hdr_pin) = req.headers.get("x-aerodrop-pin") {
+            if ct_eq_bytes(hdr_pin.trim().as_bytes(), pin.as_bytes()) {
+                return true;
+            }
+        }
+        if let Some(cookie_hdr) = req.headers.get("cookie") {
+            for part in cookie_hdr.split(';') {
+                let trimmed = part.trim();
+                if let Some(val) = trimmed.strip_prefix("aerodrop_pin=") {
+                    if ct_eq_bytes(val.trim().as_bytes(), expected_cookie.as_bytes()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Temporary, token-protected HTTP/1.1 LAN file sharing server.
 pub struct WebDropServer {
     info: WebDropInfo,
-    stopped: Arc<AtomicBool>,
-    accept_handle: AbortHandle,
-    watch_handle: AbortHandle,
-    on_event: Arc<dyn Fn(WebDropEvent) + Send + Sync>,
+    state: Arc<ServerState>,
 }
 
 impl WebDropServer {
@@ -334,6 +567,10 @@ impl WebDropServer {
         config: WebDropConfig,
         on_event: Arc<dyn Fn(WebDropEvent) + Send + Sync>,
     ) -> Result<Self> {
+        let pin = match config.pin {
+            Some(ref raw) if !raw.trim().is_empty() => Some(validate_pin(raw)?),
+            _ => None,
+        };
         let std_listener = std::net::TcpListener::bind((config.bind, config.port))
             .context("bind web drop listener")?;
         std_listener
@@ -344,9 +581,14 @@ impl WebDropServer {
         let listener = TcpListener::from_std(std_listener).context("adopt web drop listener")?;
 
         let token = random_token_hex();
+        let pin_cookie = pin.as_deref().map(|p| compute_pin_cookie(&token, p));
         let url = format_url(config.advertise_ip, local_addr.port(), &token);
         let total_bytes: u64 = config.files.iter().map(|f| f.size).sum();
-        let expires_at_secs = now_unix_secs().saturating_add(config.idle_timeout.as_secs());
+        let idle_timeout_secs = config.idle_timeout.map(|d| d.as_secs()).unwrap_or(0);
+        let expires_at_secs = config
+            .idle_timeout
+            .map(|d| now_unix_secs().saturating_add(d.as_secs()))
+            .unwrap_or(0);
 
         let info = WebDropInfo {
             url,
@@ -355,25 +597,44 @@ impl WebDropServer {
             files_count: config.files.len(),
             total_bytes,
             allow_upload: config.allow_upload,
+            allow_preview: config.allow_preview,
+            one_time: config.one_time,
+            pin: pin.clone(),
+            idle_timeout_secs,
             expires_at_secs,
         };
 
+        let (sse_tx, _) = broadcast::channel(32);
+        let stopped = Arc::new(AtomicBool::new(false));
         let state = Arc::new(ServerState {
             token,
             device_name: config.device_name,
             files: config.files,
             allow_upload: config.allow_upload,
+            allow_preview: config.allow_preview,
+            one_time: config.one_time,
+            pin,
+            pin_cookie,
+            failed_pin_attempts: AtomicU32::new(0),
             downloads_dir: config.downloads_dir,
             receive_target: config.receive_target,
             started: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             next_upload_id: AtomicU64::new(1),
+            next_note_id: AtomicU64::new(1),
+            scratchpad: Mutex::new(Vec::new()),
+            sse_tx,
+            sse_sem: Arc::new(Semaphore::new(MAX_SSE_CONNS)),
+            burned: AtomicBool::new(false),
+            stopped: stopped.clone(),
+            handles: Mutex::new(ServerHandles {
+                accept: None,
+                watch: None,
+            }),
             on_event: on_event.clone(),
         });
 
-        let stopped = Arc::new(AtomicBool::new(false));
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
-
         let accept_state = state.clone();
         let accept_stopped = stopped.clone();
         let accept_task = rt.spawn(async move {
@@ -401,60 +662,91 @@ impl WebDropServer {
         });
         let accept_handle = accept_task.abort_handle();
 
-        let idle_timeout = config.idle_timeout;
-        let check_interval = idle_timeout
-            .checked_div(4)
-            .unwrap_or(Duration::from_secs(1))
-            .clamp(Duration::from_millis(25), Duration::from_secs(5));
-        let watch_state = state;
-        let watch_stopped = stopped.clone();
-        let watch_accept = accept_handle.clone();
-        let watch_event = on_event.clone();
-        let watch_task = rt.spawn(async move {
-            loop {
-                tokio::time::sleep(check_interval).await;
-                if watch_stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                let elapsed = watch_state.started.elapsed().as_millis() as u64;
-                let last = watch_state.last_activity_ms.load(Ordering::Relaxed);
-                if elapsed.saturating_sub(last) >= idle_timeout.as_millis() as u64 {
-                    if !watch_stopped.swap(true, Ordering::AcqRel) {
-                        watch_accept.abort();
-                        watch_event(WebDropEvent::Expired);
+        let watch_handle = config.idle_timeout.map(|idle_timeout| {
+            let check_interval = idle_timeout
+                .checked_div(4)
+                .unwrap_or(Duration::from_secs(1))
+                .clamp(Duration::from_millis(25), Duration::from_secs(5));
+            let watch_state = state.clone();
+            let watch_stopped = stopped.clone();
+            let watch_accept = accept_handle.clone();
+            let watch_event = on_event.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(check_interval).await;
+                    if watch_stopped.load(Ordering::Acquire) {
+                        return;
                     }
-                    return;
+                    let elapsed = watch_state.started.elapsed().as_millis() as u64;
+                    let last = watch_state.last_activity_ms.load(Ordering::Relaxed);
+                    if elapsed.saturating_sub(last) >= idle_timeout.as_millis() as u64 {
+                        if !watch_stopped.swap(true, Ordering::AcqRel) {
+                            watch_accept.abort();
+                            watch_event(WebDropEvent::Expired);
+                        }
+                        return;
+                    }
                 }
-            }
+            })
+            .abort_handle()
         });
 
-        Ok(Self {
-            info,
-            stopped,
-            accept_handle,
-            watch_handle: watch_task.abort_handle(),
-            on_event,
-        })
+        {
+            let mut h = state.handles.lock().unwrap();
+            h.accept = Some(accept_handle);
+            h.watch = watch_handle;
+        }
+
+        Ok(Self { info, state })
     }
 
     pub fn info(&self) -> WebDropInfo {
         self.info.clone()
     }
 
+    /// Push a note or link from the host to all connected guest browsers via SSE.
+    pub fn push_text(&self, text: String) -> Result<()> {
+        if self.state.stopped.load(Ordering::Acquire) {
+            bail!("Web Drop session has ended");
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("text is empty");
+        }
+        if text.len() > MAX_TEXT_DROP_BYTES {
+            bail!("text exceeds maximum size of {MAX_TEXT_DROP_BYTES} bytes");
+        }
+        self.state.touch();
+        self.state
+            .append_note(self.state.device_name.clone(), text);
+        Ok(())
+    }
+
     pub fn stop(&self) {
-        if !self.stopped.swap(true, Ordering::AcqRel) {
-            self.accept_handle.abort();
-            self.watch_handle.abort();
-            (self.on_event)(WebDropEvent::Stopped);
+        if !self.state.stopped.swap(true, Ordering::AcqRel) {
+            let mut h = self.state.handles.lock().unwrap();
+            if let Some(a) = h.accept.take() {
+                a.abort();
+            }
+            if let Some(w) = h.watch.take() {
+                w.abort();
+            }
+            drop(h);
+            (self.state.on_event)(WebDropEvent::Stopped);
         }
     }
 }
 
 impl Drop for WebDropServer {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        self.accept_handle.abort();
-        self.watch_handle.abort();
+        self.state.stopped.store(true, Ordering::Release);
+        let mut h = self.state.handles.lock().unwrap();
+        if let Some(a) = h.accept.take() {
+            a.abort();
+        }
+        if let Some(w) = h.watch.take() {
+            w.abort();
+        }
     }
 }
 
@@ -580,14 +872,28 @@ async fn handle_http_conn(
 
     // Every route must start with /s/<token> verified in constant time.
     let Some(rest) = req.path.strip_prefix("/s/") else {
-        return send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await;
+        return send_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Not Found",
+        )
+        .await;
     };
     let (candidate_token, subpath) = match rest.split_once('/') {
         Some((tok, sub)) => (tok, Some(sub)),
         None => (rest, None),
     };
     if !ct_eq_bytes(candidate_token.as_bytes(), state.token.as_bytes()) {
-        return send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await;
+        return send_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Not Found",
+        )
+        .await;
     }
 
     state.touch();
@@ -604,13 +910,52 @@ async fn handle_http_conn(
             )
             .await;
         }
-        return send_response(&mut stream, "405 Method Not Allowed", "text/plain; charset=utf-8", &[], b"Method Not Allowed").await;
+        return send_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Method Not Allowed",
+        )
+        .await;
     };
+
+    if req.method == "POST" && subpath == "auth" {
+        return handle_pin_auth(&mut stream, &req, &state).await;
+    }
+
+    if !state.is_pin_authorized(&req) {
+        if req.method == "GET" && subpath.is_empty() {
+            let html = render_pin_page(&state);
+            let csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'".to_string();
+            return send_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Content-Security-Policy", csp)],
+                html.as_bytes(),
+            )
+            .await;
+        }
+        return send_response(
+            &mut stream,
+            "401 Unauthorized",
+            "text/plain; charset=utf-8",
+            &[],
+            b"PIN required",
+        )
+        .await;
+    }
 
     match (req.method.as_str(), subpath) {
         ("GET", "") => {
             let html = render_page(&state);
-            let csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'".to_string();
+            let csp = if state.allow_preview {
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; media-src 'self'"
+            } else {
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
+            }
+            .to_string();
             send_response(
                 &mut stream,
                 "200 OK",
@@ -620,65 +965,333 @@ async fn handle_http_conn(
             )
             .await
         }
+        ("GET", "events") => handle_sse_events(stream, state).await,
+        ("GET", "archive.zip") => serve_zip_archive(&mut stream, &state, peer_ip).await,
         ("GET", s) if s.starts_with("file/") => {
             let id_str = &s["file/".len()..];
             let Ok(file_id) = id_str.parse::<usize>() else {
-                return send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await;
+                return send_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"Not Found",
+                )
+                .await;
             };
             let Some(file) = state.files.iter().find(|f| f.id == file_id).cloned() else {
-                return send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await;
+                return send_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"Not Found",
+                )
+                .await;
             };
-            serve_file_download(&mut stream, &state, &file, peer_ip).await
+            serve_file_stream(
+                &mut stream,
+                &req,
+                &state,
+                &file,
+                "application/octet-stream",
+                "attachment",
+                true,
+                peer_ip,
+            )
+            .await
         }
-        ("POST", "upload") => {
-            handle_upload(&mut stream, &req, &state, peer_ip).await
+        ("GET", s) if s.starts_with("preview/") => {
+            if !state.allow_preview {
+                return send_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"Inline preview disabled",
+                )
+                .await;
+            }
+            let id_str = &s["preview/".len()..];
+            let Ok(file_id) = id_str.parse::<usize>() else {
+                return send_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"Not Found",
+                )
+                .await;
+            };
+            let Some(file) = state.files.iter().find(|f| f.id == file_id).cloned() else {
+                return send_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"Not Found",
+                )
+                .await;
+            };
+            let Some(mime) = safe_preview_mime(&file.name) else {
+                return send_response(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"File type does not support inline preview",
+                )
+                .await;
+            };
+            serve_file_stream(&mut stream, &req, &state, &file, mime, "inline", false, peer_ip)
+                .await
         }
-        ("POST", "text") => {
-            handle_text_upload(&mut stream, &req, &state, peer_ip).await
-        }
+        ("POST", "upload") => handle_upload(&mut stream, &req, &state, peer_ip).await,
+        ("POST", "text") => handle_text_upload(&mut stream, &req, &state, peer_ip).await,
         ("GET" | "POST", _) => {
-            send_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await
+            send_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                &[],
+                b"Not Found",
+            )
+            .await
         }
         _ => {
-            send_response(&mut stream, "405 Method Not Allowed", "text/plain; charset=utf-8", &[], b"Method Not Allowed").await
+            send_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                &[],
+                b"Method Not Allowed",
+            )
+            .await
         }
     }
 }
 
-async fn serve_file_download(
+async fn handle_pin_auth(
     stream: &mut TcpStream,
+    req: &ParsedRequest,
     state: &Arc<ServerState>,
-    file: &WebDropFile,
-    peer_ip: String,
 ) -> Result<()> {
-    let source: Arc<dyn BlockSource> = match &file.source {
+    let (Some(expected_pin), Some(cookie_val)) = (&state.pin, &state.pin_cookie) else {
+        return send_response(stream, "200 OK", "application/json", &[], br#"{"ok":true}"#).await;
+    };
+    if state.failed_pin_attempts.load(Ordering::Relaxed) >= MAX_PIN_FAILURES {
+        return send_response(
+            stream,
+            "429 Too Many Requests",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Too many invalid PIN attempts",
+        )
+        .await;
+    }
+    let content_len = req
+        .headers
+        .get("content-length")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(64);
+    let mut body = Vec::with_capacity(content_len);
+    let take = req.body_prefix.len().min(content_len);
+    body.extend_from_slice(&req.body_prefix[..take]);
+    while body.len() < content_len {
+        let mut buf = [0u8; 64];
+        let want = content_len - body.len();
+        let n = tokio::time::timeout(BODY_IO_TIMEOUT, stream.read(&mut buf[..want]))
+            .await
+            .map_err(|_| anyhow::anyhow!("auth body read timed out"))??;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    let submitted = String::from_utf8_lossy(&body).trim().to_string();
+    if ct_eq_bytes(submitted.as_bytes(), expected_pin.as_bytes()) {
+        let cookie = format!(
+            "aerodrop_pin={cookie_val}; Path=/s/{}/; HttpOnly; SameSite=Strict",
+            state.token
+        );
+        return send_response(
+            stream,
+            "200 OK",
+            "application/json",
+            &[("Set-Cookie", cookie)],
+            br#"{"ok":true}"#,
+        )
+        .await;
+    }
+    state.failed_pin_attempts.fetch_add(1, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    send_response(
+        stream,
+        "401 Unauthorized",
+        "application/json",
+        &[],
+        br#"{"ok":false,"error":"Incorrect PIN"}"#,
+    )
+    .await
+}
+
+async fn handle_sse_events(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+    let Ok(_sse_permit) = state.sse_sem.clone().try_acquire_owned() else {
+        return send_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Too many live note listeners",
+        )
+        .await;
+    };
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream; charset=utf-8\r\n\
+                Cache-Control: no-store\r\n\
+                Connection: keep-alive\r\n\
+                X-Accel-Buffering: no\r\n\
+                X-Content-Type-Options: nosniff\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut rx = state.sse_tx.subscribe();
+    let initial = state.scratchpad.lock().unwrap().clone();
+    let mut max_sent = 0u64;
+    for note in initial {
+        max_sent = max_sent.max(note.id);
+        let payload = serde_json::to_string(&note).unwrap_or_else(|_| "{}".into());
+        let frame = format!("data: {payload}\n\n");
+        if stream.write_all(frame.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+    }
+    if stream.flush().await.is_err() {
+        return Ok(());
+    }
+
+    let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+    keepalive.tick().await;
+    let mut stop_poll = tokio::time::interval(Duration::from_millis(250));
+    stop_poll.tick().await;
+
+    loop {
+        if state.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            _ = stop_poll.tick() => {
+                if state.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            _ = keepalive.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() {
+                    break;
+                }
+                if stream.flush().await.is_err() {
+                    break;
+                }
+            }
+            msg = rx.recv() => {
+                match msg {
+                    Ok(note) => {
+                        if note.id <= max_sent {
+                            continue;
+                        }
+                        max_sent = note.id;
+                        let payload = serde_json::to_string(&note).unwrap_or_else(|_| "{}".into());
+                        let frame = format!("data: {payload}\n\n");
+                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn open_web_drop_source(file: &WebDropFile) -> Result<Arc<dyn BlockSource>> {
+    match &file.source {
         WebDropSource::Path(p) => {
             let p = p.clone();
             let src = tokio::task::spawn_blocking(move || FileSource::open(&p))
                 .await?
                 .context("open shared file")?;
-            Arc::new(src)
+            Ok(Arc::new(src))
         }
-        WebDropSource::Stream(s) => s.clone(),
+        WebDropSource::Stream(s) => Ok(s.clone()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_file_stream(
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+    state: &Arc<ServerState>,
+    file: &WebDropFile,
+    content_type: &str,
+    disposition_kind: &str,
+    count_for_burn: bool,
+    peer_ip: String,
+) -> Result<()> {
+    let source = open_web_drop_source(file).await?;
+    let total_size = source.len();
+    let disposition = content_disposition_for(disposition_kind, &file.name);
+
+    let (status, start, end, is_partial) = match req.headers.get("range") {
+        Some(raw) => match parse_byte_range(raw, total_size) {
+            Some(ByteRange::Range(s, e)) => ("206 Partial Content", s, e, true),
+            Some(ByteRange::Unsatisfiable) => {
+                return send_response(
+                    stream,
+                    "416 Range Not Satisfiable",
+                    "text/plain; charset=utf-8",
+                    &[("Content-Range", format!("bytes */{total_size}"))],
+                    b"Range Not Satisfiable",
+                )
+                .await;
+            }
+            None => ("200 OK", 0, total_size.saturating_sub(1), false),
+        },
+        None => ("200 OK", 0, total_size.saturating_sub(1), false),
     };
-    let size = source.len();
-    let disposition = content_disposition_attachment(&file.name);
-    let head = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: application/octet-stream\r\n\
-         Content-Length: {size}\r\n\
+
+    let content_len = if total_size == 0 {
+        0
+    } else {
+        end - start + 1
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {content_len}\r\n\
+         Accept-Ranges: bytes\r\n\
          Content-Disposition: {disposition}\r\n\
          Connection: close\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
-         Cache-Control: no-store\r\n\r\n"
+         Cache-Control: no-store\r\n"
     );
+    if is_partial {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total_size}\r\n"));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
 
-    let mut offset = 0u64;
-    while offset < size {
-        let want = (size - offset).min(IO_CHUNK as u64) as usize;
+    let mut sent = 0u64;
+    let mut offset = start;
+    while sent < content_len {
+        let want = (content_len - sent).min(IO_CHUNK as u64) as usize;
         let src = source.clone();
         let off = offset;
         let chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
@@ -702,14 +1315,205 @@ async fn serve_file_download(
             .await
             .map_err(|_| anyhow::anyhow!("download write timed out"))??;
         offset += chunk.len() as u64;
+        sent += chunk.len() as u64;
         state.touch();
     }
     stream.flush().await?;
+
+    if count_for_burn {
+        (state.on_event)(WebDropEvent::Downloaded {
+            file_name: file.name.clone(),
+            bytes: sent,
+            peer_ip,
+        });
+        let reached_end = total_size == 0 || offset == total_size;
+        if state.one_time && (!is_partial || reached_end) {
+            state.burn_now();
+        }
+    }
+    Ok(())
+}
+
+async fn serve_zip_archive(
+    stream: &mut TcpStream,
+    state: &Arc<ServerState>,
+    peer_ip: String,
+) -> Result<()> {
+    if state.files.is_empty() {
+        return send_response(
+            stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            b"No files shared",
+        )
+        .await;
+    }
+
+    // Build deterministic entry plan and exact Content-Length for zero-RAM STORE ZIP streaming.
+    let mut used = HashSet::new();
+    let mut entries: Vec<(WebDropFile, String, u64)> = Vec::with_capacity(state.files.len());
+    let mut total_bytes: u64 = 0;
+    let mut content_len: u64 = 0;
+    let mut central_dir_len: u64 = 0;
+    let mut local_offset: u64 = 0;
+
+    for f in &state.files {
+        let name = sanitize_zip_entry_name(&f.name, &mut used);
+        let nlen = name.len() as u64;
+        if f.size >= u32::MAX as u64 {
+            return send_response(
+                stream,
+                "413 Payload Too Large",
+                "text/plain; charset=utf-8",
+                &[],
+                b"Archive contains a file over 4 GiB; download files individually",
+            )
+            .await;
+        }
+        let rec_len = 30 + nlen + f.size + 16; // local header + name + payload + data descriptor
+        let cd_len = 46 + nlen;
+        entries.push((f.clone(), name, local_offset));
+        local_offset = local_offset.saturating_add(rec_len);
+        content_len = content_len.saturating_add(rec_len);
+        central_dir_len = central_dir_len.saturating_add(cd_len);
+        total_bytes = total_bytes.saturating_add(f.size);
+    }
+    let cd_offset = local_offset;
+    content_len = content_len.saturating_add(central_dir_len + 22);
+    if cd_offset >= u32::MAX as u64 || central_dir_len >= u32::MAX as u64 {
+        return send_response(
+            stream,
+            "413 Payload Too Large",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Archive exceeds 4 GiB ZIP limit; download files individually",
+        )
+        .await;
+    }
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/zip\r\n\
+         Content-Length: {content_len}\r\n\
+         Content-Disposition: attachment; filename=\"aerodrop-files.zip\"\r\n\
+         Connection: close\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Cache-Control: no-store\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+
+    let mut central_records: Vec<(String, u32, u32, u32)> = Vec::with_capacity(entries.len());
+    for (file, name, offset) in entries {
+        let name_bytes = name.as_bytes();
+        // Local file header (STORE, version 2.0, GP flags 0x0808 = data descriptor + UTF-8).
+        let mut lfh = Vec::with_capacity(30 + name_bytes.len());
+        lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        lfh.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        lfh.extend_from_slice(&0x0808u16.to_le_bytes()); // data descriptor + UTF-8
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // crc32 (in descriptor)
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // comp size (in descriptor)
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // uncomp size (in descriptor)
+        lfh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        lfh.extend_from_slice(name_bytes);
+        tokio::time::timeout(BODY_IO_TIMEOUT, stream.write_all(&lfh))
+            .await
+            .map_err(|_| anyhow::anyhow!("zip header write timed out"))??;
+
+        let source = open_web_drop_source(&file).await?;
+        let mut crc = 0u32;
+        let mut pos = 0u64;
+        while pos < file.size {
+            let want = (file.size - pos).min(IO_CHUNK as u64) as usize;
+            let src = source.clone();
+            let off = pos;
+            let chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = vec![0u8; want];
+                let mut filled = 0;
+                while filled < want {
+                    let n = src.read_at(off + filled as u64, &mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                buf.truncate(filled);
+                Ok(buf)
+            })
+            .await??;
+            if chunk.is_empty() {
+                bail!("unexpected EOF while zipping {}", file.name);
+            }
+            crc = crc32_update(crc, &chunk);
+            tokio::time::timeout(BODY_IO_TIMEOUT, stream.write_all(&chunk))
+                .await
+                .map_err(|_| anyhow::anyhow!("zip write timed out"))??;
+            pos += chunk.len() as u64;
+            state.touch();
+        }
+
+        let size_u32 = pos as u32;
+        let mut desc = [0u8; 16];
+        desc[0..4].copy_from_slice(&0x0807_4b50u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&crc.to_le_bytes());
+        desc[8..12].copy_from_slice(&size_u32.to_le_bytes());
+        desc[12..16].copy_from_slice(&size_u32.to_le_bytes());
+        tokio::time::timeout(BODY_IO_TIMEOUT, stream.write_all(&desc))
+            .await
+            .map_err(|_| anyhow::anyhow!("zip descriptor write timed out"))??;
+
+        central_records.push((name, crc, size_u32, offset as u32));
+    }
+
+    let mut cd = Vec::with_capacity(central_dir_len as usize + 22);
+    for (name, crc, size_u32, local_off) in &central_records {
+        let nb = name.as_bytes();
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0x0808u16.to_le_bytes()); // data descriptor + UTF-8
+        cd.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&size_u32.to_le_bytes());
+        cd.extend_from_slice(&size_u32.to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        cd.extend_from_slice(&local_off.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+
+    let count_u16 = central_records.len() as u16;
+    cd.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // EOCD
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&count_u16.to_le_bytes());
+    cd.extend_from_slice(&count_u16.to_le_bytes());
+    cd.extend_from_slice(&(central_dir_len as u32).to_le_bytes());
+    cd.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    stream.write_all(&cd).await?;
+    stream.flush().await?;
+
     (state.on_event)(WebDropEvent::Downloaded {
-        file_name: file.name.clone(),
-        bytes: offset,
+        file_name: "aerodrop-files.zip".into(),
+        bytes: total_bytes,
         peer_ip,
     });
+    if state.one_time {
+        state.burn_now();
+    }
     Ok(())
 }
 
@@ -720,17 +1524,38 @@ async fn handle_upload(
     peer_ip: String,
 ) -> Result<()> {
     if !state.allow_upload {
-        return send_response(stream, "403 Forbidden", "text/plain; charset=utf-8", &[], b"Uploads disabled").await;
+        return send_response(
+            stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Uploads disabled",
+        )
+        .await;
     }
     if req.headers.contains_key("transfer-encoding") {
-        return send_response(stream, "411 Length Required", "text/plain; charset=utf-8", &[], b"Chunked encoding not supported").await;
+        return send_response(
+            stream,
+            "411 Length Required",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Chunked encoding not supported",
+        )
+        .await;
     }
     let Some(content_len) = req
         .headers
         .get("content-length")
         .and_then(|s| s.parse::<u64>().ok())
     else {
-        return send_response(stream, "411 Length Required", "text/plain; charset=utf-8", &[], b"Content-Length required").await;
+        return send_response(
+            stream,
+            "411 Length Required",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Content-Length required",
+        )
+        .await;
     };
 
     let raw_name = req
@@ -774,17 +1599,18 @@ async fn handle_upload(
     let mut read_buf = vec![0u8; IO_CHUNK];
     while write_err.is_none() && written < content_len {
         let want = (content_len - written).min(IO_CHUNK as u64) as usize;
-        let n = match tokio::time::timeout(BODY_IO_TIMEOUT, stream.read(&mut read_buf[..want])).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                write_err = Some(e.into());
-                break;
-            }
-            Err(_) => {
-                write_err = Some(anyhow::anyhow!("upload timed out"));
-                break;
-            }
-        };
+        let n =
+            match tokio::time::timeout(BODY_IO_TIMEOUT, stream.read(&mut read_buf[..want])).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    write_err = Some(e.into());
+                    break;
+                }
+                Err(_) => {
+                    write_err = Some(anyhow::anyhow!("upload timed out"));
+                    break;
+                }
+            };
         if n == 0 {
             write_err = Some(anyhow::anyhow!("upload disconnected early"));
             break;
@@ -855,20 +1681,48 @@ async fn handle_text_upload(
     peer_ip: String,
 ) -> Result<()> {
     if !state.allow_upload {
-        return send_response(stream, "403 Forbidden", "text/plain; charset=utf-8", &[], b"Uploads disabled").await;
+        return send_response(
+            stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Uploads disabled",
+        )
+        .await;
     }
     if req.headers.contains_key("transfer-encoding") {
-        return send_response(stream, "411 Length Required", "text/plain; charset=utf-8", &[], b"Chunked encoding not supported").await;
+        return send_response(
+            stream,
+            "411 Length Required",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Chunked encoding not supported",
+        )
+        .await;
     }
     let Some(content_len) = req
         .headers
         .get("content-length")
         .and_then(|s| s.parse::<u64>().ok())
     else {
-        return send_response(stream, "411 Length Required", "text/plain; charset=utf-8", &[], b"Content-Length required").await;
+        return send_response(
+            stream,
+            "411 Length Required",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Content-Length required",
+        )
+        .await;
     };
     if content_len > MAX_TEXT_DROP_BYTES as u64 {
-        return send_response(stream, "413 Payload Too Large", "text/plain; charset=utf-8", &[], b"Text exceeds 256 KiB limit").await;
+        return send_response(
+            stream,
+            "413 Payload Too Large",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Text exceeds 256 KiB limit",
+        )
+        .await;
     }
     let target_len = content_len as usize;
     let mut body = Vec::with_capacity(target_len);
@@ -880,23 +1734,98 @@ async fn handle_text_upload(
             .await
             .map_err(|_| anyhow::anyhow!("text upload timed out"))??;
         if n == 0 {
-            return send_response(stream, "400 Bad Request", "text/plain; charset=utf-8", &[], b"Truncated body").await;
+            return send_response(
+                stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                &[],
+                b"Truncated body",
+            )
+            .await;
         }
         body.extend_from_slice(&buf[..n]);
     }
     let Ok(text) = String::from_utf8(body) else {
-        return send_response(stream, "400 Bad Request", "text/plain; charset=utf-8", &[], b"Invalid UTF-8").await;
+        return send_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Invalid UTF-8",
+        )
+        .await;
     };
     if text.trim().is_empty() {
-        return send_response(stream, "400 Bad Request", "text/plain; charset=utf-8", &[], b"Text is empty").await;
+        return send_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            &[],
+            b"Text is empty",
+        )
+        .await;
     }
     state.touch();
+    state.append_note(format!("Guest ({peer_ip})"), text.clone());
     (state.on_event)(WebDropEvent::TextUploaded { text, peer_ip });
     send_response(stream, "200 OK", "application/json", &[], br#"{"ok":true}"#).await
 }
 
+fn render_pin_page(state: &ServerState) -> String {
+    let dev = html_escape(&state.device_name);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Enter PIN - aerodrop</title>
+<style>
+:root{{--bg:#f4f7fb;--card:#fff;--subtle:#eef3f9;--fg:#0f172a;--muted:#64748b;--border:#d8e2ee;--accent:#2563eb;--err:#dc2626}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#0b1220;--card:#131c2e;--subtle:#1a253b;--fg:#f1f5f9;--muted:#94a3b8;--border:#25334d;--accent:#3b82f6;--err:#ef4444}}}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}}
+.card{{width:100%;max-width:340px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,0.08)}}
+h1{{margin:0 0 6px;font-size:18px}}
+p{{margin:0 0 18px;font-size:13px;color:var(--muted)}}
+input{{width:100%;font-size:24px;letter-spacing:10px;text-align:center;padding:12px;border-radius:12px;border:1px solid var(--border);background:var(--subtle);color:var(--fg);margin-bottom:12px}}
+button{{width:100%;padding:11px;border:0;border-radius:999px;background:var(--accent);color:#fff;font-size:14px;font-weight:600;cursor:pointer}}
+.err{{color:var(--err);font-size:12px;min-height:18px;margin-top:10px}}
+</style>
+</head>
+<body>
+<form class="card" id="pin-form">
+  <h1>Enter 4-digit PIN</h1>
+  <p>Shown on {dev} for this Web Drop session.</p>
+  <input id="pin" type="password" inputmode="numeric" maxlength="4" pattern="[0-9]{{4}}" autocomplete="one-time-code" placeholder="0000" autofocus />
+  <button type="submit">Unlock</button>
+  <div class="err" id="err"></div>
+</form>
+<script>
+document.getElementById('pin-form').addEventListener('submit',function(e){{
+  e.preventDefault();
+  var val=document.getElementById('pin').value.trim();
+  var err=document.getElementById('err');
+  err.textContent='';
+  fetch('auth',{{method:'POST',headers:{{'Content-Type':'text/plain'}},body:val}})
+    .then(function(r){{if(r.ok){{location.reload();}}else{{err.textContent=r.status===429?'Too many attempts':'Incorrect PIN';}}}})
+    .catch(function(){{err.textContent='Network error';}});
+}});
+</script>
+</body>
+</html>"#
+    )
+}
+
 fn render_page(state: &ServerState) -> String {
     let dev = html_escape(&state.device_name);
+    let badge_text = if state.one_time {
+        "One-time link"
+    } else if state.allow_preview {
+        "Preview enabled"
+    } else {
+        "LAN session"
+    };
     let files_html = if state.files.is_empty() {
         "<p class=\"muted\">No files are currently shared for download.</p>".to_string()
     } else {
@@ -904,14 +1833,33 @@ fn render_page(state: &ServerState) -> String {
         for f in &state.files {
             let esc_name = html_escape(&f.name);
             let size = fmt_bytes_human(f.size);
+            let preview_html = if state.allow_preview {
+                match safe_preview_mime(&f.name) {
+                    Some(m) if m.starts_with("image/") => format!(
+                        "<div class=\"preview\"><img src=\"preview/{id}\" alt=\"{esc_name}\" loading=\"lazy\" /></div>",
+                        id = f.id
+                    ),
+                    Some(m) if m.starts_with("video/") => format!(
+                        "<div class=\"preview\"><video src=\"preview/{id}\" controls preload=\"metadata\"></video></div>",
+                        id = f.id
+                    ),
+                    Some(m) if m.starts_with("audio/") => format!(
+                        "<div class=\"preview\"><audio src=\"preview/{id}\" controls preload=\"metadata\"></audio></div>",
+                        id = f.id
+                    ),
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
             rows.push_str(&format!(
-                "<div class=\"file-row\"><div class=\"file-meta\"><div class=\"file-name\">{esc_name}</div><div class=\"file-size\">{size}</div></div><a class=\"btn\" href=\"file/{id}\" data-dl=\"1\">Download</a></div>",
+                "<div class=\"file-card\"><div class=\"file-row\"><div class=\"file-meta\"><div class=\"file-name\">{esc_name}</div><div class=\"file-size\">{size}</div></div><a class=\"btn\" href=\"file/{id}\">Download</a></div>{preview_html}</div>",
                 id = f.id
             ));
         }
         if state.files.len() > 1 {
             rows.push_str(
-                "<div class=\"row-end\"><button class=\"btn btn-primary\" id=\"dl-all\" type=\"button\">Download all</button></div>",
+                "<div class=\"row-end\"><a class=\"btn btn-primary\" href=\"archive.zip\">Download all (.zip)</a></div>",
             );
         }
         rows
@@ -952,13 +1900,18 @@ main{{max-width:640px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
 header{{display:flex;align-items:center;justify-content:space-between;gap:12px}}
 h1{{margin:0;font-size:20px;font-weight:650}}
 h2{{margin:0 0 12px;font-size:15px;font-weight:600}}
-.badge{{font-size:11px;padding:4px 10px;border-radius:999px;background:var(--subtle);border:1px solid var(--border);color:var(--muted)}}
+.badge{{font-size:11px;padding:4px 10px;border-radius:999px;background:var(--subtle);border:1px solid var(--border);color:var(--muted);white-space:nowrap}}
 .card{{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;box-shadow:0 4px 18px rgba(0,0,0,0.06)}}
-.file-row{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:12px;background:var(--subtle);border:1px solid var(--border);margin-bottom:8px}}
+.file-card{{margin-bottom:8px;border-radius:12px;background:var(--subtle);border:1px solid var(--border);overflow:hidden}}
+.file-row{{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px}}
 .file-meta{{min-width:0;flex:1}}
 .file-name{{font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 .file-size,.muted{{font-size:12px;color:var(--muted)}}
+.preview{{padding:0 12px 12px}}
+.preview img,.preview video{{max-width:100%;max-height:320px;border-radius:10px;display:block}}
+.preview audio{{width:100%}}
 .btn{{display:inline-flex;align-items:center;justify-content:center;padding:8px 14px;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--fg);text-decoration:none;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}}
+.btn-sm{{padding:4px 10px;font-size:11px}}
 .btn-primary{{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}}
 .drop{{border:1.5px dashed var(--border);border-radius:14px;padding:22px 16px;text-align:center;background:var(--subtle)}}
 .drop.over{{border-color:var(--accent)}}
@@ -966,8 +1919,10 @@ h2{{margin:0 0 12px;font-size:15px;font-weight:600}}
 #file-input{{display:none}}
 textarea{{width:100%;border-radius:12px;border:1px solid var(--border);background:var(--subtle);color:var(--fg);padding:10px 12px;font:inherit;font-size:14px;resize:vertical}}
 .row-end{{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:10px}}
-.up-item{{margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--subtle);border:1px solid var(--border);font-size:13px}}
-.up-top{{display:flex;justify-content:space-between;gap:8px;margin-bottom:6px}}
+.up-item,.note-item{{margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--subtle);border:1px solid var(--border);font-size:13px}}
+.up-top,.note-top{{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}}
+.note-body{{white-space:pre-wrap;word-break:break-word;margin:0;font-size:13px}}
+.note-actions{{display:flex;gap:6px}}
 .bar{{height:6px;border-radius:999px;background:var(--border);overflow:hidden}}
 .bar>div{{height:100%;width:0;background:var(--accent);transition:width .1s}}
 .ok{{color:var(--ok)}}.err{{color:var(--err)}}
@@ -980,22 +1935,62 @@ textarea{{width:100%;border-radius:12px;border:1px solid var(--border);backgroun
     <h1>aerodrop Guest Web Drop</h1>
     <div class="muted">Connected to {dev}</div>
   </div>
-  <span class="badge">LAN session</span>
+  <span class="badge">{badge_text}</span>
 </header>
 <section class="card">
   <h2>Shared files</h2>
   {files_html}
 </section>
+<section class="card" id="notes-card" style="display:none">
+  <h2>Shared notes &amp; links</h2>
+  <div id="notes-list"></div>
+</section>
 {upload_section}
 </main>
 <script>
 (function(){{
-  var dlAll=document.getElementById('dl-all');
-  if(dlAll){{
-    dlAll.addEventListener('click',function(){{
-      var links=document.querySelectorAll('a[data-dl]');
-      links.forEach(function(a,i){{setTimeout(function(){{a.click();}},i*250);}});
+  var notesCard=document.getElementById('notes-card');
+  var notesList=document.getElementById('notes-list');
+  var seenNotes={{}};
+  function extractUrl(t){{
+    var m=t.match(/https?:\/\/[^\s<>"']+/i);
+    return m?m[0]:null;
+  }}
+  function renderNote(note){{
+    if(!note||seenNotes[note.id])return;
+    seenNotes[note.id]=true;
+    notesCard.style.display='block';
+    var box=document.createElement('div');
+    box.className='note-item';
+    var top=document.createElement('div');
+    top.className='note-top';
+    var who=document.createElement('span');
+    who.className='muted';
+    who.textContent=note.from||'Host';
+    var acts=document.createElement('div');
+    acts.className='note-actions';
+    var cp=document.createElement('button');
+    cp.type='button';cp.className='btn btn-sm';cp.textContent='Copy';
+    cp.addEventListener('click',function(){{
+      if(navigator.clipboard){{navigator.clipboard.writeText(note.text);cp.textContent='Copied';setTimeout(function(){{cp.textContent='Copy';}},1500);}}
     }});
+    acts.appendChild(cp);
+    var u=extractUrl(note.text||'');
+    if(u){{
+      var a=document.createElement('a');
+      a.className='btn btn-sm';a.href=u;a.target='_blank';a.rel='noopener noreferrer';a.textContent='Open';
+      acts.appendChild(a);
+    }}
+    top.appendChild(who);top.appendChild(acts);
+    var body=document.createElement('p');
+    body.className='note-body';
+    body.textContent=note.text||'';
+    box.appendChild(top);box.appendChild(body);
+    notesList.prepend(box);
+  }}
+  if(window.EventSource){{
+    var es=new EventSource('events');
+    es.onmessage=function(ev){{try{{renderNote(JSON.parse(ev.data));}}catch(_e){{}}}};
   }}
   var dz=document.getElementById('drop-zone');
   var fi=document.getElementById('file-input');
@@ -1067,20 +2062,23 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    async fn raw_http(addr: SocketAddr, req: &[u8]) -> String {
+    async fn raw_http_bytes(addr: SocketAddr, req: &[u8]) -> Vec<u8> {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(req).await.unwrap();
         s.flush().await.unwrap();
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out).await;
-        String::from_utf8_lossy(&out).into_owned()
+        out
     }
 
-    fn start_test_server(
+    async fn raw_http(addr: SocketAddr, req: &[u8]) -> String {
+        String::from_utf8_lossy(&raw_http_bytes(addr, req).await).into_owned()
+    }
+
+    fn start_test_server_cfg(
         dir: &Path,
         files: Vec<WebDropFile>,
-        allow_upload: bool,
-        idle_timeout: Duration,
+        options: WebDropOptions,
     ) -> (WebDropServer, Arc<Mutex<Vec<WebDropEvent>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev_cb = events.clone();
@@ -1092,15 +2090,35 @@ mod tests {
                 port: 0,
                 device_name: "Test <PC>".into(),
                 files,
-                allow_upload,
+                allow_upload: options.allow_upload,
+                allow_preview: options.allow_preview,
+                one_time: options.one_time,
+                pin: options.pin,
                 downloads_dir: dir.to_path_buf(),
                 receive_target: None,
-                idle_timeout,
+                idle_timeout: options.idle_timeout,
             },
             Arc::new(move |ev| ev_cb.lock().unwrap().push(ev)),
         )
         .unwrap();
         (srv, events)
+    }
+
+    fn start_test_server(
+        dir: &Path,
+        files: Vec<WebDropFile>,
+        allow_upload: bool,
+        idle_timeout: Duration,
+    ) -> (WebDropServer, Arc<Mutex<Vec<WebDropEvent>>>) {
+        start_test_server_cfg(
+            dir,
+            files,
+            WebDropOptions {
+                allow_upload,
+                idle_timeout: Some(idle_timeout),
+                ..Default::default()
+            },
+        )
     }
 
     #[tokio::test]
@@ -1114,7 +2132,11 @@ mod tests {
         let r2 = raw_http(addr, b"GET /s/bad/ HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(r2.starts_with("HTTP/1.1 404"), "{r2}");
         let wrong = "0".repeat(32);
-        let r3 = raw_http(addr, format!("GET /s/{wrong}/ HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await;
+        let r3 = raw_http(
+            addr,
+            format!("GET /s/{wrong}/ HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+        )
+        .await;
         assert!(r3.starts_with("HTTP/1.1 404"), "{r3}");
         srv.stop();
     }
@@ -1151,6 +2173,7 @@ mod tests {
         )
         .await;
         assert!(dl.starts_with("HTTP/1.1 200 OK"), "{dl}");
+        assert!(dl.contains("Accept-Ranges: bytes"), "{dl}");
         assert!(dl.contains("Content-Disposition: attachment;"), "{dl}");
         assert!(dl.ends_with("hello from guest web drop!"), "{dl}");
         assert!(events
@@ -1158,6 +2181,287 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| matches!(e, WebDropEvent::Downloaded { bytes: 26, .. })));
+        srv.stop();
+    }
+
+    #[tokio::test]
+    async fn range_requests_and_opt_in_preview() {
+        let td = tempfile::tempdir().unwrap();
+        let data = b"0123456789abcdef".to_vec();
+        let files = vec![
+            WebDropFile {
+                id: 0,
+                name: "clip.mp4".into(),
+                size: data.len() as u64,
+                source: WebDropSource::Stream(Arc::new(crate::io::BytesSource::new(data.clone()))),
+            },
+            WebDropFile {
+                id: 1,
+                name: "page.html".into(),
+                size: 5,
+                source: WebDropSource::Stream(Arc::new(crate::io::BytesSource::new(b"<b>x</b>"[..5].to_vec()))),
+            },
+        ];
+        let (srv_off, _) = start_test_server_cfg(
+            td.path(),
+            files.clone(),
+            WebDropOptions {
+                allow_preview: false,
+                ..Default::default()
+            },
+        );
+        let ioff = srv_off.info();
+        let denied = raw_http(
+            ioff.addr,
+            format!("GET /s/{}/preview/0 HTTP/1.1\r\nHost: x\r\n\r\n", ioff.token).as_bytes(),
+        )
+        .await;
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        srv_off.stop();
+
+        let (srv, _) = start_test_server_cfg(
+            td.path(),
+            files,
+            WebDropOptions {
+                allow_preview: true,
+                ..Default::default()
+            },
+        );
+        let info = srv.info();
+
+        let partial = raw_http(
+            info.addr,
+            format!(
+                "GET /s/{}/preview/0 HTTP/1.1\r\nHost: x\r\nRange: bytes=4-7\r\n\r\n",
+                info.token
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(partial.starts_with("HTTP/1.1 206 Partial Content"), "{partial}");
+        assert!(partial.contains("Content-Type: video/mp4"), "{partial}");
+        assert!(partial.contains("Content-Range: bytes 4-7/16"), "{partial}");
+        assert!(partial.ends_with("4567"), "{partial}");
+
+        let suffix = raw_http(
+            info.addr,
+            format!(
+                "GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\nRange: bytes=-4\r\n\r\n",
+                info.token
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(suffix.starts_with("HTTP/1.1 206 Partial Content"), "{suffix}");
+        assert!(suffix.ends_with("cdef"), "{suffix}");
+
+        let bad_range = raw_http(
+            info.addr,
+            format!(
+                "GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\nRange: bytes=99-100\r\n\r\n",
+                info.token
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(bad_range.starts_with("HTTP/1.1 416"), "{bad_range}");
+
+        let no_html_preview = raw_http(
+            info.addr,
+            format!("GET /s/{}/preview/1 HTTP/1.1\r\nHost: x\r\n\r\n", info.token).as_bytes(),
+        )
+        .await;
+        assert!(no_html_preview.starts_with("HTTP/1.1 415"), "{no_html_preview}");
+        srv.stop();
+    }
+
+    #[tokio::test]
+    async fn streaming_zip_archive_structure_and_crc() {
+        let td = tempfile::tempdir().unwrap();
+        let a = b"alpha-content".to_vec();
+        let b = b"beta-second-file".to_vec();
+        let files = vec![
+            WebDropFile {
+                id: 0,
+                name: "a.txt".into(),
+                size: a.len() as u64,
+                source: WebDropSource::Stream(Arc::new(crate::io::BytesSource::new(a.clone()))),
+            },
+            WebDropFile {
+                id: 1,
+                name: "sub/a.txt".into(),
+                size: b.len() as u64,
+                source: WebDropSource::Stream(Arc::new(crate::io::BytesSource::new(b.clone()))),
+            },
+        ];
+        let (srv, _) = start_test_server(td.path(), files, false, DEFAULT_IDLE_TIMEOUT);
+        let info = srv.info();
+        let raw = raw_http_bytes(
+            info.addr,
+            format!("GET /s/{}/archive.zip HTTP/1.1\r\nHost: x\r\n\r\n", info.token).as_bytes(),
+        )
+        .await;
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let body = &raw[sep + 4..];
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.contains("Content-Type: application/zip"), "{head}");
+        assert_eq!(&body[0..4], &0x0403_4b50u32.to_le_bytes());
+        assert!(body.windows(a.len()).any(|w| w == a.as_slice()));
+        assert!(body.windows(b.len()).any(|w| w == b.as_slice()));
+        let eocd = &body[body.len() - 22..];
+        assert_eq!(&eocd[0..4], &0x0605_4b50u32.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([eocd[10], eocd[11]]), 2);
+        assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
+        srv.stop();
+    }
+
+    #[tokio::test]
+    async fn pin_gate_and_one_time_burn() {
+        let td = tempfile::tempdir().unwrap();
+        let files = vec![WebDropFile {
+            id: 0,
+            name: "secret.txt".into(),
+            size: 11,
+            source: WebDropSource::Stream(Arc::new(crate::io::BytesSource::new(
+                b"once-only!!".to_vec(),
+            ))),
+        }];
+        let (srv, events) = start_test_server_cfg(
+            td.path(),
+            files,
+            WebDropOptions {
+                allow_upload: false,
+                allow_preview: false,
+                one_time: true,
+                pin: Some("4829".into()),
+                idle_timeout: None,
+            },
+        );
+        let info = srv.info();
+        assert_eq!(info.pin.as_deref(), Some("4829"));
+        assert_eq!(info.expires_at_secs, 0);
+
+        let pin_html = raw_http(
+            info.addr,
+            format!("GET /s/{}/ HTTP/1.1\r\nHost: x\r\n\r\n", info.token).as_bytes(),
+        )
+        .await;
+        assert!(pin_html.contains("Enter 4-digit PIN"), "{pin_html}");
+
+        let unauth_dl = raw_http(
+            info.addr,
+            format!("GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\n\r\n", info.token).as_bytes(),
+        )
+        .await;
+        assert!(unauth_dl.starts_with("HTTP/1.1 401"), "{unauth_dl}");
+
+        let wrong_pin = raw_http(
+            info.addr,
+            format!(
+                "POST /s/{}/auth HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n0000",
+                info.token
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(wrong_pin.starts_with("HTTP/1.1 401"), "{wrong_pin}");
+
+        let good_pin = raw_http(
+            info.addr,
+            format!(
+                "POST /s/{}/auth HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n4829",
+                info.token
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(good_pin.starts_with("HTTP/1.1 200 OK"), "{good_pin}");
+        let cookie_line = good_pin
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap();
+        let cookie_pair = cookie_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap();
+
+        let dl = raw_http(
+            info.addr,
+            format!(
+                "GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\nCookie: {cookie_pair}\r\n\r\n",
+                info.token
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(dl.starts_with("HTTP/1.1 200 OK"), "{dl}");
+        assert!(dl.ends_with("once-only!!"), "{dl}");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, WebDropEvent::Burned)));
+        assert!(TcpStream::connect(info.addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_scratchpad_pushes_host_notes() {
+        let td = tempfile::tempdir().unwrap();
+        let (srv, _) = start_test_server_cfg(
+            td.path(),
+            vec![],
+            WebDropOptions {
+                idle_timeout: None,
+                ..Default::default()
+            },
+        );
+        let info = srv.info();
+        srv.push_text("hello guest browser".into()).unwrap();
+
+        let mut s = TcpStream::connect(info.addr).await.unwrap();
+        let req = format!("GET /s/{}/events HTTP/1.1\r\nHost: x\r\n\r\n", info.token);
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let mut received = String::new();
+        for _ in 0..8 {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            received.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if received.contains("hello guest browser") {
+                break;
+            }
+        }
+        assert!(received.contains("text/event-stream"), "{received}");
+        assert!(received.contains("hello guest browser"), "{received}");
+
+        srv.push_text("second live note".into()).unwrap();
+        for _ in 0..8 {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            received.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if received.contains("second live note") {
+                break;
+            }
+        }
+        assert!(received.contains("second live note"), "{received}");
         srv.stop();
     }
 

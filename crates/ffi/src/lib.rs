@@ -89,6 +89,8 @@ pub struct FfiTrustedInfo {
     pub manual_addr: Option<String>,
     pub added_at_secs: u64,
     pub auto_accept: bool,
+    pub receive_dir: Option<String>,
+    pub auto_copy_text: bool,
 }
 
 impl From<TrustedInfo> for FfiTrustedInfo {
@@ -101,6 +103,11 @@ impl From<TrustedInfo> for FfiTrustedInfo {
             manual_addr: t.manual_addr.map(|a| a.to_string()),
             added_at_secs: t.added_at_secs,
             auto_accept: t.auto_accept,
+            receive_dir: t
+                .receive_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            auto_copy_text: t.auto_copy_text,
         }
     }
 }
@@ -123,12 +130,25 @@ impl From<NetInterfaceInfo> for FfiNetInterface {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWebDropOptions {
+    pub allow_upload: bool,
+    pub allow_preview: bool,
+    pub one_time: bool,
+    pub pin: Option<String>,
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiWebDropInfo {
     pub url: String,
     pub addr: String,
     pub files_count: u32,
     pub total_bytes: u64,
     pub allow_upload: bool,
+    pub allow_preview: bool,
+    pub one_time: bool,
+    pub pin: Option<String>,
+    pub idle_timeout_secs: u64,
     pub expires_at_secs: u64,
     pub qr_width: u32,
     pub qr_modules: Vec<u8>,
@@ -160,6 +180,10 @@ impl From<WebDropInfo> for FfiWebDropInfo {
             files_count: w.files_count as u32,
             total_bytes: w.total_bytes,
             allow_upload: w.allow_upload,
+            allow_preview: w.allow_preview,
+            one_time: w.one_time,
+            pin: w.pin,
+            idle_timeout_secs: w.idle_timeout_secs,
             expires_at_secs: w.expires_at_secs,
             qr_width,
             qr_modules,
@@ -308,6 +332,9 @@ pub enum FfiEvent {
         mode: FfiReceiveMode,
         expires_at_secs: Option<u64>,
     },
+    DndChanged {
+        enabled: bool,
+    },
     WebDropStarted {
         info: FfiWebDropInfo,
     },
@@ -455,6 +482,7 @@ fn map_event(ev: Event) -> FfiEvent {
             mode: FfiReceiveMode::from(mode),
             expires_at_secs,
         },
+        Event::DndChanged(enabled) => FfiEvent::DndChanged { enabled },
         Event::WebDropStarted(info) => FfiEvent::WebDropStarted {
             info: FfiWebDropInfo::from(info),
         },
@@ -841,6 +869,28 @@ impl FfiService {
         Ok(())
     }
 
+    pub fn set_peer_auto_copy_text(
+        &self,
+        device_id: String,
+        enabled: bool,
+    ) -> Result<(), FfiError> {
+        self.handle()?
+            .set_peer_auto_copy_text(&device_id, enabled)
+            .map_err(|e| FfiError::Msg {
+                msg: format!("{e:#}"),
+            })?;
+        Ok(())
+    }
+
+    pub fn set_dnd(&self, enabled: bool) -> Result<(), FfiError> {
+        self.handle()?.set_dnd(enabled);
+        Ok(())
+    }
+
+    pub fn is_dnd(&self) -> Result<bool, FfiError> {
+        Ok(self.handle()?.is_dnd())
+    }
+
     pub fn set_peer_manual_addr(
         &self,
         device_id: String,
@@ -883,10 +933,38 @@ impl FfiService {
         items: Vec<FfiSendItem>,
         allow_upload: bool,
     ) -> Result<FfiWebDropInfo, FfiError> {
+        self.start_web_drop_with_options(
+            items,
+            FfiWebDropOptions {
+                allow_upload,
+                allow_preview: false,
+                one_time: false,
+                pin: None,
+                idle_timeout_secs: aerodrop_core::webdrop::DEFAULT_IDLE_TIMEOUT.as_secs(),
+            },
+        )
+    }
+
+    pub fn start_web_drop_with_options(
+        &self,
+        items: Vec<FfiSendItem>,
+        options: FfiWebDropOptions,
+    ) -> Result<FfiWebDropInfo, FfiError> {
+        let core_opts = aerodrop_core::WebDropOptions {
+            allow_upload: options.allow_upload,
+            allow_preview: options.allow_preview,
+            one_time: options.one_time,
+            pin: options.pin,
+            idle_timeout: if options.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_secs(options.idle_timeout_secs))
+            },
+        };
         if items.is_empty() {
             let info = self
                 .handle()?
-                .start_web_drop_files(Vec::new(), allow_upload)
+                .start_web_drop_files_with_options(Vec::new(), core_opts)
                 .map_err(|e| FfiError::from(format!("{e:#}")))?;
             return Ok(FfiWebDropInfo::from(info));
         }
@@ -946,17 +1024,23 @@ impl FfiService {
             }
             let info = self
                 .handle()?
-                .start_web_drop_files(web_files, allow_upload)
+                .start_web_drop_files_with_options(web_files, core_opts)
                 .map_err(|e| FfiError::from(format!("{e:#}")))?;
             Ok(FfiWebDropInfo::from(info))
         }
         #[cfg(not(unix))]
         {
-            let _ = items;
+            let _ = (items, core_opts);
             Err(FfiError::from(
                 "non-empty start_web_drop requires unix file descriptors",
             ))
         }
+    }
+
+    pub fn web_drop_push_text(&self, text: String) -> Result<(), FfiError> {
+        self.handle()?
+            .web_drop_push_text(text)
+            .map_err(|e| FfiError::from(format!("{e:#}")))
     }
 
     pub fn stop_web_drop(&self) -> Result<(), FfiError> {
@@ -1412,5 +1496,59 @@ mod tests {
         a.respond_offer_with_trust(999_999, true, true).unwrap();
 
         a.shutdown();
+    }
+
+    #[test]
+    fn wave1_dnd_auto_copy_and_web_drop_options_via_ffi() {
+        let la = Arc::new(Collecting::default());
+        let lb = Arc::new(Collecting::default());
+        let ta = tempfile::tempdir().unwrap();
+        let tb = tempfile::tempdir().unwrap();
+        let a = FfiService::start(config("Alice", ta.path()), la.clone(), None).unwrap();
+        let b = FfiService::start(config("Bob", tb.path()), lb.clone(), None).unwrap();
+
+        a.pair_with_uri(b.pairing_qr().unwrap().uri).unwrap();
+        wait_for(&la.events, "Paired on A", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        let b_id = b.device_id().unwrap();
+        a.set_peer_auto_copy_text(b_id.clone(), true).unwrap();
+        assert!(
+            a.trusted()
+                .unwrap()
+                .iter()
+                .find(|t| t.device_id == b_id)
+                .unwrap()
+                .auto_copy_text
+        );
+
+        assert!(!a.is_dnd().unwrap());
+        a.set_dnd(true).unwrap();
+        assert!(a.is_dnd().unwrap());
+        wait_for(&la.events, "DndChanged true", |e| {
+            matches!(e, FfiEvent::DndChanged { enabled: true })
+        });
+
+        let wd = a
+            .start_web_drop_with_options(
+                vec![],
+                FfiWebDropOptions {
+                    allow_upload: true,
+                    allow_preview: true,
+                    one_time: true,
+                    pin: Some("1234".into()),
+                    idle_timeout_secs: 0,
+                },
+            )
+            .unwrap();
+        assert!(wd.allow_preview);
+        assert!(wd.one_time);
+        assert_eq!(wd.pin.as_deref(), Some("1234"));
+        assert_eq!(wd.idle_timeout_secs, 0);
+        a.web_drop_push_text("note from ffi".into()).unwrap();
+        a.stop_web_drop().unwrap();
+
+        a.shutdown();
+        b.shutdown();
     }
 }

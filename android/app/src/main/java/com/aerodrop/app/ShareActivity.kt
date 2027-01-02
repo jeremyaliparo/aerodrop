@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.pm.ShortcutManagerCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -63,13 +64,45 @@ class ShareActivity : ComponentActivity() {
             return
         }
 
+        val shortcutId = intent.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)
+        val directTargetId = shortcutId
+            ?.takeIf { it.startsWith("device_") }
+            ?.removePrefix("device_")
+            ?.takeIf { it.isNotBlank() }
+
         setContent {
             val state by controller.state.collectAsState()
             AerodropTheme(themeMode = state.themeMode) {
                 val pal = LocalAeroPalette.current
                 var sentToName by remember { mutableStateOf<String?>(null) }
                 var sending by remember { mutableStateOf(false) }
+                var directDispatched by remember { mutableStateOf(false) }
                 var totalSize by remember { mutableStateOf(0uL) }
+
+                LaunchedEffect(directTargetId, state.listeningAddr) {
+                    if (directTargetId != null && !directDispatched && state.listeningAddr != null) {
+                        directDispatched = true
+                        sending = true
+                        val targetName = state.trusted.firstOrNull { it.deviceId == directTargetId }?.name ?: "device"
+                        if (sharedText != null) {
+                            controller.sendTextAsync(directTargetId, sharedText) { ok ->
+                                if (ok) {
+                                    sentToName = targetName
+                                } else {
+                                    finish()
+                                }
+                            }
+                        } else {
+                            controller.sendUrisAsync(directTargetId, uris) { ok ->
+                                if (ok) {
+                                    sentToName = targetName
+                                } else {
+                                    finish()
+                                }
+                            }
+                        }
+                    }
+                }
 
                 LaunchedEffect(uris, sharedText) {
                     if (uris.isNotEmpty()) {

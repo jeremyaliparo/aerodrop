@@ -17,7 +17,9 @@ pub mod trust;
 pub mod update;
 pub mod webdrop;
 
+pub use io::BytesSource;
 pub use pairing::PairingQr;
+pub use paths::{available_disk_space, is_executable_or_script};
 pub use protocol::{
     BlockLayout, Entry, Message, INLINE_MAX_BYTES, MAX_TEXT_DROP_BYTES, PROTOCOL_V3,
     PROTOCOL_VERSION,
@@ -29,7 +31,10 @@ pub use service::{
     TrustedInfo, DEFAULT_MAX_CONCURRENT_INCOMING, DEFAULT_PORT, DEFAULT_RECEIVE_MODE_TEN_MIN_SECS,
 };
 pub use resume::DEFAULT_RESUME_MIN_BYTES;
-pub use webdrop::{collect_web_drop_files, WebDropFile, WebDropInfo, WebDropSource};
+pub use webdrop::{
+    collect_web_drop_files, generate_random_pin, validate_pin, WebDropFile, WebDropInfo,
+    WebDropOptions, WebDropSource,
+};
 pub use target::{DirTarget, ReceiveTarget};
 pub use transfer::{
     connect_and_send, pair, HelloParams, PairedInfo, ProgressFn, SendOutcome, TransferControl,

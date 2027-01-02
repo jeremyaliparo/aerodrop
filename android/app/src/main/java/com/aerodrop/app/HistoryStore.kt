@@ -86,6 +86,23 @@ fun extractFirstHttpUrl(text: String): String? {
     return null
 }
 
+private val EXECUTABLE_EXTENSIONS = setOf(
+    "exe", "msi", "msp", "bat", "cmd", "ps1", "psm1", "vbs", "vbe",
+    "js", "jse", "wsf", "wsh", "scr", "com", "pif", "reg", "lnk",
+    "hta", "sh", "bash", "zsh", "appimage", "run", "apk", "jar",
+    "dll", "so", "dylib",
+)
+
+fun isExecutableOrScript(relPath: String): Boolean {
+    val leaf = relPath.substringAfterLast('/').substringAfterLast('\\')
+    val dot = leaf.lastIndexOf('.')
+    if (dot <= 0 || dot == leaf.length - 1) return false
+    return leaf.substring(dot + 1).lowercase(Locale.US) in EXECUTABLE_EXTENSIONS
+}
+
+fun looksLikeSecretText(text: String): Boolean =
+    text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")
+
 data class StoredHistoryItem(
     val incoming: Boolean,
     val isText: Boolean,

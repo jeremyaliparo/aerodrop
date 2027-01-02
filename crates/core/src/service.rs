@@ -79,10 +79,11 @@ impl ReceiveMode {
 }
 
 /// Decision returned when responding to an incoming file or text offer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferDecision {
     pub accept: bool,
     pub trust_peer: bool,
+    pub dest_override: Option<PathBuf>,
 }
 
 /// Deterministic symmetric 4-digit SAS verification code derived from two TLS fingerprints.
@@ -111,6 +112,8 @@ pub struct TrustedInfo {
     pub manual_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
     pub auto_accept: bool,
+    pub receive_dir: Option<PathBuf>,
+    pub auto_copy_text: bool,
 }
 
 impl From<&TrustedDevice> for TrustedInfo {
@@ -123,6 +126,8 @@ impl From<&TrustedDevice> for TrustedInfo {
             manual_addr: d.manual_addr,
             added_at_secs: d.added_at_secs,
             auto_accept: d.auto_accept,
+            receive_dir: d.receive_dir.clone(),
+            auto_copy_text: d.auto_copy_text,
         }
     }
 }
@@ -220,6 +225,7 @@ pub enum Event {
         mode: ReceiveMode,
         expires_at_secs: Option<u64>,
     },
+    DndChanged(bool),
     WebDropStarted(crate::webdrop::WebDropInfo),
     WebDropStopped {
         reason: String,
@@ -584,6 +590,7 @@ struct Shared {
     active_peers: Mutex<std::collections::HashSet<String>>,
     next_transfer: AtomicU64,
     peers: Mutex<Vec<PeerInfo>>,
+    dnd: AtomicBool,
     refreshing: AtomicBool,
     shutdown: AtomicBool,
     abort_handles: Mutex<Vec<AbortHandle>>,
@@ -714,6 +721,25 @@ impl Shared {
         let mode = *self.organize_mode.lock().unwrap();
         let date = utc_ymd_today();
         organized_receive_dir(&base, mode, peer_name, &date)
+    }
+    fn resolve_receive_root_for(
+        &self,
+        device_id: &str,
+        peer_name: &str,
+        dest_override: Option<&Path>,
+    ) -> PathBuf {
+        if let Some(p) = dest_override {
+            return p.to_path_buf();
+        }
+        if let Some(custom) = self.store.find_by_id(device_id).and_then(|d| d.receive_dir) {
+            let mode = *self.organize_mode.lock().unwrap();
+            return if mode == OrganizeMode::ByDate {
+                organized_receive_dir(&custom, OrganizeMode::ByDate, peer_name, &utc_ymd_today())
+            } else {
+                custom
+            };
+        }
+        self.resolve_receive_root(peer_name)
     }
     fn advertise_ip(&self) -> IpAddr {
         if let Some(ip) = *self.advertise_ip_override.lock().unwrap() {
@@ -942,6 +968,7 @@ impl ServiceHandle {
             let _ = tx.send(OfferDecision {
                 accept: false,
                 trust_peer: false,
+                dest_override: None,
             });
             handled = true;
         }
@@ -988,14 +1015,31 @@ impl ServiceHandle {
         };
         self.shared.emit(Event::Peers(snapshot));
     }
+    pub fn is_dnd(&self) -> bool {
+        self.shared.dnd.load(Ordering::Acquire)
+    }
+    pub fn set_dnd(&self, enabled: bool) {
+        self.shared.dnd.store(enabled, Ordering::Release);
+        self.shared.emit(Event::DndChanged(enabled));
+    }
     pub fn respond_offer(&self, transfer_id: u64, accept: bool) {
-        self.respond_offer_with_trust(transfer_id, accept, false);
+        self.respond_offer_with_options(transfer_id, accept, false, None);
     }
     pub fn respond_offer_with_trust(&self, transfer_id: u64, accept: bool, trust_peer: bool) {
+        self.respond_offer_with_options(transfer_id, accept, trust_peer, None);
+    }
+    pub fn respond_offer_with_options(
+        &self,
+        transfer_id: u64,
+        accept: bool,
+        trust_peer: bool,
+        dest_override: Option<PathBuf>,
+    ) {
         if let Some(tx) = self.shared.offers.lock().unwrap().remove(&transfer_id) {
             let _ = tx.send(OfferDecision {
                 accept,
                 trust_peer: accept && trust_peer,
+                dest_override: if accept { dest_override } else { None },
             });
         }
     }
@@ -1072,6 +1116,60 @@ impl ServiceHandle {
             Err(anyhow::anyhow!("unknown device"))
         }
     }
+    pub fn set_peer_receive_dir(&self, device_id: &str, dir: Option<PathBuf>) -> Result<()> {
+        if self.shared.store.set_receive_dir(device_id, dir)? {
+            self.shared.emit_trusted();
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("unknown device"))
+        }
+    }
+    pub fn set_peer_auto_copy_text(&self, device_id: &str, enabled: bool) -> Result<()> {
+        if self.shared.store.set_auto_copy_text(device_id, enabled)? {
+            self.shared.emit_trusted();
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("unknown device"))
+        }
+    }
+    /// Parse a `aerodrop://...` pairing URI and pair on the service's tokio runtime.
+    pub fn pair_with_uri(&self, uri: &str) -> Result<()> {
+        let parsed = PairingQr::parse(uri.trim())?;
+        let info = PairingQrInfo {
+            uri: parsed.uri(),
+            addr: SocketAddr::new(parsed.ip, parsed.port),
+            fp: parsed.fp,
+            token: parsed.token,
+            device_id: parsed.id,
+            name: parsed.name,
+        };
+        let handle = self.clone();
+        let events = self.shared.events.clone();
+        self.shared.rt.spawn(async move {
+            if let Err(e) = handle.pair_with(&info).await {
+                let _ = events.send(Event::Error(format!("pairing failed: {e:#}")));
+            }
+        });
+        Ok(())
+    }
+    /// Expand local file/directory paths into `SendItem` values so callers can
+    /// combine disk paths with in-memory sources in a single `send_items` call.
+    pub fn collect_send_items(paths: &[PathBuf]) -> Result<Vec<SendItem>> {
+        let (entries, sources) = expand_paths(paths)?;
+        let mut out = Vec::new();
+        for (e, s) in entries.into_iter().zip(sources) {
+            if !e.is_dir {
+                if let Some(source) = s {
+                    out.push(SendItem {
+                        rel_path: e.rel_path,
+                        size: e.size,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
     pub fn set_peer_manual_addr(
         &self,
         device_id: &str,
@@ -1111,13 +1209,35 @@ impl ServiceHandle {
         paths: Vec<PathBuf>,
         allow_upload: bool,
     ) -> Result<crate::webdrop::WebDropInfo> {
+        let options = crate::webdrop::WebDropOptions {
+            allow_upload,
+            ..Default::default()
+        };
+        self.start_web_drop_with_options(paths, options)
+    }
+    pub fn start_web_drop_with_options(
+        &self,
+        paths: Vec<PathBuf>,
+        options: crate::webdrop::WebDropOptions,
+    ) -> Result<crate::webdrop::WebDropInfo> {
         let files = crate::webdrop::collect_web_drop_files(&paths);
-        self.start_web_drop_files(files, allow_upload)
+        self.start_web_drop_files_with_options(files, options)
     }
     pub fn start_web_drop_files(
         &self,
         files: Vec<crate::webdrop::WebDropFile>,
         allow_upload: bool,
+    ) -> Result<crate::webdrop::WebDropInfo> {
+        let options = crate::webdrop::WebDropOptions {
+            allow_upload,
+            ..Default::default()
+        };
+        self.start_web_drop_files_with_options(files, options)
+    }
+    pub fn start_web_drop_files_with_options(
+        &self,
+        files: Vec<crate::webdrop::WebDropFile>,
+        options: crate::webdrop::WebDropOptions,
     ) -> Result<crate::webdrop::WebDropInfo> {
         self.stop_web_drop();
         let cfg = crate::webdrop::WebDropConfig {
@@ -1126,10 +1246,13 @@ impl ServiceHandle {
             port: 0,
             device_name: self.shared.current_name(),
             files,
-            allow_upload,
+            allow_upload: options.allow_upload,
+            allow_preview: options.allow_preview,
+            one_time: options.one_time,
+            pin: options.pin,
             downloads_dir: self.shared.resolve_receive_root("Web Guest"),
             receive_target: self.shared.config.receive_target.clone(),
-            idle_timeout: crate::webdrop::DEFAULT_IDLE_TIMEOUT,
+            idle_timeout: options.idle_timeout,
         };
         let sh = self.shared.clone();
         let token_slot = Arc::new(Mutex::new(String::new()));
@@ -1167,6 +1290,17 @@ impl ServiceHandle {
                         text,
                     });
                 }
+                crate::webdrop::WebDropEvent::Burned => {
+                    let my_tok = token_cb.lock().unwrap().clone();
+                    let mut slot = sh.web_drop.lock().unwrap();
+                    if slot.as_ref().is_some_and(|s| s.info().token == my_tok) {
+                        slot.take();
+                    }
+                    drop(slot);
+                    sh.emit(Event::WebDropStopped {
+                        reason: "burned".into(),
+                    });
+                }
                 crate::webdrop::WebDropEvent::Expired => {
                     let my_tok = token_cb.lock().unwrap().clone();
                     let mut slot = sh.web_drop.lock().unwrap();
@@ -1190,6 +1324,13 @@ impl ServiceHandle {
         *self.shared.web_drop.lock().unwrap() = Some(srv);
         self.shared.emit(Event::WebDropStarted(info.clone()));
         Ok(info)
+    }
+    pub fn web_drop_push_text(&self, text: String) -> Result<()> {
+        let guard = self.shared.web_drop.lock().unwrap();
+        let Some(srv) = guard.as_ref() else {
+            anyhow::bail!("Web Drop is not running");
+        };
+        srv.push_text(text)
     }
     pub fn stop_web_drop(&self) {
         if let Some(srv) = self.shared.web_drop.lock().unwrap().take() {
@@ -1242,6 +1383,7 @@ impl ServiceHandle {
             let _ = tx.send(OfferDecision {
                 accept: false,
                 trust_peer: false,
+                dest_override: None,
             });
         }
         let controls: Vec<Arc<TransferControl>> = self
@@ -1361,6 +1503,7 @@ impl Service {
             active_peers: Mutex::new(std::collections::HashSet::new()),
             next_transfer: AtomicU64::new(1),
             peers: Mutex::new(Vec::new()),
+            dnd: AtomicBool::new(false),
             refreshing: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             abort_handles: Mutex::new(Vec::new()),
@@ -1751,6 +1894,18 @@ async fn handle_hello<S>(
                 )
             }
         };
+    // Do Not Disturb gate rejects incoming offers before prompting or opening sockets.
+    if shared.dnd.load(Ordering::Acquire) {
+        let _ = write_message(
+            &mut stream,
+            &Message::Done {
+                ok: false,
+                message: Some("dnd".into()),
+            },
+        )
+        .await;
+        return;
+    }
     // Busy gate (keyed on verified device_id and released by RAII guard).
     // Allows up to `max_concurrent_incoming` distinct peers simultaneously while
     // rejecting duplicate concurrent sends from the same peer.
@@ -1939,6 +2094,7 @@ async fn session<S>(
         OfferDecision {
             accept: true,
             trust_peer: false,
+            dest_override: None,
         }
     } else {
         let (tx, rx) = oneshot::channel::<OfferDecision>();
@@ -1959,6 +2115,7 @@ async fn session<S>(
             .unwrap_or(OfferDecision {
                 accept: false,
                 trust_peer: false,
+                dest_override: None,
             });
         // Drop the pending entry on timeout (respond_offer removes it on response).
         shared.offers.lock().unwrap().remove(&transfer_id);
@@ -2017,7 +2174,11 @@ async fn session<S>(
         token,
         attach_rx,
         crate::transfer::DataPhaseOpts {
-            dest_root: shared.resolve_receive_root(&from_name),
+            dest_root: shared.resolve_receive_root_for(
+                &from_id,
+                &from_name,
+                decision.dest_override.as_deref(),
+            ),
             discard: shared.config.discard,
             progress: Some(progress),
             on_accepted: shared.config.on_accepted.clone(),
@@ -2092,7 +2253,9 @@ fn resolve_outbound_target(shared: &Shared, target_id: &str) -> Option<ResolvedT
 }
 
 fn friendly_outbound_error(err_msg: &str, is_paired: bool) -> String {
-    if err_msg.contains("paired_only") {
+    if err_msg.contains("dnd") {
+        "Peer has Do Not Disturb enabled".to_string()
+    } else if err_msg.contains("paired_only") {
         "Peer only accepts paired devices (switch visibility or pair via QR)".to_string()
     } else if !is_paired && err_msg.contains("unauthorized") {
         "Peer requires pairing or an aerodrop update".to_string()
@@ -2159,6 +2322,7 @@ async fn handle_text_drop<S>(
         OfferDecision {
             accept: true,
             trust_peer: false,
+            dest_override: None,
         }
     } else {
         let (tx, rx) = oneshot::channel::<OfferDecision>();
@@ -2179,6 +2343,7 @@ async fn handle_text_drop<S>(
             .unwrap_or(OfferDecision {
                 accept: false,
                 trust_peer: false,
+                dest_override: None,
             });
         shared.offers.lock().unwrap().remove(&transfer_id);
         decision
@@ -5792,6 +5957,89 @@ mod tests {
             a.handle.shutdown();
             b.handle.shutdown();
             c.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_dest_override_and_peer_receive_dir() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let b = start_node("Bob", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            let bob_id = b.handle.device_id();
+
+            let custom_dir = a.dir.path().join("from_bob");
+            a.handle
+                .set_peer_receive_dir(&bob_id, Some(custom_dir.clone()))
+                .unwrap();
+            a.accept.store(2, Ordering::SeqCst);
+
+            let f1 = b.dir.path().join("one.txt");
+            fs::write(&f1, b"custom-dest").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![f1]);
+            let (tid1, _, _) = wait_offer(&mut a.rx).await;
+            a.handle.respond_offer(tid1, true);
+            let (ok1, msg1) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok1, "{msg1}");
+            assert_eq!(fs::read(custom_dir.join("one.txt")).unwrap(), b"custom-dest");
+
+            let override_dir = a.dir.path().join("one_off");
+            let f2 = b.dir.path().join("two.txt");
+            fs::write(&f2, b"override-dest").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![f2]);
+            let (tid2, _, _) = wait_offer(&mut a.rx).await;
+            a.handle
+                .respond_offer_with_options(tid2, true, false, Some(override_dir.clone()));
+            let (ok2, msg2) = wait_finished(&mut a.rx, Direction::Incoming).await;
+            assert!(ok2, "{msg2}");
+            assert_eq!(
+                fs::read(override_dir.join("two.txt")).unwrap(),
+                b"override-dest"
+            );
+
+            a.handle.shutdown();
+            b.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dnd_rejects_offers_and_pair_with_uri_roundtrips() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+
+            let uri = a.handle.pairing_qr().uri;
+            b.handle.pair_with_uri(&uri).unwrap();
+            loop {
+                if let Event::Paired(info) = b.rx.recv().await.unwrap() {
+                    assert_eq!(info.device_id, a.handle.device_id());
+                    break;
+                }
+            }
+
+            a.handle.set_dnd(true);
+            assert!(a.handle.is_dnd());
+            let src = b.dir.path().join("quiet.txt");
+            fs::write(&src, b"shh").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(!ok);
+            assert!(msg.contains("Do Not Disturb"), "unexpected msg: {msg}");
+            assert_no_offer(&mut a.rx, Duration::from_millis(150)).await;
+
+            a.handle.set_dnd(false);
+            let src2 = b.dir.path().join("awake.txt");
+            fs::write(&src2, b"hi").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src2]);
+            let (ok2, msg2) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok2, "{msg2}");
+
+            a.handle.shutdown();
+            b.handle.shutdown();
         })
         .await
         .unwrap();

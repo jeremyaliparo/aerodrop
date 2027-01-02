@@ -1,16 +1,21 @@
+use crate::clipboard_guard;
 use crate::history::{self, HistoryDirection, HistoryKind};
 use crate::icons;
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::motion;
 use crate::notifications;
 use crate::os_integration::{self, InstanceMutex};
-use crate::state::{summarize_files, AppState, FileKind, OfferInfo, TextOfferInfo, ToastKind};
+use crate::state::{
+    summarize_files, AppState, FileKind, OfferInfo, QueuedSource, TextOfferInfo, ToastKind,
+};
 use crate::theme::{Palette, ThemeMode, UiPrefs};
-use crate::tray::{self, TrayAction, TrayController};
+use crate::tray::{self, TrayAction, TrayController, TrayDeviceItem, TrayState};
 use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
 use aerodrop_core::{
-    list_network_interfaces, parse_manual_addr, OrganizeMode, ReceiveMode, MAX_TEXT_DROP_BYTES,
+    available_disk_space, generate_random_pin, list_network_interfaces, parse_manual_addr,
+    BytesSource, OrganizeMode, PairingQr, ReceiveMode, SendItem, WebDropFile, WebDropOptions,
+    WebDropSource, MAX_TEXT_DROP_BYTES,
 };
 use aerodrop_core::update::{
     apply_staged_binary, check_for_update, download_and_verify_update, now_unix_secs,
@@ -124,10 +129,20 @@ pub struct AeroApp {
     reopening_window: bool,
     force_quit: Arc<AtomicBool>,
     qr_open: bool,
+    qr_tab: u8,
+    pair_uri_draft: String,
+    pair_uri_error: Option<String>,
+    queue_thumbs: std::collections::HashMap<u64, Arc<Image>>,
     web_drop_open: bool,
     web_drop_qr_image: Option<Arc<Image>>,
     web_drop_url_cached: String,
     web_drop_allow_upload: bool,
+    web_drop_allow_preview: bool,
+    web_drop_one_time: bool,
+    web_drop_pin_enabled: bool,
+    web_drop_pin_code: String,
+    web_drop_idle_secs: u64,
+    web_drop_note_draft: String,
     rename_open: bool,
     rename_draft: String,
     rename_error: Option<String>,
@@ -327,6 +342,7 @@ impl AeroApp {
                             *slot = Some(h.clone());
                         }
                         this.handle = Some(h);
+                        this.sync_tray();
                     }
                     Ok(Err(e)) => this.startup_error = Some(e),
                     Err(_) => {
@@ -406,15 +422,37 @@ impl AeroApp {
                                 pending_notifs.push((title, preview.clone()));
                             }
                             Event::TextReceived {
+                                from_device_id,
                                 from_name,
                                 text,
                                 ..
                             } => {
+                                let auto_copy = this
+                                    .state
+                                    .trusted
+                                    .iter()
+                                    .any(|t| t.device_id == *from_device_id && t.auto_copy_text);
+                                if auto_copy && !clipboard_guard::looks_like_secret_text(text) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    this.show_toast(
+                                        format!("Copied text from {from_name}"),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                }
                                 let preview: String = text.chars().take(120).collect();
                                 pending_notifs.push((
                                     format!("Text received from {from_name}"),
                                     preview,
                                 ));
+                            }
+                            Event::Paired(info) => {
+                                if this.qr_open && this.qr_tab == 1 {
+                                    this.qr_open = false;
+                                    this.pair_uri_draft.clear();
+                                    this.pair_uri_error = None;
+                                }
+                                let _ = info;
                             }
                             Event::WebDropActivity {
                                 direction,
@@ -432,7 +470,9 @@ impl AeroApp {
                         }
                         this.state.apply_event(ev, now);
                     }
+                    this.populate_offer_preflight();
                     this.state.tick(now);
+                    this.sync_tray();
 
                     if this.state.history_dirty {
                         this.state.history_dirty = false;
@@ -520,6 +560,25 @@ impl AeroApp {
                         TrayAction::OpenDownloads => {
                             open_folder(&this.downloads);
                         }
+                        TrayAction::SetReceiveMode(mode) => {
+                            this.set_receive_mode_explicit(mode, cx);
+                        }
+                        TrayAction::ToggleDnd => {
+                            this.toggle_dnd(cx);
+                        }
+                        TrayAction::SendClipboardTo(dev_id) => {
+                            this.send_clipboard_from_tray(dev_id, cx);
+                        }
+                        TrayAction::ToggleWebDrop => {
+                            this.toggle_web_drop_from_tray(cx);
+                        }
+                        TrayAction::CancelTransfer(tid) => {
+                            if let Some(h) = &this.handle {
+                                h.cancel_transfer(tid);
+                            }
+                            this.sync_tray();
+                            cx.notify();
+                        }
                         TrayAction::Quit => {
                             this.force_quit.store(true, Ordering::Release);
                             let _ = this.tray.take();
@@ -599,10 +658,20 @@ impl AeroApp {
             reopening_window: false,
             force_quit,
             qr_open: false,
+            qr_tab: 0,
+            pair_uri_draft: String::new(),
+            pair_uri_error: None,
+            queue_thumbs: std::collections::HashMap::new(),
             web_drop_open: false,
             web_drop_qr_image: None,
             web_drop_url_cached: String::new(),
             web_drop_allow_upload: true,
+            web_drop_allow_preview: false,
+            web_drop_one_time: false,
+            web_drop_pin_enabled: false,
+            web_drop_pin_code: String::new(),
+            web_drop_idle_secs: 15 * 60,
+            web_drop_note_draft: String::new(),
             rename_open: false,
             rename_draft: String::new(),
             rename_error: None,
@@ -638,18 +707,340 @@ impl AeroApp {
 
     fn cycle_receive_mode(&mut self, cx: &mut Context<Self>) {
         let next = self.state.receive_mode.next();
-        self.state.receive_mode = next;
-        self.prefs.receive_mode = next.persisted();
+        self.set_receive_mode_explicit(next, cx);
+    }
+
+    fn set_receive_mode_explicit(&mut self, mode: ReceiveMode, cx: &mut Context<Self>) {
+        self.state.receive_mode = mode;
+        self.prefs.receive_mode = mode.persisted();
         self.prefs.save(&self.config_dir);
         if let Some(h) = &self.handle {
-            h.set_receive_mode(next);
+            h.set_receive_mode(mode);
         }
-        let msg = match next {
+        self.sync_tray();
+        let msg = match mode {
             ReceiveMode::Everyone => "Visibility: Everyone (asks before accepting)",
             ReceiveMode::EveryoneTenMin => "Visibility: Everyone for 10 min (then Paired only)",
             ReceiveMode::PairedOnly => "Visibility: Paired only",
         };
         self.show_toast(msg, ToastKind::Info, cx);
+    }
+
+    fn toggle_dnd(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.dnd;
+        self.state.dnd = next;
+        if let Some(h) = &self.handle {
+            h.set_dnd(next);
+        }
+        self.sync_tray();
+        let msg = if next {
+            "Do Not Disturb enabled (incoming offers muted)"
+        } else {
+            "Do Not Disturb disabled"
+        };
+        self.show_toast(msg, ToastKind::Info, cx);
+    }
+
+    fn sync_tray(&mut self) {
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let active = self.state.transfers.iter().find(|t| t.finished.is_none());
+        let (active_summary, active_transfer_id) = match active {
+            Some(t) => {
+                let verb = if t.direction == Direction::Incoming {
+                    "Receiving"
+                } else {
+                    "Sending"
+                };
+                let pct = t.percent();
+                let spd = t.speed_mbps(now);
+                (
+                    Some(format!("{verb} {pct:.0}% · {spd:.1} MB/s")),
+                    Some(t.id),
+                )
+            }
+            None => (None, None),
+        };
+        let online_devices = self
+            .state
+            .trusted
+            .iter()
+            .filter(|d| self.state.is_online(&d.device_id))
+            .map(|d| TrayDeviceItem {
+                device_id: d.device_id.clone(),
+                name: d.name.clone(),
+            })
+            .collect();
+        tray.sync(&TrayState {
+            receive_mode: self.state.receive_mode,
+            dnd: self.state.dnd,
+            web_drop_active: self.state.web_drop.is_some(),
+            online_devices,
+            active_summary,
+            active_transfer_id,
+        });
+    }
+
+    fn send_clipboard_from_tray(&mut self, target_id: String, cx: &mut Context<Self>) {
+        let Some(h) = self.handle.clone() else {
+            notifications::notify_async("aerodrop", "Service is still starting");
+            return;
+        };
+        if clipboard_guard::is_clipboard_sensitive() {
+            let msg = "Clipboard marked sensitive; skipped sending";
+            self.show_toast(msg, ToastKind::Warning, cx);
+            notifications::notify_async("aerodrop", msg);
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            notifications::notify_async("aerodrop", "Clipboard is empty");
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut clip_img: Option<Image> = None;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(ext) => paths.extend(ext.0.iter().cloned()),
+                ClipboardEntry::Image(im) if clip_img.is_none() => clip_img = Some(im.clone()),
+                _ => {}
+            }
+        }
+        let target_label = self.state.display_target(&target_id);
+        if !paths.is_empty() {
+            self.state.record_outbound_paths(&target_id, paths.clone());
+            h.send_files(target_id, paths);
+            notifications::notify_async("aerodrop", format!("Sending clipboard files to {target_label}"));
+        } else if let Some(im) = clip_img {
+            let name = clipboard_image_filename(im.format);
+            let size = im.bytes.len() as u64;
+            h.send_items(
+                target_id,
+                vec![SendItem {
+                    rel_path: name,
+                    size,
+                    source: Arc::new(BytesSource::new(im.bytes)),
+                }],
+            );
+            notifications::notify_async("aerodrop", format!("Sending screenshot to {target_label}"));
+        } else if let Some(text) = item.text().filter(|t| !t.trim().is_empty()) {
+            h.send_text(target_id, text);
+            notifications::notify_async("aerodrop", format!("Sending clipboard text to {target_label}"));
+        } else {
+            notifications::notify_async("aerodrop", "Clipboard has nothing sendable");
+        }
+        cx.notify();
+    }
+
+    fn toggle_web_drop_from_tray(&mut self, cx: &mut Context<Self>) {
+        if self.state.web_drop.is_some() {
+            if let Some(h) = &self.handle {
+                h.stop_web_drop();
+            }
+            self.state.web_drop = None;
+            self.sync_tray();
+            cx.notify();
+            return;
+        }
+        self.start_or_restart_web_drop(cx);
+        if let Some(info) = &self.state.web_drop {
+            cx.write_to_clipboard(ClipboardItem::new_string(info.url.clone()));
+            let body = if let Some(pin) = &info.pin {
+                format!("Link copied (PIN: {pin})")
+            } else {
+                "Guest Web Drop link copied to clipboard".to_string()
+            };
+            self.show_toast(body.clone(), ToastKind::Success, cx);
+            notifications::notify_async("Guest Web Drop started", body);
+        }
+    }
+
+    fn populate_offer_preflight(&mut self) {
+        let Some(offer) = self.state.offer.as_mut() else {
+            return;
+        };
+        if !offer.dest_dir.as_os_str().is_empty() {
+            return;
+        }
+        let peer_dir = self
+            .state
+            .trusted
+            .iter()
+            .find(|t| t.device_id == offer.from_device_id)
+            .and_then(|t| t.receive_dir.clone());
+        let dest = peer_dir.unwrap_or_else(|| self.downloads.clone());
+        offer.free_bytes = available_disk_space(&dest);
+        offer.dest_dir = dest;
+    }
+
+    fn send_queued_items_to(&mut self, target_id: String, cx: &mut Context<Self>) {
+        let Some(h) = self.handle.clone() else {
+            self.show_toast("Starting…", ToastKind::Warning, cx);
+            return;
+        };
+        let items = self.state.take_queue_items();
+        if items.is_empty() {
+            return;
+        }
+        let has_mem = items
+            .iter()
+            .any(|q| matches!(q.source, QueuedSource::Bytes(_)));
+        for q in &items {
+            self.queue_thumbs.remove(&q.id);
+        }
+        if !has_mem {
+            let paths: Vec<PathBuf> = items
+                .into_iter()
+                .filter_map(|q| match q.source {
+                    QueuedSource::Path(p) => Some(p),
+                    QueuedSource::Bytes(_) => None,
+                })
+                .collect();
+            self.state.record_outbound_paths(&target_id, paths.clone());
+            h.send_files(target_id, paths);
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut send_items = Vec::new();
+                    for q in items {
+                        match q.source {
+                            QueuedSource::Path(p) => {
+                                let expanded =
+                                    aerodrop_core::ServiceHandle::collect_send_items(&[p])?;
+                                send_items.extend(expanded);
+                            }
+                            QueuedSource::Bytes(data) => {
+                                let size = data.len() as u64;
+                                send_items.push(SendItem {
+                                    rel_path: q.name,
+                                    size,
+                                    source: Arc::new(BytesSource::from_arc(data)),
+                                });
+                            }
+                        }
+                    }
+                    Ok::<Vec<SendItem>, anyhow::Error>(send_items)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match built {
+                Ok(si) => {
+                    h.send_items(target_id, si);
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.show_toast(format!("Send failed: {e:#}"), ToastKind::Error, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn accept_offer_to_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(offer) = self.state.offer.clone() else {
+            return;
+        };
+        let opt_in = self.offer_auto_accept;
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new().pick_folder().await;
+            let Some(folder) = picked else { return };
+            let dest = folder.path().to_path_buf();
+            let _ = this.update(cx, |this, cx| {
+                if let Some(h) = &this.handle {
+                    if offer.is_paired && opt_in {
+                        let _ = h.set_auto_accept(&offer.from_device_id, true);
+                    }
+                    h.respond_offer_with_options(
+                        offer.transfer_id,
+                        true,
+                        !offer.is_paired && opt_in,
+                        Some(dest),
+                    );
+                    this.state.clear_offer();
+                    this.offer_auto_accept = false;
+                    this.populate_offer_preflight();
+                    if this.state.offer.is_some() {
+                        this.ensure_offer_ticker(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_peer_receive_dir_async(&mut self, device_id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new().pick_folder().await;
+            let Some(folder) = picked else { return };
+            let path = folder.path().to_path_buf();
+            let _ = this.update(cx, |this, cx| {
+                if let Some(h) = &this.handle {
+                    match h.set_peer_receive_dir(&device_id, Some(path.clone())) {
+                        Ok(()) => {
+                            this.show_toast(
+                                format!("Receive folder set to {}", path.display()),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            this.show_toast(format!("{e:#}"), ToastKind::Error, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_pair_uri(&mut self, cx: &mut Context<Self>) {
+        let raw = self.pair_uri_draft.trim().to_string();
+        if raw.is_empty() {
+            self.pair_uri_error = Some("Paste an aerodrop:// pairing URI first".into());
+            cx.notify();
+            return;
+        }
+        let Some(h) = &self.handle else {
+            self.pair_uri_error = Some("Service is still starting".into());
+            cx.notify();
+            return;
+        };
+        match h.pair_with_uri(&raw) {
+            Ok(()) => {
+                self.pair_uri_error = None;
+                self.show_toast("Pairing requested…", ToastKind::Info, cx);
+            }
+            Err(e) => {
+                self.pair_uri_error = Some(format!("{e:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn push_web_drop_note(&mut self, cx: &mut Context<Self>) {
+        let draft = self.web_drop_note_draft.clone();
+        if draft.trim().is_empty() {
+            return;
+        }
+        let Some(h) = &self.handle else {
+            return;
+        };
+        match h.web_drop_push_text(draft) {
+            Ok(()) => {
+                self.web_drop_note_draft.clear();
+                self.show_toast("Sent note to Web Drop guests", ToastKind::Success, cx);
+            }
+            Err(e) => {
+                self.show_toast(format!("{e:#}"), ToastKind::Error, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn send_paths_to(&mut self, target_id: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -966,8 +1357,10 @@ impl AeroApp {
                     let has_active = this.state.transfers.iter().any(|t| t.finished.is_none());
                     if !has_active {
                         this.transfer_ticker_running = false;
+                        this.sync_tray();
                         return false;
                     }
+                    this.sync_tray();
                     cx.notify();
                     true
                 })
@@ -1098,6 +1491,7 @@ impl AeroApp {
                 }
                 self.state.clear_offer();
                 self.offer_auto_accept = false;
+                self.populate_offer_preflight();
                 if self.state.offer.is_some() {
                     self.ensure_offer_ticker(cx);
                 }
@@ -1172,11 +1566,51 @@ impl AeroApp {
             self.show_toast("Service still starting…", ToastKind::Warning, cx);
             return;
         };
-        let paths: Vec<PathBuf> = self.state.queue.iter().map(|q| q.path.clone()).collect();
-        match h.start_web_drop(paths, self.web_drop_allow_upload) {
+        let mut files: Vec<WebDropFile> = Vec::new();
+        for q in &self.state.queue {
+            match &q.source {
+                QueuedSource::Path(p) => {
+                    let mut expanded =
+                        aerodrop_core::collect_web_drop_files(std::slice::from_ref(p));
+                    for mut wf in expanded.drain(..) {
+                        wf.id = files.len();
+                        files.push(wf);
+                    }
+                }
+                QueuedSource::Bytes(data) => {
+                    files.push(WebDropFile {
+                        id: files.len(),
+                        name: q.name.clone(),
+                        size: data.len() as u64,
+                        source: WebDropSource::Stream(Arc::new(BytesSource::from_arc(data.clone()))),
+                    });
+                }
+            }
+        }
+        let pin = if self.web_drop_pin_enabled {
+            if self.web_drop_pin_code.len() != 4 {
+                self.web_drop_pin_code = generate_random_pin();
+            }
+            Some(self.web_drop_pin_code.clone())
+        } else {
+            None
+        };
+        let options = WebDropOptions {
+            allow_upload: self.web_drop_allow_upload,
+            allow_preview: self.web_drop_allow_preview,
+            one_time: self.web_drop_one_time,
+            pin,
+            idle_timeout: if self.web_drop_idle_secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(self.web_drop_idle_secs))
+            },
+        };
+        match h.start_web_drop_files_with_options(files, options) {
             Ok(info) => {
                 self.state.web_drop = Some(info);
                 self.ensure_web_drop_qr_image();
+                self.sync_tray();
                 cx.notify();
             }
             Err(e) => {
@@ -1419,6 +1853,98 @@ impl AeroApp {
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.qr_open && self.qr_tab == 1 {
+            if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        for ch in text.chars() {
+                            if !ch.is_control() && self.pair_uri_draft.len() < 1024 {
+                                self.pair_uri_draft.push(ch);
+                            }
+                        }
+                        self.pair_uri_error = None;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => {
+                    self.qr_open = false;
+                    self.pair_uri_error = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    self.submit_pair_uri(cx);
+                }
+                "backspace" => {
+                    if ks.modifiers.control {
+                        self.pair_uri_draft.clear();
+                    } else {
+                        self.pair_uri_draft.pop();
+                    }
+                    self.pair_uri_error = None;
+                    cx.notify();
+                }
+                _ => {
+                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                        if let Some(ch_str) = &ks.key_char {
+                            if self.pair_uri_draft.len() + ch_str.len() <= 1024 {
+                                self.pair_uri_draft.push_str(ch_str);
+                                self.pair_uri_error = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if self.web_drop_open && self.state.web_drop.is_some() {
+            if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        if self.web_drop_note_draft.len() + text.len() <= MAX_TEXT_DROP_BYTES {
+                            self.web_drop_note_draft.push_str(&text);
+                        }
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => {
+                    self.web_drop_open = false;
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    self.push_web_drop_note(cx);
+                    return;
+                }
+                "backspace" => {
+                    if ks.modifiers.control {
+                        self.web_drop_note_draft.clear();
+                    } else {
+                        self.web_drop_note_draft.pop();
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                        if let Some(ch_str) = &ks.key_char {
+                            if self.web_drop_note_draft.len() + ch_str.len() <= MAX_TEXT_DROP_BYTES
+                            {
+                                self.web_drop_note_draft.push_str(ch_str);
+                                cx.notify();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if self.manual_ip_target_id.is_some() {
             if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
                 if let Some(item) = cx.read_from_clipboard() {
@@ -1584,9 +2110,16 @@ impl AeroApp {
                 "v" | "V" => {
                     if let Some(item) = cx.read_from_clipboard() {
                         let mut paths = Vec::new();
+                        let mut clip_img: Option<Image> = None;
                         for entry in item.entries() {
-                            if let ClipboardEntry::ExternalPaths(ext) = entry {
-                                paths.extend(ext.0.iter().cloned());
+                            match entry {
+                                ClipboardEntry::ExternalPaths(ext) => {
+                                    paths.extend(ext.0.iter().cloned());
+                                }
+                                ClipboardEntry::Image(im) if clip_img.is_none() => {
+                                    clip_img = Some(im.clone());
+                                }
+                                _ => {}
                             }
                         }
                         if !paths.is_empty() {
@@ -1597,9 +2130,38 @@ impl AeroApp {
                                 ToastKind::Info,
                                 cx,
                             );
+                        } else if let Some(im) = clip_img {
+                            let name = clipboard_image_filename(im.format);
+                            let sz = im.bytes.len() as u64;
+                            let id = self.state.add_memory_item(
+                                name,
+                                im.bytes.clone(),
+                                FileKind::Image,
+                            );
+                            self.queue_thumbs.insert(id, Arc::new(im));
+                            self.show_toast(
+                                format!("Pasted screenshot ({}) from clipboard", fmt_bytes(sz)),
+                                ToastKind::Success,
+                                cx,
+                            );
+                            cx.notify();
                         } else if let Some(text) = item.text() {
-                            if !text.trim().is_empty() {
-                                self.open_text_composer(text, cx);
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                if PairingQr::parse(trimmed).is_ok() {
+                                    self.pair_uri_draft = trimmed.to_string();
+                                    self.pair_uri_error = None;
+                                    self.qr_tab = 1;
+                                    self.qr_open = true;
+                                    self.show_toast(
+                                        "Pairing URI detected: confirm to pair",
+                                        ToastKind::Info,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                } else {
+                                    self.open_text_composer(text, cx);
+                                }
                             }
                         }
                     }
@@ -2057,6 +2619,27 @@ impl AeroApp {
             );
         }
 
+        if self.state.dnd {
+            bar = bar.child(
+                div()
+                    .id("tb-dnd-pill")
+                    .cursor_pointer()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(pal.status_warning_soft)
+                    .border_1()
+                    .border_color(pal.status_warning)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.status_warning)
+                    .child("DND")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_dnd(cx);
+                    })),
+            );
+        }
+
         bar.child(
             div()
                 .window_control_area(WindowControlArea::Drag)
@@ -2345,6 +2928,7 @@ impl AeroApp {
                     .child("Clear")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.clear_queue();
+                        this.queue_thumbs.clear();
                         cx.notify();
                     })),
             );
@@ -2436,6 +3020,7 @@ impl AeroApp {
                         };
                         let item_id = item.id;
                         let icon = file_kind_icon(item.kind);
+                        let thumb = this.queue_thumbs.get(&item_id).cloned();
                         let sz_label = if item.sizing {
                             "measuring…".to_string()
                         } else {
@@ -2460,16 +3045,22 @@ impl AeroApp {
                                         .size(px(24.))
                                         .rounded_md()
                                         .bg(pal.accent_soft)
+                                        .overflow_hidden()
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .flex_none()
-                                        .child(
-                                            svg()
+                                        .child(match thumb {
+                                            Some(im) => img(im)
+                                                .size(px(24.))
+                                                .rounded_md()
+                                                .into_any_element(),
+                                            None => svg()
                                                 .data(icon)
                                                 .size(px(13.))
-                                                .text_color(pal.accent_primary),
-                                        ),
+                                                .text_color(pal.accent_primary)
+                                                .into_any_element(),
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -2509,6 +3100,7 @@ impl AeroApp {
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.state.remove_queue_by_id(item_id);
+                                            this.queue_thumbs.remove(&item_id);
                                             cx.notify();
                                         })),
                                 ),
@@ -3360,14 +3952,18 @@ impl AeroApp {
             let confirming_forget = self.forget_confirm_id.as_deref() == Some(dev.device_id.as_str());
             let target_id = dev.device_id.clone();
             let drop_target_id = dev.device_id.clone();
+            let text_target_id = dev.device_id.clone();
             let aa_target = dev.device_id.clone();
             let aa_on = dev.auto_accept;
             let forget_target = dev.device_id.clone();
             let ip_target_id = dev.device_id.clone();
             let ip_target_name = dev.name.clone();
             let ip_current = dev.manual_addr.map(|a| a.to_string()).unwrap_or_default();
+            let has_custom_opts =
+                dev.manual_addr.is_some() || dev.receive_dir.is_some() || dev.auto_copy_text;
             let card_id = gpui::ElementId::Name(format!("paired-card-{}", dev.device_id).into());
             let send_id = gpui::ElementId::Name(format!("send-{}", dev.device_id).into());
+            let text_id = gpui::ElementId::Name(format!("paired-text-{}", dev.device_id).into());
             let aa_id = gpui::ElementId::Name(format!("aa-{}", dev.device_id).into());
             let thumb_id = gpui::ElementId::Name(format!("aa-thumb-{}", dev.device_id).into());
             let ip_id = gpui::ElementId::Name(format!("ip-{}", dev.device_id).into());
@@ -3380,15 +3976,7 @@ impl AeroApp {
                     .text_xs()
                     .child("Send")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        match &this.handle {
-                            Some(h) => {
-                                let paths = this.state.take_queue();
-                                this.state.record_outbound_paths(&target_id, paths.clone());
-                                h.send_files(target_id.clone(), paths);
-                            }
-                            None => this.show_toast("Starting…", ToastKind::Warning, cx),
-                        }
-                        cx.notify();
+                        this.send_queued_items_to(target_id.clone(), cx);
                     }))
             } else if queue_nonempty {
                 secondary_btn(send_id, pal)
@@ -3397,15 +3985,7 @@ impl AeroApp {
                     .text_xs()
                     .child("Send")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        match &this.handle {
-                            Some(h) => {
-                                let paths = this.state.take_queue();
-                                this.state.record_outbound_paths(&target_id, paths.clone());
-                                h.send_files(target_id.clone(), paths);
-                            }
-                            None => this.show_toast("Starting…", ToastKind::Warning, cx),
-                        }
-                        cx.notify();
+                        this.send_queued_items_to(target_id.clone(), cx);
                     }))
             } else {
                 // Smart shortcut: no dead disabled button when queue is empty!
@@ -3591,31 +4171,45 @@ impl AeroApp {
                                     .items_center()
                                     .gap_1p5()
                                     .child(
+                                        secondary_btn(text_id, pal)
+                                            .px_2()
+                                            .py(px(2.))
+                                            .text_xs()
+                                            .child("Text")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_text_composer_for(
+                                                    Some(text_target_id.clone()),
+                                                    String::new(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
                                         div()
                                             .id(ip_id)
                                             .cursor_pointer()
                                             .px_2()
                                             .py(px(2.))
                                             .rounded_md()
-                                            .bg(if dev.manual_addr.is_some() {
+                                            .bg(if has_custom_opts {
                                                 pal.accent_soft
                                             } else {
                                                 pal.bg_elevated
                                             })
                                             .border_1()
-                                            .border_color(if dev.manual_addr.is_some() {
+                                            .border_color(if has_custom_opts {
                                                 pal.accent_primary
                                             } else {
                                                 pal.border_subtle
                                             })
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if dev.manual_addr.is_some() {
+                                            .text_color(if has_custom_opts {
                                                 pal.accent_cyan
                                             } else {
                                                 pal.text_secondary
                                             })
-                                            .child("IP")
+                                            .child("Options")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.manual_ip_target_id = Some(ip_target_id.clone());
                                                 this.manual_ip_target_name = ip_target_name.clone();
@@ -3697,15 +4291,7 @@ impl AeroApp {
                         .text_xs()
                         .child("Send")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            match &this.handle {
-                                Some(h) => {
-                                    let paths = this.state.take_queue();
-                                    this.state.record_outbound_paths(&target_id, paths.clone());
-                                    h.send_files(target_id.clone(), paths);
-                                }
-                                None => this.show_toast("Starting…", ToastKind::Warning, cx),
-                            }
-                            cx.notify();
+                            this.send_queued_items_to(target_id.clone(), cx);
                         }))
                 } else {
                     primary_btn(send_id, pal)
@@ -3876,23 +4462,92 @@ impl AeroApp {
             .map(|w| w.url.clone())
             .unwrap_or_else(|| "Not running".to_string());
         let url_to_copy = info.as_ref().map(|w| w.url.clone());
+        let active_pin = info.as_ref().and_then(|w| w.pin.clone());
+        let timeout_label = match self.web_drop_idle_secs {
+            300 => "5 min",
+            900 => "15 min",
+            3600 => "1 hour",
+            _ => "No timeout",
+        };
         let summary = match &info {
             Some(w) if w.files_count > 0 => format!(
-                "Sharing {} file(s) ({}) · 15 min idle timeout",
+                "Sharing {} file(s) ({}) · {}",
                 w.files_count,
-                fmt_bytes(w.total_bytes)
+                fmt_bytes(w.total_bytes),
+                if w.one_time {
+                    "One-time link"
+                } else {
+                    timeout_label
+                }
             ),
-            Some(_) => "Receive-only session · 15 min idle timeout".to_string(),
+            Some(_) => format!("Receive-only session · {timeout_label}"),
             None => "Start a temporary LAN link for any browser.".to_string(),
         };
         let queue_len = self.state.queue.len();
         let allow_upload = self.web_drop_allow_upload;
+        let allow_preview = self.web_drop_allow_preview;
+        let one_time = self.web_drop_one_time;
+        let pin_on = self.web_drop_pin_enabled;
+        let pin_display = if self.web_drop_pin_code.len() == 4 {
+            self.web_drop_pin_code.clone()
+        } else {
+            "----".to_string()
+        };
+        let note_display = if self.web_drop_note_draft.is_empty() {
+            "Type a note or link for guests…".to_string()
+        } else {
+            format!("{}|", self.web_drop_note_draft)
+        };
+        let note_empty = self.web_drop_note_draft.is_empty();
+
+        let wd_toggle = |id: &'static str, label: &'static str, on: bool| {
+            div()
+                .id(id)
+                .w_full()
+                .cursor_pointer()
+                .rounded_xl()
+                .border_1()
+                .border_color(pal.border_subtle)
+                .bg(pal.bg_subtle)
+                .px_3()
+                .py_1p5()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(32.))
+                        .h(px(18.))
+                        .rounded_full()
+                        .bg(if on { pal.accent_primary } else { pal.track })
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .left(px(if on { 16. } else { 2. }))
+                                .size(px(14.))
+                                .rounded_full()
+                                .bg(rgb(0xFFFFFF)),
+                        ),
+                )
+        };
 
         div()
             .id("web-drop-scrim")
             .occlude()
             .absolute()
             .inset_0()
+            .px_4()
+            .py_6()
             .bg(pal.scrim)
             .flex()
             .items_center()
@@ -3904,7 +4559,9 @@ impl AeroApp {
             .child(
                 div()
                     .occlude()
-                    .w(px(380.))
+                    .w(px(400.))
+                    .max_h_full()
+                    .overflow_hidden()
                     .rounded_2xl()
                     .border_1()
                     .border_color(pal.border_strong)
@@ -3912,8 +4569,7 @@ impl AeroApp {
                     .p_5()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .shadow_lg()
                     .child(
                         div()
@@ -3958,109 +4614,240 @@ impl AeroApp {
                     )
                     .child(
                         div()
-                            .relative()
-                            .p_3()
-                            .rounded_2xl()
-                            .bg(rgb(0xFFFFFF))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(match &self.web_drop_qr_image {
-                                Some(im) if info.is_some() => {
-                                    img(im.clone()).size(px(176.)).into_any_element()
-                                }
-                                _ => div()
-                                    .size(px(176.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(rgb(0x475569))
-                                    .child("Starting Web Drop…")
-                                    .into_any_element(),
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .size(px(34.))
-                                    .rounded_lg()
-                                    .bg(rgb(0xFFFFFF))
-                                    .p_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(img(self.brand_image.clone()).size(px(26.)).rounded(px(6.))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .bg(pal.bg_subtle)
-                            .px_3()
-                            .py_2()
+                            .id("wd-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pr_1()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.text_primary)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(url_text),
-                            )
-                            .child(div().text_xs().text_color(pal.text_muted).child(summary)),
-                    )
-                    .child(
-                        div()
-                            .id("wd-allow-upload")
-                            .w_full()
-                            .cursor_pointer()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .bg(pal.bg_subtle)
-                            .px_3()
-                            .py_2()
-                            .flex()
-                            .flex_row()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text_primary)
-                                    .child("Allow guest uploads & text"),
-                            )
+                            .gap_2()
                             .child(
                                 div()
                                     .relative()
-                                    .w(px(32.))
-                                    .h(px(18.))
-                                    .rounded_full()
-                                    .bg(if allow_upload {
-                                        pal.accent_primary
-                                    } else {
-                                        pal.track
+                                    .p_2p5()
+                                    .rounded_2xl()
+                                    .bg(rgb(0xFFFFFF))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(match &self.web_drop_qr_image {
+                                        Some(im) if info.is_some() => {
+                                            img(im.clone()).size(px(148.)).into_any_element()
+                                        }
+                                        _ => div()
+                                            .size(px(148.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(rgb(0x475569))
+                                            .child("Starting Web Drop…")
+                                            .into_any_element(),
                                     })
                                     .child(
                                         div()
                                             .absolute()
-                                            .top(px(2.))
-                                            .left(px(if allow_upload { 16. } else { 2. }))
-                                            .size(px(14.))
-                                            .rounded_full()
-                                            .bg(rgb(0xFFFFFF)),
+                                            .size(px(30.))
+                                            .rounded_lg()
+                                            .bg(rgb(0xFFFFFF))
+                                            .p_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(self.brand_image.clone())
+                                                    .size(px(22.))
+                                                    .rounded(px(5.)),
+                                            ),
                                     ),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.web_drop_allow_upload = !this.web_drop_allow_upload;
-                                this.start_or_restart_web_drop(cx);
-                            })),
+                            .when_some(active_pin, |el, p| {
+                                el.child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(pal.accent_soft)
+                                        .border_1()
+                                        .border_color(pal.accent_primary)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent_cyan)
+                                        .child(format!("Session PIN: {p}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_primary)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(url_text),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(pal.text_muted).child(summary),
+                                    ),
+                            )
+                            .when(info.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(pal.border_subtle)
+                                                .bg(pal.bg_subtle)
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .text_xs()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(if note_empty {
+                                                    pal.text_muted
+                                                } else {
+                                                    pal.text_primary
+                                                })
+                                                .child(note_display),
+                                        )
+                                        .child(
+                                            primary_btn("wd-note-send", pal)
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .text_xs()
+                                                .child("Push")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.push_web_drop_note(cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
+                                wd_toggle("wd-allow-upload", "Allow guest uploads & text", allow_upload)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.web_drop_allow_upload = !this.web_drop_allow_upload;
+                                        this.start_or_restart_web_drop(cx);
+                                    })),
+                            )
+                            .child(
+                                wd_toggle("wd-allow-preview", "Allow media preview & streaming", allow_preview)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.web_drop_allow_preview = !this.web_drop_allow_preview;
+                                        this.start_or_restart_web_drop(cx);
+                                    })),
+                            )
+                            .child(
+                                wd_toggle("wd-one-time", "One-time burn after download", one_time)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.web_drop_one_time = !this.web_drop_one_time;
+                                        this.start_or_restart_web_drop(cx);
+                                    })),
+                            )
+                            .child(
+                                wd_toggle(
+                                    "wd-pin-toggle",
+                                    if pin_on {
+                                        "Require 4-digit PIN (active)"
+                                    } else {
+                                        "Require 4-digit PIN"
+                                    },
+                                    pin_on,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.web_drop_pin_enabled = !this.web_drop_pin_enabled;
+                                    if this.web_drop_pin_enabled {
+                                        this.web_drop_pin_code = generate_random_pin();
+                                    }
+                                    this.start_or_restart_web_drop(cx);
+                                })),
+                            )
+                            .when(pin_on, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_2()
+                                        .text_xs()
+                                        .text_color(pal.text_muted)
+                                        .child(format!("Current PIN: {pin_display}"))
+                                        .child(
+                                            div()
+                                                .id("wd-pin-regen")
+                                                .cursor_pointer()
+                                                .text_color(pal.accent_cyan)
+                                                .child("New PIN")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.web_drop_pin_code = generate_random_pin();
+                                                    this.start_or_restart_web_drop(cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("wd-timeout-cycle")
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .px_3()
+                                    .py_1p5()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .child("Idle timeout"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_full()
+                                            .bg(pal.accent_soft)
+                                            .text_xs()
+                                            .text_color(pal.accent_cyan)
+                                            .child(timeout_label),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.web_drop_idle_secs = match this.web_drop_idle_secs {
+                                            300 => 900,
+                                            900 => 3600,
+                                            3600 => 0,
+                                            _ => 300,
+                                        };
+                                        this.start_or_restart_web_drop(cx);
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -4136,6 +4923,7 @@ impl AeroApp {
                                         }
                                         this.state.web_drop = None;
                                         this.web_drop_open = false;
+                                        this.sync_tray();
                                         cx.notify();
                                     })),
                             )
@@ -4162,6 +4950,22 @@ impl AeroApp {
             .map(|q| q.addr.to_string())
             .unwrap_or_else(|| "Preparing…".to_string());
         let uri_to_copy = self.state.qr.as_ref().map(|q| q.uri.clone());
+        let tab = self.qr_tab;
+        let parsed_preview = if tab == 1 && !self.pair_uri_draft.trim().is_empty() {
+            PairingQr::parse(self.pair_uri_draft.trim()).ok()
+        } else {
+            None
+        };
+        let draft_display = if self.pair_uri_draft.is_empty() {
+            "aerodrop://pair?...".to_string()
+        } else {
+            let truncated: String = self.pair_uri_draft.chars().take(64).collect();
+            if self.pair_uri_draft.chars().count() > 64 {
+                format!("{truncated}…|")
+            } else {
+                format!("{truncated}|")
+            }
+        };
 
         div()
             .id("qr-scrim")
@@ -4179,7 +4983,7 @@ impl AeroApp {
             .child(
                 div()
                     .occlude()
-                    .w(px(340.))
+                    .w(px(360.))
                     .rounded_2xl()
                     .border_1()
                     .border_color(pal.border_strong)
@@ -4212,7 +5016,11 @@ impl AeroApp {
                                         div()
                                             .text_xs()
                                             .text_color(pal.text_muted)
-                                            .child("Scan with aerodrop on your phone"),
+                                            .child(if tab == 0 {
+                                                "Scan with aerodrop on your phone"
+                                            } else {
+                                                "Paste another device's aerodrop:// URI"
+                                            }),
                                     ),
                             )
                             .child(
@@ -4231,122 +5039,290 @@ impl AeroApp {
                                     })),
                             ),
                     )
-                    // Always-white high-contrast QR plate (works reliably in dark & light modes).
-                    .child(
-                        div()
-                            .relative()
-                            .p_3()
-                            .rounded_2xl()
-                            .bg(rgb(0xFFFFFF))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(match &self.qr_image {
-                                Some(im) => img(im.clone()).size(px(176.)).into_any_element(),
-                                None => div()
-                                    .size(px(176.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(rgb(0x475569))
-                                    .child("QR unavailable")
-                                    .into_any_element(),
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .size(px(34.))
-                                    .rounded_lg()
-                                    .bg(rgb(0xFFFFFF))
-                                    .p_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(img(self.brand_image.clone()).size(px(26.)).rounded(px(6.))),
-                            ),
-                    )
                     .child(
                         div()
                             .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .p_1()
                             .rounded_xl()
+                            .bg(pal.bg_subtle)
                             .border_1()
                             .border_color(pal.border_subtle)
-                            .bg(pal.bg_subtle)
-                            .px_3()
-                            .py_2()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(pal.text_secondary).child(addr_text))
-                            .child(div().text_color(pal.status_online).child("TLS pinned")),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
                             .child(
-                                secondary_btn("qr-copy", pal)
+                                div()
+                                    .id("qr-tab-show")
                                     .flex_1()
+                                    .cursor_pointer()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .bg(if tab == 0 {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.bg_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
                                     .justify_center()
                                     .text_xs()
-                                    .child(
-                                        svg()
-                                            .data(icons::ICON_COPY)
-                                            .size(px(13.))
-                                            .text_color(pal.text_primary),
-                                    )
-                                    .child("Copy URI")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(uri) = &uri_to_copy {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                uri.clone(),
-                                            ));
-                                            this.show_toast(
-                                                "Copied pairing URI",
-                                                ToastKind::Success,
-                                                cx,
-                                            );
-                                        }
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if tab == 0 {
+                                        rgb(0xFFFFFF).into()
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .child("Show my QR")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.qr_tab = 0;
+                                        cx.notify();
                                     })),
                             )
                             .child(
-                                primary_btn("qr-refresh", pal)
+                                div()
+                                    .id("qr-tab-uri")
                                     .flex_1()
+                                    .cursor_pointer()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .bg(if tab == 1 {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.bg_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
                                     .justify_center()
                                     .text_xs()
-                                    .child(
-                                        svg()
-                                            .data(icons::ICON_REFRESH)
-                                            .size(px(13.))
-                                            .text_color(rgb(0xFFFFFF)),
-                                    )
-                                    .child("New code")
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if tab == 1 {
+                                        rgb(0xFFFFFF).into()
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .child("Pair with URI")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        match &this.handle {
-                                            Some(h) => {
-                                                let info = h.refresh_pair_token();
-                                                this.state.qr = Some(info);
-                                                this.show_toast(
-                                                    "Pair token rotated",
-                                                    ToastKind::Info,
-                                                    cx,
-                                                );
-                                            }
-                                            None => this.show_toast(
-                                                "Starting…",
-                                                ToastKind::Warning,
-                                                cx,
-                                            ),
-                                        }
+                                        this.qr_tab = 1;
+                                        this.pair_uri_error = None;
                                         cx.notify();
                                     })),
                             ),
-                    ),
+                    )
+                    .when(tab == 0, |el| {
+                        el.child(
+                            div()
+                                .relative()
+                                .p_3()
+                                .rounded_2xl()
+                                .bg(rgb(0xFFFFFF))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(match &self.qr_image {
+                                    Some(im) => img(im.clone()).size(px(176.)).into_any_element(),
+                                    None => div()
+                                        .size(px(176.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgb(0x475569))
+                                        .child("QR unavailable")
+                                        .into_any_element(),
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .size(px(34.))
+                                        .rounded_lg()
+                                        .bg(rgb(0xFFFFFF))
+                                        .p_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            img(self.brand_image.clone())
+                                                .size(px(26.))
+                                                .rounded(px(6.)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(pal.border_subtle)
+                                .bg(pal.bg_subtle)
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(pal.text_secondary).child(addr_text))
+                                .child(div().text_color(pal.status_online).child("TLS pinned")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(
+                                    secondary_btn("qr-copy", pal)
+                                        .flex_1()
+                                        .justify_center()
+                                        .text_xs()
+                                        .child(
+                                            svg()
+                                                .data(icons::ICON_COPY)
+                                                .size(px(13.))
+                                                .text_color(pal.text_primary),
+                                        )
+                                        .child("Copy URI")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(uri) = &uri_to_copy {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    uri.clone(),
+                                                ));
+                                                this.show_toast(
+                                                    "Copied pairing URI",
+                                                    ToastKind::Success,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    primary_btn("qr-refresh", pal)
+                                        .flex_1()
+                                        .justify_center()
+                                        .text_xs()
+                                        .child(
+                                            svg()
+                                                .data(icons::ICON_REFRESH)
+                                                .size(px(13.))
+                                                .text_color(rgb(0xFFFFFF)),
+                                        )
+                                        .child("New code")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            match &this.handle {
+                                                Some(h) => {
+                                                    let info = h.refresh_pair_token();
+                                                    this.state.qr = Some(info);
+                                                    this.show_toast(
+                                                        "Pair token rotated",
+                                                        ToastKind::Info,
+                                                        cx,
+                                                    );
+                                                }
+                                                None => this.show_toast(
+                                                    "Starting…",
+                                                    ToastKind::Warning,
+                                                    cx,
+                                                ),
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(tab == 1, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(if self.pair_uri_error.is_some() {
+                                    pal.status_danger
+                                } else {
+                                    pal.accent_primary
+                                })
+                                .bg(pal.bg_subtle)
+                                .px_3()
+                                .py_2p5()
+                                .text_xs()
+                                .overflow_hidden()
+                                .text_color(if self.pair_uri_draft.is_empty() {
+                                    pal.text_muted
+                                } else {
+                                    pal.text_primary
+                                })
+                                .child(draft_display),
+                        )
+                        .when_some(parsed_preview, |el, p| {
+                            let short_fp = hex::encode(&p.fp[..4]);
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .rounded_xl()
+                                    .bg(pal.status_online_soft)
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(p.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(pal.status_online)
+                                            .child(format!("{}:{} · fp {short_fp}…", p.ip, p.port)),
+                                    ),
+                            )
+                        })
+                        .when_some(self.pair_uri_error.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(pal.status_danger)
+                                    .child(err),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(
+                                    secondary_btn("qr-uri-paste", pal)
+                                        .flex_1()
+                                        .justify_center()
+                                        .text_xs()
+                                        .child("Paste")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(item) = cx.read_from_clipboard() {
+                                                if let Some(text) = item.text() {
+                                                    this.pair_uri_draft = text.trim().to_string();
+                                                    this.pair_uri_error = None;
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    primary_btn("qr-uri-submit", pal)
+                                        .flex_1()
+                                        .justify_center()
+                                        .text_xs()
+                                        .child("Pair device")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_pair_uri(cx);
+                                        })),
+                                ),
+                        )
+                    }),
             )
     }
 
@@ -4498,7 +5474,27 @@ impl AeroApp {
         } else {
             format!("{}|", self.manual_ip_draft)
         };
+        let target_id = self.manual_ip_target_id.clone().unwrap_or_default();
+        let dev_opt = self
+            .state
+            .trusted
+            .iter()
+            .find(|t| t.device_id == target_id)
+            .cloned();
         let peer_name = self.manual_ip_target_name.clone();
+        let custom_dir_label = dev_opt
+            .as_ref()
+            .and_then(|d| d.receive_dir.as_ref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Default receive folder".to_string());
+        let has_custom_dir = dev_opt
+            .as_ref()
+            .is_some_and(|d| d.receive_dir.is_some());
+        let auto_copy_on = dev_opt.as_ref().is_some_and(|d| d.auto_copy_text);
+        let dir_pick_id = target_id.clone();
+        let dir_reset_id = target_id.clone();
+        let ac_id = target_id;
+
         div()
             .id("manual-ip-scrim")
             .occlude()
@@ -4516,7 +5512,7 @@ impl AeroApp {
             .child(
                 div()
                     .occlude()
-                    .w(px(400.))
+                    .w(px(440.))
                     .rounded_2xl()
                     .border_1()
                     .border_color(pal.border_strong)
@@ -4536,38 +5532,188 @@ impl AeroApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_primary)
-                                    .child(format!("Manual address for {peer_name}")),
+                                    .child(format!("Options for {peer_name}")),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(pal.text_muted)
-                                    .child("Set a Tailscale, WireGuard, or cross-subnet IP (port defaults to 47820)."),
+                                    .child("Manual VPN/subnet IP, custom receive folder, and clipboard behavior."),
                             ),
                     )
                     .child(
                         div()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(if self.manual_ip_error.is_some() {
-                                pal.status_danger
-                            } else {
-                                pal.accent_primary
-                            })
-                            .bg(pal.bg_subtle)
-                            .px_3()
-                            .py_2p5()
-                            .text_sm()
-                            .text_color(if self.manual_ip_draft.is_empty() {
-                                pal.text_muted
-                            } else {
-                                pal.text_primary
-                            })
-                            .child(draft_display),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_secondary)
+                                    .child("Manual address (IP:port)"),
+                            )
+                            .child(
+                                div()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if self.manual_ip_error.is_some() {
+                                        pal.status_danger
+                                    } else {
+                                        pal.accent_primary
+                                    })
+                                    .bg(pal.bg_subtle)
+                                    .px_3()
+                                    .py_2()
+                                    .text_sm()
+                                    .text_color(if self.manual_ip_draft.is_empty() {
+                                        pal.text_muted
+                                    } else {
+                                        pal.text_primary
+                                    })
+                                    .child(draft_display),
+                            ),
                     )
                     .when_some(self.manual_ip_error.clone(), |el, err| {
                         el.child(div().text_xs().text_color(pal.status_danger).child(err))
                     })
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .child("Custom receive folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(custom_dir_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1p5()
+                                    .flex_none()
+                                    .when(has_custom_dir, |el| {
+                                        el.child(
+                                            secondary_btn("dev-dir-reset", pal)
+                                                .px_2()
+                                                .py(px(3.))
+                                                .text_xs()
+                                                .child("Reset")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(h) = &this.handle {
+                                                        let _ = h.set_peer_receive_dir(
+                                                            &dir_reset_id,
+                                                            None,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        secondary_btn("dev-dir-choose", pal)
+                                            .px_2p5()
+                                            .py(px(3.))
+                                            .text_xs()
+                                            .child("Choose")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_peer_receive_dir_async(
+                                                    dir_pick_id.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("dev-auto-copy-text")
+                            .w_full()
+                            .cursor_pointer()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .child("Auto-copy received text"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child("Skips private keys and sensitive secrets."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(if auto_copy_on {
+                                        pal.status_online_soft
+                                    } else {
+                                        pal.track
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if auto_copy_on {
+                                        pal.status_online
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .child(if auto_copy_on { "On" } else { "Off" }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(h) = &this.handle {
+                                    let _ = h.set_peer_auto_copy_text(&ac_id, !auto_copy_on);
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -4580,7 +5726,7 @@ impl AeroApp {
                                     .px_2p5()
                                     .py(px(5.))
                                     .text_xs()
-                                    .child("Clear")
+                                    .child("Clear IP")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.manual_ip_draft.clear();
                                         this.manual_ip_error = None;
@@ -4597,7 +5743,7 @@ impl AeroApp {
                                             .px_3()
                                             .py(px(5.))
                                             .text_xs()
-                                            .child("Cancel")
+                                            .child("Close")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.manual_ip_target_id = None;
                                                 this.manual_ip_error = None;
@@ -4609,7 +5755,7 @@ impl AeroApp {
                                             .px_3p5()
                                             .py(px(5.))
                                             .text_xs()
-                                            .child("Save")
+                                            .child("Save IP")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.save_manual_ip(cx);
                                             })),
@@ -4748,6 +5894,17 @@ impl AeroApp {
                                     .flex_col()
                                     .gap_2()
                                     .child(
+                                toggle_row(
+                                    "set-dnd",
+                                    "Do Not Disturb",
+                                    "Mute incoming file and text offers without closing aerodrop.",
+                                    self.state.dnd,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_dnd(cx);
+                                })),
+                            )
+                            .child(
                                 toggle_row(
                                     "set-close-tray",
                                     "Close button hides to system tray",
@@ -6328,6 +7485,67 @@ impl AeroApp {
                     .child(list)
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when_some(offer.free_bytes, |el, free| {
+                                let low = free < offer.total_bytes;
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_lg()
+                                        .bg(if low {
+                                            pal.status_danger_soft
+                                        } else {
+                                            pal.bg_subtle
+                                        })
+                                        .border_1()
+                                        .border_color(if low {
+                                            pal.status_danger
+                                        } else {
+                                            pal.border_subtle
+                                        })
+                                        .text_xs()
+                                        .text_color(if low {
+                                            pal.status_danger
+                                        } else {
+                                            pal.text_muted
+                                        })
+                                        .child(if low {
+                                            format!(
+                                                "Low disk space: {} free at {} ({} incoming)",
+                                                fmt_bytes(free),
+                                                offer.dest_dir.display(),
+                                                fmt_bytes(offer.total_bytes)
+                                            )
+                                        } else {
+                                            format!(
+                                                "Saving to {} ({} free)",
+                                                offer.dest_dir.display(),
+                                                fmt_bytes(free)
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(offer.has_executable, |el| {
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_lg()
+                                        .bg(pal.status_warning_soft)
+                                        .border_1()
+                                        .border_color(pal.status_warning)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.status_warning)
+                                        .child("Contains executable or script file(s). Only accept from senders you trust."),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("offer-auto-accept")
                             .cursor_pointer()
                             .flex()
@@ -6397,6 +7615,14 @@ impl AeroApp {
                                     })),
                             )
                             .child(
+                                secondary_btn("offer-accept-to", pal)
+                                    .text_xs()
+                                    .child("Accept to…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.accept_offer_to_folder(cx);
+                                    })),
+                            )
+                            .child(
                                 primary_btn("offer-accept", pal)
                                     .text_xs()
                                     .child("Accept (Enter)")
@@ -6407,6 +7633,12 @@ impl AeroApp {
                     ),
             )
     }
+}
+
+fn clipboard_image_filename(format: ImageFormat) -> String {
+    let ext = format.extension();
+    let ts = aerodrop_core::update::now_unix_secs();
+    format!("clipboard-{ts}.{ext}")
 }
 
 const LEGAL_NOTICE: &str = include_str!("../../../NOTICE");

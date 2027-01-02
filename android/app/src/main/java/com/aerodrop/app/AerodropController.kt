@@ -17,7 +17,11 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,6 +48,7 @@ import uniffi.aerodrop_ffi.FfiService
 import uniffi.aerodrop_ffi.FfiServiceConfig
 import uniffi.aerodrop_ffi.FfiTrustedInfo
 import uniffi.aerodrop_ffi.FfiWebDropInfo
+import uniffi.aerodrop_ffi.FfiWebDropOptions
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -179,6 +184,7 @@ data class UiState(
     val organizeMode: OrganizeMode = OrganizeMode.FLAT,
     val receiveMode: FfiReceiveMode = FfiReceiveMode.EVERYONE,
     val receiveModeExpiresAtSecs: Long? = null,
+    val dnd: Boolean = false,
     val advertiseIp: String? = null,
     val netInterfaces: List<FfiNetInterface> = emptyList(),
     val updateState: UpdateUiState = UpdateUiState.Idle,
@@ -287,6 +293,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     private val lastCommittedMeta = AtomicReference<Triple<Uri, String, String>?>(null)
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var lastNotifUpdateMs = 0L
+    private var lastShortcutSignature: String = ""
 
     private val lockSync = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -397,12 +404,70 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         service?.let { svc ->
             runCatching { svc.setReceiveMode(next) }
         }
+        AerodropTileService.requestUpdate(appContext)
         val msg = when (next) {
             FfiReceiveMode.EVERYONE -> "Visibility: Everyone (asks before accepting)"
             FfiReceiveMode.EVERYONE_TEN_MIN -> "Visibility: Everyone for 10 min (then Paired only)"
             FfiReceiveMode.PAIRED_ONLY -> "Visibility: Paired only"
         }
         toast(msg)
+    }
+
+    fun toggleDnd() {
+        val next = !_state.value.dnd
+        _state.update { it.copy(dnd = next) }
+        service?.let { svc ->
+            runCatching { svc.setDnd(next) }
+        }
+        toast(if (next) "Do Not Disturb enabled" else "Do Not Disturb disabled")
+    }
+
+    fun setPeerAutoCopyText(deviceId: String, enabled: Boolean) {
+        val svc = service ?: run { toast("Starting…"); return }
+        runCatching { svc.setPeerAutoCopyText(deviceId, enabled) }
+            .onFailure { toast("Failed: ${it.message}") }
+    }
+
+    private fun syncDirectShareShortcuts(trusted: List<FfiTrustedInfo>, onlineIds: Set<String>) {
+        val ranked = trusted
+            .sortedByDescending { onlineIds.contains(it.deviceId) }
+            .take(4)
+        val sig = ranked.joinToString("|") { "${it.deviceId}:${it.name}:${onlineIds.contains(it.deviceId)}" }
+        if (sig == lastShortcutSignature) return
+        lastShortcutSignature = sig
+        runCatching {
+            val existingIds = ShortcutManagerCompat.getDynamicShortcuts(appContext).map { it.id }
+            val desiredIds = ranked.map { "device_${it.deviceId}" }.toSet()
+            val toRemove = existingIds.filter { it.startsWith("device_") && it !in desiredIds }
+            if (toRemove.isNotEmpty()) {
+                ShortcutManagerCompat.removeDynamicShortcuts(appContext, toRemove)
+            }
+            val icon = IconCompat.createWithResource(appContext, R.mipmap.ic_launcher)
+            val shortcuts = ranked.map { dev ->
+                val person = Person.Builder()
+                    .setName(dev.name)
+                    .setKey(dev.deviceId)
+                    .setIcon(icon)
+                    .build()
+                val intent = Intent(appContext, ShareActivity::class.java).apply {
+                    action = Intent.ACTION_SEND
+                    type = "*/*"
+                    putExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID, "device_${dev.deviceId}")
+                }
+                ShortcutInfoCompat.Builder(appContext, "device_${dev.deviceId}")
+                    .setShortLabel(dev.name.take(24))
+                    .setLongLabel(dev.name)
+                    .setIcon(icon)
+                    .setCategories(setOf("com.aerodrop.app.category.SHARE_TARGET"))
+                    .setPerson(person)
+                    .setLongLived(true)
+                    .setIntent(intent)
+                    .build()
+            }
+            if (shortcuts.isNotEmpty()) {
+                ShortcutManagerCompat.setDynamicShortcuts(appContext, shortcuts)
+            }
+        }
     }
 
     fun setPeerManualAddr(deviceId: String, addr: String?): String? {
@@ -779,6 +844,8 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         )
                     }
                     pushIdleNotification(_state.value)
+                    syncDirectShareShortcuts(_state.value.trusted, _state.value.onlineIds)
+                    AerodropTileService.requestUpdate(appContext)
                 } catch (e: Exception) {
                     releaseMulticastLock()
                     synchronized(startLock) { startRequested = false }
@@ -807,6 +874,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 refreshingPeers = false,
             )
         }
+        AerodropTileService.requestUpdate(appContext)
         if (svc != null) {
             Thread {
                 runCatching { svc.shutdown() }
@@ -1004,7 +1072,14 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         }
     }
 
-    fun startWebDropAsync(uris: List<Uri> = emptyList(), allowUpload: Boolean = true) {
+    fun startWebDropAsync(
+        uris: List<Uri> = emptyList(),
+        allowUpload: Boolean = true,
+        allowPreview: Boolean = false,
+        oneTime: Boolean = false,
+        pin: String? = null,
+        idleTimeoutSecs: Long = 900L,
+    ) {
         val svc = service ?: run { toast("Starting…"); return }
         updateScope.launch {
             val items = mutableListOf<FfiSendItem>()
@@ -1047,7 +1122,16 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     currentIncomingPeerName.set("Web Guest")
                 }
                 handedOff = true
-                val info = svc.startWebDrop(items, allowUpload)
+                val info = svc.startWebDropWithOptions(
+                    items,
+                    FfiWebDropOptions(
+                        allowUpload = allowUpload,
+                        allowPreview = allowPreview,
+                        oneTime = oneTime,
+                        pin = pin,
+                        idleTimeoutSecs = idleTimeoutSecs.coerceAtLeast(0L).toULong(),
+                    ),
+                )
                 _state.update { it.copy(webDrop = info) }
             } catch (e: FfiException.Msg) {
                 if (!handedOff) {
@@ -1064,6 +1148,24 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 }
                 toast("Web Drop failed: ${e.message}")
             }
+        }
+    }
+
+    fun webDropPushTextAsync(text: String, onDone: ((Boolean) -> Unit)? = null) {
+        val svc = service ?: run { onDone?.invoke(false); return }
+        updateScope.launch {
+            val ok = try {
+                svc.webDropPushText(text)
+                toast("Sent note to Web Drop guests")
+                true
+            } catch (e: FfiException.Msg) {
+                toast("Failed: ${e.msg}")
+                false
+            } catch (e: Exception) {
+                toast("Failed: ${e.message}")
+                false
+            }
+            onDone?.let { cb -> mainHandler.post { cb(ok) } }
         }
     }
 
@@ -1122,6 +1224,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     receiveMode = event.mode,
                     receiveModeExpiresAtSecs = event.expiresAtSecs?.toLong(),
                 )
+                is FfiEvent.DndChanged -> s.copy(dnd = event.enabled)
                 is FfiEvent.Offer -> {
                     val incomingOffer = UiOffer(
                         event.transferId, event.fromDeviceId, event.fromName,
@@ -1300,14 +1403,18 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 }
                 is FfiEvent.WebDropStarted -> s.copy(webDrop = event.info)
                 is FfiEvent.WebDropStopped -> {
-                    if (event.reason == "expired") {
-                        s.copy(
+                    when (event.reason) {
+                        "expired" -> s.copy(
                             webDrop = null,
                             toast = "Guest Web Drop expired after idle timeout",
                             toastAt = now,
                         )
-                    } else {
-                        s.copy(webDrop = null)
+                        "burned" -> s.copy(
+                            webDrop = null,
+                            toast = "One-time Web Drop link burned after download",
+                            toastAt = now,
+                        )
+                        else -> s.copy(webDrop = null)
                     }
                 }
                 is FfiEvent.WebDropActivity -> {
@@ -1344,7 +1451,10 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             is FfiEvent.Trusted,
             is FfiEvent.PairingQr,
             is FfiEvent.Paired,
-            -> pushIdleNotification(after)
+            -> {
+                pushIdleNotification(after)
+                syncDirectShareShortcuts(after.trusted, after.onlineIds)
+            }
             is FfiEvent.Offer -> {
                 if (after.offer?.transferId == event.transferId) {
                     currentIncomingPeerName.set(event.fromName)
@@ -1356,7 +1466,22 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             }
             is FfiEvent.TextReceived -> {
                 persistHistoryAsync(after.recentActivity)
-                TransferService.showTextReceivedNotification(appContext, event.fromName, event.text)
+                val autoCopy = after.trusted.any { it.deviceId == event.fromDeviceId && it.autoCopyText }
+                if (autoCopy && !looksLikeSecretText(event.text)) {
+                    mainHandler.post {
+                        runCatching {
+                            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("aerodrop", event.text))
+                            toast("Copied text from ${event.fromName}")
+                        }
+                    }
+                }
+                TransferService.showTextReceivedNotification(
+                    appContext,
+                    event.fromName,
+                    event.text,
+                    event.transferId.toLong(),
+                )
             }
             is FfiEvent.TextSent -> {
                 persistHistoryAsync(after.recentActivity)
@@ -1425,7 +1550,10 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             is FfiEvent.WebDropActivity -> {
                 persistHistoryAsync(after.recentActivity)
             }
-            is FfiEvent.ReceiveModeChanged -> {}
+            is FfiEvent.ReceiveModeChanged -> {
+                AerodropTileService.requestUpdate(appContext)
+            }
+            is FfiEvent.DndChanged -> {}
             is FfiEvent.Error -> {}
         }
     }

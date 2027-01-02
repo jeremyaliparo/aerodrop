@@ -38,6 +38,33 @@ class TransferService : Service() {
                 dismissOffer(this)
                 return if (isRunning) START_STICKY else START_NOT_STICKY
             }
+            ACTION_ACCEPT_TRUST_OFFER -> {
+                val tid = intent.getLongExtra(EXTRA_TRANSFER_ID, -1L)
+                if (tid >= 0L) {
+                    runCatching {
+                        (application as AerodropApp).controller.respondOffer(
+                            tid.toULong(),
+                            true,
+                            trustPeer = true,
+                        )
+                    }
+                }
+                dismissOffer(this)
+                return if (isRunning) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_COPY_TEXT -> {
+                val tid = intent.getLongExtra(EXTRA_TRANSFER_ID, -1L)
+                val cached = synchronized(recentTextCache) { recentTextCache[tid] }
+                if (!cached.isNullOrEmpty()) {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("aerodrop", cached))
+                    toast("Copied to clipboard")
+                }
+                runCatching {
+                    getSystemService(NotificationManager::class.java)?.cancel(COMPLETE_NOTIFICATION_ID)
+                }
+                return if (isRunning) START_STICKY else START_NOT_STICKY
+            }
             ACTION_DECLINE_OFFER -> {
                 val tid = intent.getLongExtra(EXTRA_TRANSFER_ID, -1L)
                 if (tid >= 0L) {
@@ -98,9 +125,17 @@ class TransferService : Service() {
 
         const val ACTION_STOP = "com.aerodrop.app.action.STOP"
         const val ACTION_ACCEPT_OFFER = "com.aerodrop.app.action.ACCEPT_OFFER"
+        const val ACTION_ACCEPT_TRUST_OFFER = "com.aerodrop.app.action.ACCEPT_TRUST_OFFER"
         const val ACTION_DECLINE_OFFER = "com.aerodrop.app.action.DECLINE_OFFER"
         const val ACTION_CANCEL_TRANSFER = "com.aerodrop.app.action.CANCEL_TRANSFER"
+        const val ACTION_COPY_TEXT = "com.aerodrop.app.action.COPY_TEXT"
         const val EXTRA_TRANSFER_ID = "transfer_id"
+
+        private const val MAX_CACHED_TEXTS = 10
+        private val recentTextCache = object : LinkedHashMap<Long, String>(MAX_CACHED_TEXTS, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, String>?): Boolean =
+                size > MAX_CACHED_TEXTS
+        }
 
         private const val BRAND_ACCENT = 0xFF2563EB.toInt()
         private const val STATUS_ONLINE = 0xFF22C55E.toInt()
@@ -323,7 +358,7 @@ class TransferService : Service() {
                 } else {
                     "Nearby offer from ${offer.fromName}"
                 }
-                val notif = NotificationCompat.Builder(context, CHANNEL_OFFERS)
+                val builder = NotificationCompat.Builder(context, CHANNEL_OFFERS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
                     .setLargeIcon(brandLargeIcon(context))
                     .setColor(BRAND_ACCENT)
@@ -337,8 +372,19 @@ class TransferService : Service() {
                     .setContentIntent(openAppIntent(context))
                     .addAction(0, "Decline", declinePi)
                     .addAction(0, "Accept", acceptPi)
-                    .build()
-                manager.notify(OFFER_NOTIFICATION_ID, notif)
+                if (!offer.isPaired) {
+                    val trustPi = PendingIntent.getService(
+                        context,
+                        204,
+                        Intent(context, TransferService::class.java).apply {
+                            action = ACTION_ACCEPT_TRUST_OFFER
+                            putExtra(EXTRA_TRANSFER_ID, tid)
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    builder.addAction(0, "Accept & Trust", trustPi)
+                }
+                manager.notify(OFFER_NOTIFICATION_ID, builder.build())
             }
         }
 
@@ -372,7 +418,7 @@ class TransferService : Service() {
                 } else {
                     "Nearby text from ${offer.fromName} (Code ${offer.verificationCode ?: "----"})"
                 }
-                val notif = NotificationCompat.Builder(context, CHANNEL_OFFERS)
+                val builder = NotificationCompat.Builder(context, CHANNEL_OFFERS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
                     .setLargeIcon(brandLargeIcon(context))
                     .setColor(BRAND_ACCENT)
@@ -386,17 +432,45 @@ class TransferService : Service() {
                     .setContentIntent(openAppIntent(context))
                     .addAction(0, "Decline", declinePi)
                     .addAction(0, "Accept", acceptPi)
-                    .build()
-                manager.notify(OFFER_NOTIFICATION_ID, notif)
+                if (!offer.isPaired) {
+                    val trustPi = PendingIntent.getService(
+                        context,
+                        205,
+                        Intent(context, TransferService::class.java).apply {
+                            action = ACTION_ACCEPT_TRUST_OFFER
+                            putExtra(EXTRA_TRANSFER_ID, tid)
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    builder.addAction(0, "Accept & Trust", trustPi)
+                }
+                manager.notify(OFFER_NOTIFICATION_ID, builder.build())
             }
         }
 
-        fun showTextReceivedNotification(context: Context, fromName: String, text: String) {
+        fun showTextReceivedNotification(
+            context: Context,
+            fromName: String,
+            text: String,
+            transferId: Long = System.currentTimeMillis(),
+        ) {
             runCatching {
                 ensureChannels(context)
                 val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                synchronized(recentTextCache) {
+                    recentTextCache[transferId] = text
+                }
                 val preview = text.replace(Regex("[\\r\\n]+"), " ").take(180)
-                val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+                val copyPi = PendingIntent.getService(
+                    context,
+                    301,
+                    Intent(context, TransferService::class.java).apply {
+                        action = ACTION_COPY_TEXT
+                        putExtra(EXTRA_TRANSFER_ID, transferId)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
                     .setLargeIcon(brandLargeIcon(context))
                     .setColor(STATUS_ONLINE)
@@ -406,8 +480,20 @@ class TransferService : Service() {
                     .setAutoCancel(true)
                     .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                     .setContentIntent(openAppIntent(context))
-                    .build()
-                manager.notify(COMPLETE_NOTIFICATION_ID, notif)
+                    .addAction(0, "Copy", copyPi)
+                val url = extractFirstHttpUrl(text)
+                if (!url.isNullOrBlank()) {
+                    val openUrlPi = PendingIntent.getActivity(
+                        context,
+                        302,
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    builder.addAction(0, "Open Link", openUrlPi)
+                }
+                manager.notify(COMPLETE_NOTIFICATION_ID, builder.build())
             }
         }
 

@@ -165,6 +165,46 @@ impl BlockSource for LazyFileSource {
     }
 }
 
+/// In-memory `BlockSource` backed by a shared byte buffer (used for clipboard
+/// images and zero-temp-file Web Drop streams).
+#[derive(Clone)]
+pub struct BytesSource {
+    data: Arc<Vec<u8>>,
+}
+
+impl BytesSource {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            data: Arc::new(bytes),
+        }
+    }
+
+    pub fn from_arc(data: Arc<Vec<u8>>) -> Self {
+        Self { data }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl BlockSource for BytesSource {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.data.len() as u64;
+        if offset >= len {
+            return Ok(0);
+        }
+        let start = offset as usize;
+        let want = buf.len().min((len - offset) as usize);
+        buf[..want].copy_from_slice(&self.data[start..start + want]);
+        Ok(want)
+    }
+}
+
 /// Serves `len` bytes cycling through a shared 4 MiB zero buffer (no big alloc).
 pub struct MemorySource {
     len: u64,
@@ -373,6 +413,21 @@ mod tests {
         sink.write_at(0, &payload).unwrap();
         drop(sink);
         assert_eq!(std::fs::read(&out).unwrap(), payload);
+    }
+
+    #[test]
+    fn bytes_source_read_at_and_eof() {
+        let src = BytesSource::new(b"aerodrop-memory".to_vec());
+        assert_eq!(src.len(), 15);
+        assert_eq!(src.bytes(), b"aerodrop-memory");
+        let mut buf = [0u8; 4];
+        assert_eq!(src.read_at(0, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"aero");
+        let mut tail = [0u8; 10];
+        assert_eq!(src.read_at(9, &mut tail).unwrap(), 6);
+        assert_eq!(&tail[..6], b"memory");
+        assert_eq!(src.read_at(15, &mut buf).unwrap(), 0);
+        assert_eq!(src.read_at(99, &mut buf).unwrap(), 0);
     }
 
     #[test]

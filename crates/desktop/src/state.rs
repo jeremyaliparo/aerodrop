@@ -5,6 +5,7 @@ use aerodrop_core::WebDropInfo;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,15 +39,30 @@ impl FileKind {
 }
 
 #[derive(Debug, Clone)]
+pub enum QueuedSource {
+    Path(PathBuf),
+    Bytes(Arc<Vec<u8>>),
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct QueuedItem {
     pub id: u64,
-    pub path: PathBuf,
+    pub source: QueuedSource,
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
     pub sizing: bool,
     pub kind: FileKind,
+}
+
+impl QueuedItem {
+    pub fn path(&self) -> Option<&Path> {
+        match &self.source {
+            QueuedSource::Path(p) => Some(p.as_path()),
+            QueuedSource::Bytes(_) => None,
+        }
+    }
 }
 
 /// Format a list of transferred filenames concisely for UI rows.
@@ -176,6 +192,9 @@ pub struct OfferInfo {
     pub total_bytes: u64,
     pub is_paired: bool,
     pub verification_code: Option<String>,
+    pub dest_dir: PathBuf,
+    pub free_bytes: Option<u64>,
+    pub has_executable: bool,
     pub received_at: Instant,
 }
 
@@ -205,6 +224,7 @@ pub struct AppState {
     pub peers: Vec<PeerInfo>,
     pub receive_mode: ReceiveMode,
     pub receive_mode_expires_at_secs: Option<u64>,
+    pub dnd: bool,
     pub qr: Option<PairingQrInfo>,
     pub web_drop: Option<WebDropInfo>,
     pub offer: Option<OfferInfo>,
@@ -274,7 +294,7 @@ impl AppState {
             let kind = FileKind::from_path(&p, is_dir);
             self.queue.push(QueuedItem {
                 id,
-                path: p,
+                source: QueuedSource::Path(p),
                 name,
                 size,
                 is_dir,
@@ -307,7 +327,7 @@ impl AppState {
             }
             self.queue.push(QueuedItem {
                 id,
-                path: p,
+                source: QueuedSource::Path(p),
                 name,
                 size,
                 is_dir,
@@ -348,8 +368,34 @@ impl AppState {
         self.queue.iter().any(|q| q.sizing)
     }
 
+    /// Queue an in-memory item (such as a pasted clipboard screenshot) with zero temp files.
+    pub fn add_memory_item(&mut self, name: String, bytes: Vec<u8>, kind: FileKind) -> u64 {
+        let size = bytes.len() as u64;
+        let id = self.alloc_queue_id();
+        self.queue.push(QueuedItem {
+            id,
+            source: QueuedSource::Bytes(Arc::new(bytes)),
+            name,
+            size,
+            is_dir: false,
+            sizing: false,
+            kind,
+        });
+        id
+    }
+
+    pub fn take_queue_items(&mut self) -> Vec<QueuedItem> {
+        self.queue.drain(..).collect()
+    }
+
     pub fn take_queue(&mut self) -> Vec<PathBuf> {
-        self.queue.drain(..).map(|q| q.path).collect()
+        self.queue
+            .drain(..)
+            .filter_map(|q| match q.source {
+                QueuedSource::Path(p) => Some(p),
+                QueuedSource::Bytes(_) => None,
+            })
+            .collect()
     }
 
     pub fn is_online(&self, device_id: &str) -> bool {
@@ -432,6 +478,9 @@ impl AppState {
                 self.receive_mode = mode;
                 self.receive_mode_expires_at_secs = expires_at_secs;
             }
+            Event::DndChanged(enabled) => {
+                self.dnd = enabled;
+            }
             Event::Paired(info) => {
                 if let Some(slot) = self
                     .trusted
@@ -453,6 +502,9 @@ impl AppState {
                 is_paired,
                 verification_code,
             } => {
+                let has_executable = entries
+                    .iter()
+                    .any(|e| !e.is_dir && aerodrop_core::is_executable_or_script(&e.rel_path));
                 let info = OfferInfo {
                     transfer_id,
                     from_device_id,
@@ -461,6 +513,9 @@ impl AppState {
                     total_bytes,
                     is_paired,
                     verification_code,
+                    dest_dir: PathBuf::new(),
+                    free_bytes: None,
+                    has_executable,
                     received_at: now,
                 };
                 if self.offer.is_none() {
@@ -744,6 +799,12 @@ impl AppState {
                         ToastKind::Info,
                         now,
                     );
+                } else if reason == "burned" {
+                    self.toast_with_kind(
+                        "One-time Web Drop link burned after download".to_string(),
+                        ToastKind::Info,
+                        now,
+                    );
                 }
             }
             Event::WebDropActivity {
@@ -1015,6 +1076,8 @@ mod tests {
             manual_addr: None,
             added_at_secs: 0,
             auto_accept: false,
+            receive_dir: None,
+            auto_copy_text: false,
         };
         s.apply_event(Event::Paired(info.clone()), Instant::now());
         assert_eq!(s.trusted.len(), 1);
@@ -1142,6 +1205,8 @@ mod tests {
                 manual_addr: None,
                 added_at_secs: 0,
                 auto_accept: false,
+                receive_dir: None,
+                auto_copy_text: false,
             }]),
             t0,
         );
@@ -1189,6 +1254,10 @@ mod tests {
             files_count: 1,
             total_bytes: 128,
             allow_upload: true,
+            allow_preview: false,
+            one_time: false,
+            pin: None,
+            idle_timeout_secs: 900,
             expires_at_secs: 9999,
         };
         s.apply_event(Event::WebDropStarted(info), t0);
@@ -1268,5 +1337,39 @@ mod tests {
             s.toast.as_ref().unwrap().0,
             "Devices refreshed · 1 nearby on Wi-Fi"
         );
+    }
+
+    #[test]
+    fn memory_queue_dnd_and_executable_offer_flag() {
+        let mut s = AppState::new();
+        let id = s.add_memory_item("clip.png".into(), vec![1, 2, 3, 4], FileKind::Image);
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].id, id);
+        assert!(s.queue[0].path().is_none());
+        assert_eq!(s.queue_total(), 4);
+        let drained = s.take_queue_items();
+        assert_eq!(drained.len(), 1);
+        assert!(s.queue.is_empty());
+
+        s.apply_event(Event::DndChanged(true), Instant::now());
+        assert!(s.dnd);
+
+        s.apply_event(
+            Event::Offer {
+                transfer_id: 99,
+                from_device_id: "d1".into(),
+                from_name: "Sender".into(),
+                entries: vec![Entry {
+                    rel_path: "tools/run.ps1".into(),
+                    is_dir: false,
+                    size: 100,
+                }],
+                total_bytes: 100,
+                is_paired: true,
+                verification_code: None,
+            },
+            Instant::now(),
+        );
+        assert!(s.offer.as_ref().unwrap().has_executable);
     }
 }

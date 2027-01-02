@@ -4,6 +4,7 @@ pub mod lz4;
 pub mod pairing;
 pub mod paths;
 pub mod protocol;
+pub mod resume;
 pub mod service;
 pub mod target;
 pub mod tls;
@@ -18,9 +19,11 @@ pub use protocol::{
     PROTOCOL_VERSION,
 };
 pub use service::{
-    organized_receive_dir, sanitize_subfolder_name, Direction, Event, OrganizeMode, PairingQrInfo,
-    PeerInfo, SendItem, Service, ServiceConfig, ServiceHandle, TrustedInfo,
+    list_network_interfaces, organized_receive_dir, parse_manual_addr, sanitize_subfolder_name,
+    Direction, Event, NetInterfaceInfo, OrganizeMode, PairingQrInfo, PeerInfo, SendItem, Service,
+    ServiceConfig, ServiceHandle, TrustedInfo, DEFAULT_MAX_CONCURRENT_INCOMING, DEFAULT_PORT,
 };
+pub use resume::DEFAULT_RESUME_MIN_BYTES;
 pub use target::{DirTarget, ReceiveTarget};
 pub use transfer::{
     connect_and_send, pair, HelloParams, PairedInfo, ProgressFn, SendOutcome, TransferControl,

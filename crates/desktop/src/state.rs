@@ -198,6 +198,7 @@ pub struct AppState {
     pub peers: Vec<PeerInfo>,
     pub qr: Option<PairingQrInfo>,
     pub offer: Option<OfferInfo>,
+    pub pending_offers: VecDeque<OfferInfo>,
     pub text_offer: Option<TextOfferInfo>,
     pub latest_received_text: Option<(String, String)>,
     pub transfers: Vec<TransferRow>,
@@ -417,14 +418,19 @@ impl AppState {
                 entries,
                 total_bytes,
             } => {
-                self.offer = Some(OfferInfo {
+                let info = OfferInfo {
                     transfer_id,
                     from_device_id,
                     from_name,
                     entries,
                     total_bytes,
                     received_at: now,
-                });
+                };
+                if self.offer.is_none() {
+                    self.offer = Some(info);
+                } else {
+                    self.pending_offers.push_back(info);
+                }
             }
             Event::TransferStarted {
                 transfer_id,
@@ -697,7 +703,7 @@ impl AppState {
     }
 
     pub fn clear_offer(&mut self) {
-        self.offer = None;
+        self.offer = self.pending_offers.pop_front();
     }
 
     pub fn clear_text_offer(&mut self) {
@@ -720,6 +726,8 @@ impl AppState {
             Some((_, _, at)) => now.duration_since(*at) <= Duration::from_secs(30),
             None => true,
         });
+        self.pending_offers
+            .retain(|o| now.duration_since(o.received_at) < Duration::from_secs(60));
     }
 }
 
@@ -864,6 +872,36 @@ mod tests {
     }
 
     #[test]
+    fn offers_queue_promote_and_expire() {
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        for (id, name) in [(1u64, "Alice"), (2u64, "Bob"), (3u64, "Carol")] {
+            s.apply_event(
+                Event::Offer {
+                    transfer_id: id,
+                    from_device_id: format!("dev-{id}"),
+                    from_name: name.into(),
+                    entries: vec![],
+                    total_bytes: id * 10,
+                },
+                t0,
+            );
+        }
+        assert_eq!(s.offer.as_ref().unwrap().from_name, "Alice");
+        assert_eq!(s.pending_offers.len(), 2);
+
+        s.clear_offer();
+        assert_eq!(s.offer.as_ref().unwrap().from_name, "Bob");
+        assert_eq!(s.pending_offers.len(), 1);
+
+        // Expire Carol after 60s.
+        s.tick(t0 + Duration::from_secs(61));
+        assert!(s.pending_offers.is_empty());
+        s.clear_offer();
+        assert!(s.offer.is_none());
+    }
+
+    #[test]
     fn paired_toast_and_trusted_upsert() {
         let mut s = AppState::new();
         let info = TrustedInfo {
@@ -871,6 +909,7 @@ mod tests {
             name: "Phone".into(),
             server_fp: [1u8; 32],
             last_addr: None,
+            manual_addr: None,
             added_at_secs: 0,
             auto_accept: false,
         };
@@ -994,6 +1033,7 @@ mod tests {
                 name: "Phone".into(),
                 server_fp: [1u8; 32],
                 last_addr: None,
+                manual_addr: None,
                 added_at_secs: 0,
                 auto_accept: false,
             }]),

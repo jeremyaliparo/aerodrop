@@ -251,6 +251,16 @@ impl HashTable {
         }
         Ok(dense)
     }
+    fn snapshot(&self) -> Vec<(u32, [u8; 32])> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            for &pair in shard.lock().unwrap().iter() {
+                out.push(pair);
+            }
+        }
+        out.sort_unstable_by_key(|(idx, _)| *idx);
+        out
+    }
     fn verify_against(&self, total_blocks: usize, expected: &[[u8; 32]]) -> bool {
         if expected.len() != total_blocks {
             return false;
@@ -1035,6 +1045,8 @@ pub struct DataPhaseOpts {
     pub target: Option<Arc<dyn crate::target::ReceiveTarget>>,
     pub protocol_version: u16,
     pub control: Option<Arc<TransferControl>>,
+    pub resume_key: Option<String>,
+    pub resume_min_bytes: u64,
 }
 
 fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: &[u64]) {
@@ -1070,8 +1082,30 @@ where
     let lazy = entries.len() > LAZY_OPEN_THRESHOLD;
 
     let mut control = control;
+    let using_dir_target = opts.target.is_none();
+    let total_bytes: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.size)
+        .sum();
+    let resume_session: Option<Arc<crate::resume::ResumeSession>> =
+        if !discard && using_dir_target && use_v4 && total_bytes >= opts.resume_min_bytes {
+            opts.resume_key.as_ref().map(|key| {
+                Arc::new(crate::resume::ResumeSession::new(
+                    dest_root.clone(),
+                    key,
+                    entries.to_vec(),
+                    block_size,
+                    total_blocks,
+                ))
+            })
+        } else {
+            None
+        };
     let target: Option<Arc<dyn crate::target::ReceiveTarget>> = if discard {
         None
+    } else if let Some(rs) = &resume_session {
+        Some(rs.clone())
     } else {
         Some(
             opts.target
@@ -1079,7 +1113,6 @@ where
                 .unwrap_or_else(|| Arc::new(crate::target::DirTarget::new(dest_root.clone()))),
         )
     };
-    let using_dir_target = opts.target.is_none();
 
     let block_state: Arc<Vec<AtomicU8>> = Arc::new(
         (0..total_blocks as usize)
@@ -1102,6 +1135,35 @@ where
         remaining_blocks.push(AtomicU32::new(count));
     }
 
+    let (have_blocks, verified_bytes) = if let Some(rs) = &resume_session {
+        let (mask, verified_hashes, vbytes) = rs.prepare(&layout);
+        if !verified_hashes.is_empty() {
+            let mut verified_files = vec![false; entries.len()];
+            for (idx, h) in verified_hashes {
+                block_state[idx as usize].store(BLOCK_DONE, Ordering::Release);
+                filled_blocks.fetch_add(1, Ordering::Release);
+                hashes.insert(idx, h);
+                if let Some((fi, _, _)) = layout.block_location(idx) {
+                    verified_files[fi] = true;
+                    let cur = remaining_blocks[fi].load(Ordering::Relaxed);
+                    if cur > 0 {
+                        remaining_blocks[fi].store(cur - 1, Ordering::Relaxed);
+                    }
+                }
+            }
+            received.store(vbytes, Ordering::SeqCst);
+            for (fi, has_any) in verified_files.into_iter().enumerate() {
+                if has_any {
+                    rs.register_existing(fi as u64, &sanitized[fi]);
+                    eager_opened.push(fi as u64);
+                }
+            }
+        }
+        (mask, vbytes)
+    } else {
+        (Vec::new(), 0)
+    };
+
     let prepare = (|| -> Result<()> {
         if !discard && using_dir_target {
             std::fs::create_dir_all(dest_root)?;
@@ -1117,13 +1179,18 @@ where
             } else if lazy && e.size > 0 {
                 // Opened lazily on first arriving block (rolling fd window).
                 eager_sinks.push(None);
+            } else if resume_session.is_some() && remaining_blocks[idx].load(Ordering::Relaxed) == 0 && e.size > 0 {
+                // All blocks already verified from disk during resume prepare.
+                eager_sinks.push(None);
             } else {
                 let t = target.as_ref().expect("target present when not discarding");
                 let file_id = idx as u64;
                 let sink = t
                     .open(file_id, rel, e.size)
                     .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
-                eager_opened.push(file_id);
+                if !eager_opened.contains(&file_id) {
+                    eager_opened.push(file_id);
+                }
                 sink.set_len(e.size)?;
                 // For empty files in a lazy batch, release the fd immediately.
                 if lazy {
@@ -1138,7 +1205,13 @@ where
 
     if let Err(e) = prepare {
         drop(eager_sinks);
-        abort_opened(&target, &eager_opened);
+        if let Some(rs) = &resume_session {
+            if verified_bytes == 0 {
+                rs.wipe();
+            }
+        } else {
+            abort_opened(&target, &eager_opened);
+        }
         let _ = write_message(
             &mut control,
             &Message::Done {
@@ -1154,7 +1227,7 @@ where
         Message::AcceptV4 {
             accept: true,
             token,
-            have_blocks: Vec::new(),
+            have_blocks,
         }
     } else {
         Message::Accept {
@@ -1164,11 +1237,22 @@ where
     };
     if let Err(e) = write_message(&mut control, &accept_msg).await {
         drop(eager_sinks);
-        abort_opened(&target, &eager_opened);
+        if let Some(rs) = &resume_session {
+            if verified_bytes == 0 {
+                rs.wipe();
+            }
+        } else {
+            abort_opened(&target, &eager_opened);
+        }
         return Err(e);
     }
     if let Some(cb) = &opts.on_accepted {
         cb();
+    }
+    if verified_bytes > 0 {
+        if let Some(p) = &opts.progress {
+            p(verified_bytes);
+        }
     }
 
     let opened_flags: Vec<AtomicBool> = (0..entries.len())
@@ -1238,7 +1322,7 @@ where
         layout: layout.clone(),
         sinks: sink_mgr.clone(),
         block_state,
-        filled_blocks,
+        filled_blocks: filled_blocks.clone(),
         total_blocks,
         hashes: hashes.clone(),
         pool,
@@ -1410,15 +1494,18 @@ where
     }
     drop(reorder_tx);
     drop(ingest_ctx);
+    let mut disk_write_err = false;
     if let Some(h) = reorder_handle {
         match h.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                disk_write_err = true;
                 if loop_err.is_none() {
                     loop_err = Some(format!("disk write failed: {e:#}"));
                 }
             }
             Err(e) => {
+                disk_write_err = true;
                 if loop_err.is_none() {
                     loop_err = Some(format!("writer task failed: {e}"));
                 }
@@ -1432,8 +1519,24 @@ where
     drop(sink_mgr);
 
     if let Some(msg) = loop_err {
-        // Always delete partial files on cancel or disconnect so disk space is never leaked.
-        abort_opened(&target, &opened);
+        if let Some(rs) = &resume_session {
+            let is_cancel = msg == "cancelled"
+                || opts.control.as_ref().is_some_and(|c| c.is_cancelled());
+            let filled = filled_blocks.load(Ordering::Acquire);
+            if !is_cancel && !disk_write_err && filled >= 1 {
+                let snap = hashes.snapshot();
+                let mut mask = Vec::new();
+                for (idx, _) in &snap {
+                    crate::protocol::bitset_set(&mut mask, *idx);
+                }
+                let _ = rs.save_progress(&mask, &snap);
+            } else {
+                rs.wipe();
+            }
+        } else {
+            // Always delete partial files on cancel or disconnect so disk space is never leaked.
+            abort_opened(&target, &opened);
+        }
         let _ = write_message(
             &mut wr,
             &Message::Done {
@@ -1453,7 +1556,11 @@ where
             block_hashes.len()
         );
         // Hash/coverage mismatch ALWAYS aborts and wipes partials.
-        abort_opened(&target, &opened);
+        if let Some(rs) = &resume_session {
+            rs.wipe();
+        } else {
+            abort_opened(&target, &opened);
+        }
         let _ = write_message(
             &mut wr,
             &Message::Done {
@@ -1470,7 +1577,11 @@ where
         for (i, file_id) in opened.iter().enumerate() {
             if let Err(e) = t.commit(*file_id) {
                 let msg = format!("commit {file_id} failed: {e}");
-                abort_opened(&target, &opened[i..]);
+                if let Some(rs) = &resume_session {
+                    rs.wipe();
+                } else {
+                    abort_opened(&target, &opened[i..]);
+                }
                 let _ = write_message(
                     &mut wr,
                     &Message::Done {
@@ -1481,6 +1592,9 @@ where
                 .await;
                 bail!("{msg}");
             }
+        }
+        if let Some(rs) = &resume_session {
+            rs.cleanup_dir();
         }
     }
     let bytes = received.load(Ordering::SeqCst);

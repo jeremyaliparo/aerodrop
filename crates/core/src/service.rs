@@ -47,6 +47,7 @@ pub struct TrustedInfo {
     pub name: String,
     pub server_fp: [u8; 32],
     pub last_addr: Option<SocketAddr>,
+    pub manual_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
     pub auto_accept: bool,
 }
@@ -58,10 +59,19 @@ impl From<&TrustedDevice> for TrustedInfo {
             name: d.name.clone(),
             server_fp: d.server_fp,
             last_addr: d.last_addr,
+            manual_addr: d.manual_addr,
             added_at_secs: d.added_at_secs,
             auto_accept: d.auto_accept,
         }
     }
+}
+
+/// A local non-loopback network interface selectable for QR pairing / VPN advertising.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetInterfaceInfo {
+    pub name: String,
+    pub ip: IpAddr,
+    pub is_vpn: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +153,10 @@ pub enum Event {
     Error(String),
 }
 
+/// Default TCP listening port used when a user supplies a bare IP address.
+pub const DEFAULT_PORT: u16 = 47820;
+/// Default limit for concurrent incoming transfers from distinct peers.
+pub const DEFAULT_MAX_CONCURRENT_INCOMING: usize = 2;
 const MAX_DEVICE_NAME_CHARS: usize = 48;
 const MAX_EVENT_FILES: usize = 50;
 const MAX_CONCURRENT_CONNS: usize = 128;
@@ -182,15 +196,87 @@ struct ActiveTransferGuard {
 
 impl Drop for ActiveTransferGuard {
     fn drop(&mut self) {
-        let mut active = self
-            .shared
-            .active
+        self.shared
+            .active_peers
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if active.as_deref() == Some(self.device_id.as_str()) {
-            *active = None;
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.device_id);
     }
+}
+
+/// Parse a user-supplied manual peer address (`ip:port`, `[ipv6]:port`, or bare IP
+/// which defaults to `DEFAULT_PORT`).
+pub fn parse_manual_addr(raw: &str) -> Result<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("address is empty");
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    let ip_str = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, DEFAULT_PORT));
+    }
+    anyhow::bail!("invalid IP or IP:port address: {trimmed:?}")
+}
+
+fn is_vpn_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "utun",
+        "tun",
+        "tap",
+        "wg",
+        "tailscale",
+        "zt",
+        "nordlynx",
+        "proton",
+        "mullvad",
+    ]
+    .iter()
+    .any(|p| lower == *p || lower.starts_with(p) || lower.contains(p))
+}
+
+/// List selectable non-loopback network interfaces (LAN and VPN tunnels like Tailscale/WireGuard).
+pub fn list_network_interfaces() -> Vec<NetInterfaceInfo> {
+    let Ok(addrs) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for iface in addrs {
+        let ip = iface.addr.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        if let IpAddr::V6(v6) = ip {
+            // Skip IPv6 link-local (fe80::/10) since it requires zone IDs.
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                continue;
+            }
+        }
+        if !seen.insert(ip) {
+            continue;
+        }
+        out.push(NetInterfaceInfo {
+            is_vpn: is_vpn_iface(&iface.name),
+            name: iface.name,
+            ip,
+        });
+    }
+    out.sort_by(|a, b| {
+        let a_v6 = a.ip.is_ipv6();
+        let b_v6 = b.ip.is_ipv6();
+        a_v6.cmp(&b_v6)
+            .then_with(|| a.is_vpn.cmp(&b.is_vpn))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ip.to_string().cmp(&b.ip.to_string()))
+    });
+    out
 }
 
 /// Validate and normalize a user-chosen device display name.
@@ -337,6 +423,8 @@ pub struct ServiceConfig {
     pub discard: bool,
     pub downloads_dir: Option<PathBuf>,
     pub organize_mode: OrganizeMode,
+    pub resume_min_bytes: u64,
+    pub max_concurrent_incoming: usize,
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
     pub receive_target: Option<Arc<dyn crate::target::ReceiveTarget>>,
 }
@@ -362,6 +450,8 @@ impl ServiceConfig {
             discard: false,
             downloads_dir: None,
             organize_mode: OrganizeMode::Flat,
+            resume_min_bytes: crate::resume::DEFAULT_RESUME_MIN_BYTES,
+            max_concurrent_incoming: DEFAULT_MAX_CONCURRENT_INCOMING,
             on_accepted: None,
             receive_target: None,
         }
@@ -389,6 +479,7 @@ struct Shared {
     device_name: Mutex<String>,
     downloads_dir: Mutex<PathBuf>,
     organize_mode: Mutex<OrganizeMode>,
+    advertise_ip_override: Mutex<Option<IpAddr>>,
     identity: Identity,
     device_id: String,
     store: Arc<TrustStore>,
@@ -398,7 +489,7 @@ struct Shared {
     attach_map: Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<ServerStream>>>>,
     offers: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     controls: Mutex<HashMap<u64, Arc<TransferControl>>>,
-    active: Mutex<Option<String>>,
+    active_peers: Mutex<std::collections::HashSet<String>>,
     next_transfer: AtomicU64,
     peers: Mutex<Vec<PeerInfo>>,
     refreshing: AtomicBool,
@@ -531,13 +622,37 @@ impl Shared {
         organized_receive_dir(&base, mode, peer_name, &date)
     }
     fn advertise_ip(&self) -> IpAddr {
-        if let Some(ip) = self.config.advertise_ip {
+        if let Some(ip) = *self.advertise_ip_override.lock().unwrap() {
             return ip;
         }
         if !self.addr.ip().is_unspecified() {
             return self.addr.ip();
         }
         detect_lan_ip().unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]))
+    }
+    fn peer_candidate_addrs(&self, dev: &TrustedDevice, live_peers: &[PeerInfo]) -> Vec<SocketAddr> {
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        if let Some(peer) = live_peers.iter().find(|p| p.device_id == dev.device_id) {
+            for &a in &peer.addrs {
+                if !candidates.contains(&a) {
+                    candidates.push(a);
+                }
+            }
+            if !candidates.contains(&peer.addr) {
+                candidates.push(peer.addr);
+            }
+        }
+        if let Some(manual) = dev.manual_addr {
+            if !candidates.contains(&manual) {
+                candidates.push(manual);
+            }
+        }
+        if let Some(last) = dev.last_addr {
+            if !candidates.contains(&last) {
+                candidates.push(last);
+            }
+        }
+        candidates
     }
     fn qr_info(&self) -> PairingQrInfo {
         let token = *self.pair_token.lock().unwrap();
@@ -729,6 +844,40 @@ impl ServiceHandle {
             Err(anyhow::anyhow!("unknown device"))
         }
     }
+    pub fn set_peer_manual_addr(
+        &self,
+        device_id: &str,
+        manual_addr: Option<SocketAddr>,
+    ) -> Result<()> {
+        if self
+            .shared
+            .store
+            .set_manual_addr(device_id, manual_addr)?
+        {
+            self.shared.emit_trusted();
+            self.refresh_peers();
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("unknown device"))
+        }
+    }
+    pub fn set_advertise_ip(&self, ip: Option<IpAddr>) -> PairingQrInfo {
+        *self.shared.advertise_ip_override.lock().unwrap() = ip;
+        if self.shared.config.enable_mdns {
+            if let Some(daemon) = self.shared.mdns.lock().unwrap().clone() {
+                let _ = self.shared.register_mdns_service(&daemon);
+            }
+        }
+        let info = self.shared.qr_info();
+        self.shared.emit(Event::PairingQr(info.clone()));
+        info
+    }
+    pub fn advertise_ip_override(&self) -> Option<IpAddr> {
+        *self.shared.advertise_ip_override.lock().unwrap()
+    }
+    pub fn list_network_interfaces(&self) -> Vec<NetInterfaceInfo> {
+        list_network_interfaces()
+    }
     pub fn remove_trusted(&self, device_id: &str) {
         match self.shared.store.remove(device_id) {
             Ok(_) => self.shared.emit_trusted(),
@@ -836,18 +985,17 @@ impl Service {
         if !config.discard {
             std::fs::create_dir_all(&initial_dl)?;
             if config.receive_target.is_none() {
-                let legacy_resume = initial_dl.join(".aerodrop-resume");
-                if legacy_resume.is_dir() {
-                    let _ = std::fs::remove_dir_all(&legacy_resume);
-                }
+                crate::resume::prune_resume_dir(&initial_dl, crate::resume::RESUME_TTL_SECS);
             }
         }
         let initial_name = load_device_name(&config.config_dir, &config.name);
+        let initial_advertise_ip = config.advertise_ip;
         let shared = Arc::new(Shared {
             config,
             device_name: Mutex::new(initial_name),
             downloads_dir: Mutex::new(initial_dl),
             organize_mode: Mutex::new(initial_organize),
+            advertise_ip_override: Mutex::new(initial_advertise_ip),
             identity,
             device_id,
             store,
@@ -857,7 +1005,7 @@ impl Service {
             attach_map: Arc::new(Mutex::new(HashMap::new())),
             offers: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
-            active: Mutex::new(None),
+            active_peers: Mutex::new(std::collections::HashSet::new()),
             next_transfer: AtomicU64::new(1),
             peers: Mutex::new(Vec::new()),
             refreshing: AtomicBool::new(false),
@@ -1166,12 +1314,15 @@ async fn handle_hello<S>(
         Err(e) => shared.emit(Event::Error(format!("trusted store failed: {e:#}"))),
     }
     // Busy gate (keyed on verified device_id and released by RAII guard).
+    // Allows up to `max_concurrent_incoming` distinct peers simultaneously while
+    // rejecting duplicate concurrent sends from the same peer.
+    let max_inc = shared.config.max_concurrent_incoming.max(1);
     let is_busy = {
-        let mut active = shared.active.lock().unwrap();
-        if active.is_some() {
+        let mut active = shared.active_peers.lock().unwrap();
+        if active.contains(&dev.device_id) || active.len() >= max_inc {
             true
         } else {
-            *active = Some(dev.device_id.clone());
+            active.insert(dev.device_id.clone());
             false
         }
     };
@@ -1327,6 +1478,7 @@ async fn session<S>(
         from_name.clone(),
         total_bytes,
     );
+    let resume_key = crate::resume::compute_transfer_key(&from_id, block_size, &entries);
     let result = receive_data_phase(
         stream,
         &entries,
@@ -1342,6 +1494,8 @@ async fn session<S>(
             target: shared.config.receive_target.clone(),
             protocol_version: negotiated_ver,
             control: Some(ctrl),
+            resume_key: Some(resume_key),
+            resume_min_bytes: shared.config.resume_min_bytes,
         },
     )
     .await;
@@ -1454,28 +1608,8 @@ async fn outbound_text(shared: Arc<Shared>, target_id: String, text: String) {
         shared.emit(finish(false, "unknown target".into()));
         return;
     };
-    let mut candidates: Vec<SocketAddr> = Vec::new();
-    if let Some(peer) = shared
-        .peers
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|p| p.device_id == target_id)
-    {
-        for &a in &peer.addrs {
-            if !candidates.contains(&a) {
-                candidates.push(a);
-            }
-        }
-        if !candidates.contains(&peer.addr) {
-            candidates.push(peer.addr);
-        }
-    }
-    if let Some(last) = trusted.last_addr {
-        if !candidates.contains(&last) {
-            candidates.push(last);
-        }
-    }
+    let live_peers = shared.peers.lock().unwrap().clone();
+    let candidates = shared.peer_candidate_addrs(&trusted, &live_peers);
     let Some(addr) = select_fastest_addr(&candidates).await else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
@@ -1768,29 +1902,9 @@ async fn outbound_entries(
         return;
     };
     // Build deduplicated candidate list: live mDNS addresses first (multi-interface
-    // happy-eyeballs prefers USB/2.5GbE when reachable), fallback to trusted.last_addr.
-    let mut candidates: Vec<SocketAddr> = Vec::new();
-    if let Some(peer) = shared
-        .peers
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|p| p.device_id == target_id)
-    {
-        for &a in &peer.addrs {
-            if !candidates.contains(&a) {
-                candidates.push(a);
-            }
-        }
-        if !candidates.contains(&peer.addr) {
-            candidates.push(peer.addr);
-        }
-    }
-    if let Some(last) = trusted.last_addr {
-        if !candidates.contains(&last) {
-            candidates.push(last);
-        }
-    }
+    // happy-eyeballs prefers USB/2.5GbE when reachable), then manual_addr, then last_addr.
+    let live_peers = shared.peers.lock().unwrap().clone();
+    let candidates = shared.peer_candidate_addrs(&trusted, &live_peers);
     let Some(addr) = select_fastest_addr(&candidates).await else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
@@ -1940,22 +2054,7 @@ async fn refresh_peers_task(shared: Arc<Shared>) {
 
     let mut trusted_set = tokio::task::JoinSet::new();
     for dev in trusted_list {
-        let mut candidates: Vec<SocketAddr> = Vec::new();
-        if let Some(p) = prev_peers.iter().find(|p| p.device_id == dev.device_id) {
-            for &a in &p.addrs {
-                if !candidates.contains(&a) {
-                    candidates.push(a);
-                }
-            }
-            if !candidates.contains(&p.addr) {
-                candidates.push(p.addr);
-            }
-        }
-        if let Some(last) = dev.last_addr {
-            if !candidates.contains(&last) {
-                candidates.push(last);
-            }
-        }
+        let candidates = shared.peer_candidate_addrs(&dev, &prev_peers);
         trusted_set.spawn(async move {
             let reachable =
                 probe_trusted_addrs(&candidates, dev.server_fp, TRUSTED_PROBE_TIMEOUT).await;
@@ -2537,12 +2636,40 @@ mod tests {
     #[tokio::test]
     async fn busy_second_sender_rejected() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let mut a = start_node("Alice", false).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+            let (ftx, frx) = mpsc::unbounded_channel::<Event>();
+            let mut cfg = ServiceConfig::new("Alice", dir.path().to_path_buf());
+            cfg.bind = IpAddr::from([127, 0, 0, 1]);
+            cfg.advertise_ip = Some(IpAddr::from([127, 0, 0, 1]));
+            cfg.enable_mdns = false;
+            cfg.max_concurrent_incoming = 1;
+            let handle = Service::start(cfg, etx).await.unwrap();
+            let accept = Arc::new(std::sync::atomic::AtomicU8::new(2)); // hold B's offer
+            {
+                let h = handle.clone();
+                let flag = accept.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = erx.recv().await {
+                        if let Event::Offer { transfer_id, .. } = &ev {
+                            if flag.load(Ordering::SeqCst) == 1 {
+                                h.respond_offer(*transfer_id, true);
+                            }
+                        }
+                        let _ = ftx.send(ev);
+                    }
+                });
+            }
+            let mut a = Node {
+                handle,
+                rx: frx,
+                accept,
+                dir,
+            };
             let mut b = start_node("Bob", false).await;
             let c = start_node("Carol", false).await;
             b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
             c.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
-            a.accept.store(2, Ordering::SeqCst); // hold B's offer
             let src = b.dir.path().join("held.txt");
             fs::write(&src, b"held").unwrap();
             b.handle.send_files(a.handle.device_id(), vec![src]);
@@ -3644,6 +3771,348 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumable_transfer_skips_verified_blocks_after_disconnect() {
+        use crate::protocol::{bitset_has, write_data_block};
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+            let (ftx, rx) = mpsc::unbounded_channel::<Event>();
+            let mut cfg = ServiceConfig::new("Alice", dir.path().to_path_buf());
+            cfg.bind = IpAddr::from([127, 0, 0, 1]);
+            cfg.advertise_ip = Some(IpAddr::from([127, 0, 0, 1]));
+            cfg.enable_mdns = false;
+            cfg.resume_min_bytes = 1024;
+            let handle = Service::start(cfg, etx).await.unwrap();
+            let node_dl = dir.path().join("downloads");
+            {
+                let h = handle.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = erx.recv().await {
+                        if let Event::Offer { transfer_id, .. } = &ev {
+                            h.respond_offer(*transfer_id, true);
+                        }
+                        let _ = ftx.send(ev);
+                    }
+                });
+            }
+            let a = Node {
+                handle,
+                rx,
+                accept: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+                dir,
+            };
+            let (_td, hello, _) = paired_client(&a, "Resumer").await;
+            let qr = a.handle.pairing_qr();
+            let block_size = DEFAULT_BLOCK_SIZE;
+            let payload = patterned(3 * block_size as usize + 12_345, 73);
+            let entries = vec![Entry {
+                rel_path: "movie.mkv".into(),
+                is_dir: false,
+                size: payload.len() as u64,
+            }];
+
+            // First attempt: send blocks 0 and 1, then drop abruptly.
+            {
+                let mut control = tls_client(qr.addr, qr.fp).await.unwrap();
+                write_message(&mut control, &hello.message(hello.auth))
+                    .await
+                    .unwrap();
+                write_message(
+                    &mut control,
+                    &Message::Offer {
+                        entries: entries.clone(),
+                        block_size,
+                    },
+                )
+                .await
+                .unwrap();
+                let token = match read_message(&mut control).await.unwrap() {
+                    Message::AcceptV4 {
+                        accept: true,
+                        token,
+                        have_blocks,
+                    } => {
+                        assert!(have_blocks.is_empty());
+                        token
+                    }
+                    other => panic!("expected AcceptV4, got {other:?}"),
+                };
+                let mut data = tls_client(qr.addr, qr.fp).await.unwrap();
+                write_message(&mut data, &Message::Attach { token })
+                    .await
+                    .unwrap();
+                write_data_block(&mut data, 0, &payload[..block_size as usize])
+                    .await
+                    .unwrap();
+                write_data_block(
+                    &mut data,
+                    1,
+                    &payload[block_size as usize..2 * block_size as usize],
+                )
+                .await
+                .unwrap();
+                data.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(data);
+                drop(control);
+            }
+            let mut rx = a.rx;
+            let (ok, _) = wait_finished(&mut rx, Direction::Incoming).await;
+            assert!(!ok, "first attempt should fail");
+            assert!(node_dl.join(".aerodrop-resume").is_dir());
+
+            // Second attempt: receiver must advertise blocks 0 and 1 in have_blocks.
+            {
+                let mut control = tls_client(qr.addr, qr.fp).await.unwrap();
+                write_message(&mut control, &hello.message(hello.auth))
+                    .await
+                    .unwrap();
+                write_message(
+                    &mut control,
+                    &Message::Offer {
+                        entries: entries.clone(),
+                        block_size,
+                    },
+                )
+                .await
+                .unwrap();
+                let (token, have_blocks) = match read_message(&mut control).await.unwrap() {
+                    Message::AcceptV4 {
+                        accept: true,
+                        token,
+                        have_blocks,
+                    } => (token, have_blocks),
+                    other => panic!("expected AcceptV4, got {other:?}"),
+                };
+                assert!(bitset_has(&have_blocks, 0), "block 0 must be resumed");
+                assert!(bitset_has(&have_blocks, 1), "block 1 must be resumed");
+                assert!(!bitset_has(&have_blocks, 2), "block 2 not yet received");
+                assert!(!bitset_has(&have_blocks, 3), "block 3 not yet received");
+
+                let mut data = tls_client(qr.addr, qr.fp).await.unwrap();
+                write_message(&mut data, &Message::Attach { token })
+                    .await
+                    .unwrap();
+                write_data_block(
+                    &mut data,
+                    2,
+                    &payload[2 * block_size as usize..3 * block_size as usize],
+                )
+                .await
+                .unwrap();
+                write_data_block(&mut data, 3, &payload[3 * block_size as usize..])
+                    .await
+                    .unwrap();
+                data.flush().await.unwrap();
+                let _ = data.shutdown().await;
+                // Wait until both remaining blocks are ingested before sending Complete
+                // so Complete does not race ahead of the Attach stream on loopback.
+                loop {
+                    match rx.recv().await {
+                        Some(Event::Progress { bytes, .. }) if bytes >= payload.len() as u64 => break,
+                        Some(_) => {}
+                        None => panic!("event channel closed before progress completed"),
+                    }
+                }
+
+                let mut block_hashes = Vec::new();
+                for i in 0..4usize {
+                    let s = i * block_size as usize;
+                    let e = ((i + 1) * block_size as usize).min(payload.len());
+                    block_hashes.push(*blake3::hash(&payload[s..e]).as_bytes());
+                }
+                write_message(&mut control, &Message::Complete { block_hashes })
+                    .await
+                    .unwrap();
+                match read_message(&mut control).await.unwrap() {
+                    Message::Done { ok: true, .. } => {}
+                    other => panic!("expected Done ok, got {other:?}"),
+                }
+            }
+            let (ok, _) = wait_finished(&mut rx, Direction::Incoming).await;
+            assert!(ok, "resumed transfer must succeed");
+            assert_eq!(fs::read(node_dl.join("movie.mkv")).unwrap(), payload);
+            assert!(
+                !node_dl.join(".aerodrop-resume").exists(),
+                "staging dir cleaned after commit"
+            );
+            a.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_peer_transfers_and_limit() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            let mut c = start_node("Carol", false).await;
+            let d = start_node("Dave", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            c.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            d.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+
+            a.accept.store(2, Ordering::SeqCst); // hold offers from Bob and Carol
+            let p_b = b.dir.path().join("from_bob.txt");
+            let p_c = c.dir.path().join("from_carol.txt");
+            fs::write(&p_b, b"bob-payload").unwrap();
+            fs::write(&p_c, b"carol-payload").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![p_b]);
+            let (tid_b, _, _) = wait_offer(&mut a.rx).await;
+            c.handle.send_files(a.handle.device_id(), vec![p_c]);
+            let (tid_c, _, _) = wait_offer(&mut a.rx).await;
+            assert_ne!(tid_b, tid_c);
+
+            // Dave (3rd distinct peer) hits the default limit of 2 -> busy.
+            let auth_d = crate::trust::TrustStore::load_or_empty(d.dir.path())
+                .unwrap()
+                .find_by_id(&a.handle.device_id())
+                .unwrap()
+                .auth;
+            let hello_d = HelloParams {
+                name: "Dave".into(),
+                device_id: d.handle.device_id(),
+                auth: Some(auth_d),
+                server_fp: Some(d.handle.fingerprint()),
+                listen_port: d.handle.local_addr().port(),
+            };
+            let err = connect_and_send(
+                a.handle.local_addr(),
+                a.handle.fingerprint(),
+                &hello_d,
+                vec![],
+                vec![],
+                crate::transfer::SendOpts {
+                    progress: None,
+                    streams: 1,
+                    block_size: crate::transfer::DEFAULT_BLOCK_SIZE,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("busy"), "{err:#}");
+
+            // Accept both Bob and Carol; both transfers must succeed concurrently.
+            a.handle.respond_offer(tid_b, true);
+            a.handle.respond_offer(tid_c, true);
+            let (ok_b, msg_b) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            let (ok_c, msg_c) = wait_finished(&mut c.rx, Direction::Outgoing).await;
+            assert!(ok_b, "{msg_b}");
+            assert!(ok_c, "{msg_c}");
+            assert_eq!(fs::read(a.downloads().join("from_bob.txt")).unwrap(), b"bob-payload");
+            assert_eq!(fs::read(a.downloads().join("from_carol.txt")).unwrap(), b"carol-payload");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_addr_used_for_reachability_and_send() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_a_path = dir_a.path().to_path_buf();
+            let start_alice = |path: PathBuf| async move {
+                let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+                let mut cfg = ServiceConfig::new("Alice", path);
+                cfg.bind = IpAddr::from([127, 0, 0, 1]);
+                cfg.port = 0;
+                cfg.advertise_ip = Some(IpAddr::from([127, 0, 0, 1]));
+                cfg.enable_mdns = false;
+                let handle = Service::start(cfg, etx).await.unwrap();
+                let h = handle.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = erx.recv().await {
+                        if let Event::Offer { transfer_id, .. } = ev {
+                            h.respond_offer(transfer_id, true);
+                        }
+                    }
+                });
+                handle
+            };
+
+            let a1 = start_alice(dir_a_path.clone()).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.pair_with(&a1.pairing_qr()).await.unwrap();
+            let alice_id = a1.device_id();
+            let old_addr = a1.local_addr();
+            // Shut down Alice and restart on the same config_dir with a fresh port
+            // so Bob's stored last_addr points at a closed port.
+            a1.shutdown();
+            let a2 = start_alice(dir_a_path.clone()).await;
+            let a2_addr = a2.local_addr();
+            assert_ne!(old_addr, a2_addr, "restarted Alice must bind a fresh port");
+
+            b.handle
+                .set_peer_manual_addr(&alice_id, Some(a2_addr))
+                .unwrap();
+            let trusted = b.handle.trusted();
+            assert_eq!(
+                trusted.iter().find(|t| t.device_id == alice_id).unwrap().manual_addr,
+                Some(a2_addr)
+            );
+            // Wait for PeersRefreshed after set_peer_manual_addr triggered refresh.
+            loop {
+                match b.rx.recv().await {
+                    Some(Event::PeersRefreshed) => break,
+                    Some(_) => {}
+                    None => panic!("channel closed"),
+                }
+            }
+            assert!(b.handle.peers().iter().any(|p| p.device_id == alice_id && p.trusted));
+
+            let src = b.dir.path().join("vpn_drop.txt");
+            fs::write(&src, b"over-tailscale").unwrap();
+            b.handle.send_files(alice_id.clone(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(dir_a_path.join("downloads").join("vpn_drop.txt")).unwrap(),
+                b"over-tailscale"
+            );
+
+            // Clearing manual_addr persists.
+            b.handle.set_peer_manual_addr(&alice_id, None).unwrap();
+            assert!(b
+                .handle
+                .trusted()
+                .iter()
+                .find(|t| t.device_id == alice_id)
+                .unwrap()
+                .manual_addr
+                .is_none());
+            a2.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn parse_manual_addr_variants() {
+        assert_eq!(
+            parse_manual_addr("100.64.0.5:48000").unwrap(),
+            "100.64.0.5:48000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_manual_addr("100.64.0.5").unwrap(),
+            format!("100.64.0.5:{DEFAULT_PORT}").parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_manual_addr("[fd7a:115c:a1e0::1]:49000").unwrap(),
+            "[fd7a:115c:a1e0::1]:49000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_manual_addr("fd7a:115c:a1e0::1").unwrap(),
+            format!("[fd7a:115c:a1e0::1]:{DEFAULT_PORT}")
+                .parse::<SocketAddr>()
+                .unwrap()
+        );
+        assert!(parse_manual_addr("   ").is_err());
+        assert!(parse_manual_addr("not-an-ip").is_err());
     }
 
     #[tokio::test]

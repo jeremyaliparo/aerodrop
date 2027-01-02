@@ -145,6 +145,10 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| default_downloads.clone());
     let initial_organize_mode = initial_prefs.organize_mode;
+    let initial_advertise_ip: Option<IpAddr> = initial_prefs
+        .advertise_ip
+        .as_deref()
+        .and_then(|s| s.trim().parse::<IpAddr>().ok());
     let port = opts.port;
     let print_pairing_uri = opts.print_pairing_uri;
     let start_minimized = opts.minimized;
@@ -170,6 +174,7 @@ fn main() -> Result<()> {
         cfg.enable_mdns = true;
         cfg.downloads_dir = Some(thread_downloads);
         cfg.organize_mode = initial_organize_mode;
+        cfg.advertise_ip = initial_advertise_ip;
         match runtime.block_on(async move { Service::start(cfg, events_tx).await }) {
             Ok(h) => {
                 let _ = handle_tx.send(Ok(h));

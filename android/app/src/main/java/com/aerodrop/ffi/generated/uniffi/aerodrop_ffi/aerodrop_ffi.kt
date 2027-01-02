@@ -803,6 +803,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_device_name(
     ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_list_network_interfaces(
+    ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_local_addr(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_pair_with_uri(
@@ -825,9 +827,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_send_text(
     ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_advertise_ip(
+    ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_auto_accept(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_device_name(
+    ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_set_peer_manual_addr(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_shutdown(
     ): Int
@@ -890,6 +896,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_device_name(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_list_network_interfaces(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_local_addr(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_pair_with_uri(`ptr`: Long,`uri`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -912,10 +920,14 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_send_text(`ptr`: Long,`target`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_set_advertise_ip(`ptr`: Long,`ip`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_set_auto_accept(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`autoAccept`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_set_device_name(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_set_peer_manual_addr(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`addr`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_shutdown(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_trusted(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1060,6 +1072,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_device_name() and 0xFFFF) != 18981) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_list_network_interfaces() and 0xFFFF) != 63510) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_local_addr() and 0xFFFF) != 11279) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1093,10 +1108,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_send_text() and 0xFFFF) != 4096) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_set_advertise_ip() and 0xFFFF) != 49411) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_set_auto_accept() and 0xFFFF) != 2978) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_set_device_name() and 0xFFFF) != 6839) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_set_peer_manual_addr() and 0xFFFF) != 22074) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_shutdown() and 0xFFFF) != 20384) {
@@ -2281,6 +2302,8 @@ public interface FfiServiceInterface {
     
     fun `deviceName`(): kotlin.String
     
+    fun `listNetworkInterfaces`(): List<FfiNetInterface>
+    
     fun `localAddr`(): kotlin.String
     
     fun `pairWithUri`(`uri`: kotlin.String)
@@ -2303,9 +2326,13 @@ public interface FfiServiceInterface {
     
     fun `sendText`(`target`: kotlin.String, `text`: kotlin.String)
     
+    fun `setAdvertiseIp`(`ip`: kotlin.String?): FfiPairingQr
+    
     fun `setAutoAccept`(`deviceId`: kotlin.String, `autoAccept`: kotlin.Boolean)
     
     fun `setDeviceName`(`name`: kotlin.String): kotlin.String
+    
+    fun `setPeerManualAddr`(`deviceId`: kotlin.String, `addr`: kotlin.String?)
     
     fun `shutdown`()
     
@@ -2455,6 +2482,20 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_device_name(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `listNetworkInterfaces`(): List<FfiNetInterface> {
+            return FfiConverterSequenceTypeFfiNetInterface.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_list_network_interfaces(
         it,
         _status)
 }
@@ -2621,6 +2662,21 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
     
 
     
+    @Throws(FfiException::class)override fun `setAdvertiseIp`(`ip`: kotlin.String?): FfiPairingQr {
+            return FfiConverterTypeFfiPairingQr.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_set_advertise_ip(
+        it,
+        
+        FfiConverterOptionalString.lower(`ip`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `setAutoAccept`(`deviceId`: kotlin.String, `autoAccept`: kotlin.Boolean)
         = 
     callWithHandle {
@@ -2648,6 +2704,21 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
     }
     )
     }
+    
+
+    
+    @Throws(FfiException::class)override fun `setPeerManualAddr`(`deviceId`: kotlin.String, `addr`: kotlin.String?)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_set_peer_manual_addr(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterOptionalString.lower(`addr`),_status)
+}
+    }
+    
     
 
     override fun `shutdown`()
@@ -2767,6 +2838,49 @@ public object FfiConverterTypeFfiEntry: FfiConverterRustBuffer<FfiEntry> {
             FfiConverterString.write(value.`relPath`, buf)
             FfiConverterBoolean.write(value.`isDir`, buf)
             FfiConverterULong.write(value.`size`, buf)
+    }
+}
+
+
+
+data class FfiNetInterface (
+    var `name`: kotlin.String
+    , 
+    var `ip`: kotlin.String
+    , 
+    var `isVpn`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiNetInterface: FfiConverterRustBuffer<FfiNetInterface> {
+    override fun read(buf: ByteBuffer): FfiNetInterface {
+        return FfiNetInterface(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiNetInterface) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`ip`) +
+            FfiConverterBoolean.allocationSize(value.`isVpn`)
+    )
+
+    override fun write(value: FfiNetInterface, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`ip`, buf)
+            FfiConverterBoolean.write(value.`isVpn`, buf)
     }
 }
 
@@ -2999,6 +3113,8 @@ data class FfiTrustedInfo (
     , 
     var `lastAddr`: kotlin.String?
     , 
+    var `manualAddr`: kotlin.String?
+    , 
     var `addedAtSecs`: kotlin.ULong
     , 
     var `autoAccept`: kotlin.Boolean
@@ -3022,6 +3138,7 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
         )
@@ -3032,6 +3149,7 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
             FfiConverterString.allocationSize(value.`name`) +
             FfiConverterString.allocationSize(value.`serverFp`) +
             FfiConverterOptionalString.allocationSize(value.`lastAddr`) +
+            FfiConverterOptionalString.allocationSize(value.`manualAddr`) +
             FfiConverterULong.allocationSize(value.`addedAtSecs`) +
             FfiConverterBoolean.allocationSize(value.`autoAccept`)
     )
@@ -3041,6 +3159,7 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
             FfiConverterString.write(value.`name`, buf)
             FfiConverterString.write(value.`serverFp`, buf)
             FfiConverterOptionalString.write(value.`lastAddr`, buf)
+            FfiConverterOptionalString.write(value.`manualAddr`, buf)
             FfiConverterULong.write(value.`addedAtSecs`, buf)
             FfiConverterBoolean.write(value.`autoAccept`, buf)
     }
@@ -3707,6 +3826,34 @@ public object FfiConverterSequenceTypeFfiEntry: FfiConverterRustBuffer<List<FfiE
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiNetInterface: FfiConverterRustBuffer<List<FfiNetInterface>> {
+    override fun read(buf: ByteBuffer): List<FfiNetInterface> {
+        val len = buf.getInt()
+        return List<FfiNetInterface>(len) {
+            FfiConverterTypeFfiNetInterface.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiNetInterface>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiNetInterface.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiNetInterface>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiNetInterface.write(it, buf)
         }
     }
 }

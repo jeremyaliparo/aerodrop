@@ -34,6 +34,7 @@ import uniffi.aerodrop_ffi.FfiEntry
 import uniffi.aerodrop_ffi.FfiEvent
 import uniffi.aerodrop_ffi.FfiEventListener
 import uniffi.aerodrop_ffi.FfiException
+import uniffi.aerodrop_ffi.FfiNetInterface
 import uniffi.aerodrop_ffi.FfiPairingQr
 import uniffi.aerodrop_ffi.FfiPeerInfo
 import uniffi.aerodrop_ffi.FfiReceiveTarget
@@ -140,6 +141,7 @@ data class UiState(
     val transfers: List<UiTransfer> = emptyList(),
     val recentActivity: List<ActivityItem> = emptyList(),
     val offer: UiOffer? = null,
+    val pendingOffers: List<UiOffer> = emptyList(),
     val textOffer: UiTextOffer? = null,
     val qr: FfiPairingQr? = null,
     val toast: String? = null,
@@ -150,6 +152,8 @@ data class UiState(
     val refreshingPeers: Boolean = false,
     val autoCheckUpdates: Boolean = true,
     val organizeMode: OrganizeMode = OrganizeMode.FLAT,
+    val advertiseIp: String? = null,
+    val netInterfaces: List<FfiNetInterface> = emptyList(),
     val updateState: UpdateUiState = UpdateUiState.Idle,
 )
 
@@ -237,6 +241,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             themeMode = loadThemeMode(),
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
             organizeMode = loadOrganizeMode(),
+            advertiseIp = prefs.getString("advertise_ip", null)?.takeIf { it.isNotBlank() },
             recentActivity = loadPersistedHistory(),
         ),
     )
@@ -348,6 +353,60 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val next = _state.value.organizeMode.next()
         prefs.edit().putString("organize_mode", next.name).apply()
         _state.update { it.copy(organizeMode = next) }
+    }
+
+    fun setPeerManualAddr(deviceId: String, addr: String?): String? {
+        val svc = service ?: return "Service is still starting"
+        val cleaned = addr?.trim()?.takeIf { it.isNotEmpty() }
+        return try {
+            svc.setPeerManualAddr(deviceId, cleaned)
+            toast(if (cleaned != null) "Manual IP saved" else "Manual IP cleared")
+            null
+        } catch (e: FfiException.Msg) {
+            e.msg
+        } catch (e: Exception) {
+            e.message ?: "Failed to save manual IP"
+        }
+    }
+
+    fun refreshNetworkInterfaces() {
+        val svc = service ?: return
+        val ifaces = runCatching { svc.listNetworkInterfaces() }.getOrDefault(emptyList())
+        _state.update { it.copy(netInterfaces = ifaces) }
+    }
+
+    fun cycleAdvertiseIp() {
+        val svc = service ?: run { toast("Starting…"); return }
+        val ifaces = runCatching { svc.listNetworkInterfaces() }
+            .getOrElse { _state.value.netInterfaces }
+        val options: List<String?> = listOf<String?>(null) + ifaces.map { it.ip }
+        val cur = _state.value.advertiseIp
+        val curIdx = options.indexOfFirst { it == cur }.let { if (it < 0) 0 else it }
+        val next = options[(curIdx + 1) % options.size]
+        try {
+            val qr = svc.setAdvertiseIp(next)
+            val editor = prefs.edit()
+            if (next == null) {
+                editor.remove("advertise_ip")
+            } else {
+                editor.putString("advertise_ip", next)
+            }
+            editor.apply()
+            _state.update { it.copy(advertiseIp = next, netInterfaces = ifaces, qr = qr) }
+            val label = next?.let { ip ->
+                val iface = ifaces.firstOrNull { it.ip == ip }
+                when {
+                    iface != null && iface.isVpn -> "$ip (VPN)"
+                    iface != null -> "$ip (${iface.name})"
+                    else -> ip
+                }
+            } ?: "Auto (LAN)"
+            toast("QR / VPN interface: $label")
+        } catch (e: FfiException.Msg) {
+            toast("Failed to switch interface: ${e.msg}")
+        } catch (e: Exception) {
+            toast("Failed to switch interface: ${e.message}")
+        }
     }
 
     fun clearHistory() {
@@ -646,12 +705,19 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         runCatching { svc.trusted() }.getOrDefault(emptyList<FfiTrustedInfo>())
                     val snapPeers =
                         runCatching { svc.peers() }.getOrDefault(emptyList<FfiPeerInfo>())
+                    val savedAdvertiseIp = _state.value.advertiseIp
+                    if (!savedAdvertiseIp.isNullOrBlank()) {
+                        runCatching { svc.setAdvertiseIp(savedAdvertiseIp) }
+                    }
+                    val snapIfaces =
+                        runCatching { svc.listNetworkInterfaces() }.getOrDefault(emptyList())
                     val snapQr = runCatching { svc.pairingQr() }.getOrNull()
                     val snapAddr = runCatching { svc.localAddr() }.getOrNull()
                     val snapName = runCatching { svc.deviceName() }.getOrNull()
                     _state.update {
                         it.copy(
                             qr = snapQr,
+                            netInterfaces = snapIfaces,
                             trusted = snapTrusted,
                             peers = snapPeers,
                             onlineIds = snapPeers.map { p -> p.deviceId }.toSet(),
@@ -708,14 +774,32 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         }
     }
 
+    private fun promoteNextOffer(s: UiState, nowMs: Long = System.currentTimeMillis()): UiState {
+        val live = s.pendingOffers.filter { nowMs - it.receivedAtMs < 60_000L }
+        return s.copy(
+            offer = live.firstOrNull(),
+            pendingOffers = live.drop(1),
+        )
+    }
+
     fun respondOffer(transferId: ULong, accept: Boolean, alwaysAutoAcceptDeviceId: String? = null) {
-        _state.update { s ->
-            s.copy(
-                offer = if (s.offer?.transferId == transferId) null else s.offer,
+        val prevActiveOfferId = _state.value.offer?.transferId
+        val after = _state.updateAndGet { s ->
+            val base = s.copy(
                 textOffer = if (s.textOffer?.transferId == transferId) null else s.textOffer,
             )
+            if (base.offer?.transferId == transferId) {
+                promoteNextOffer(base)
+            } else {
+                base.copy(pendingOffers = base.pendingOffers.filterNot { it.transferId == transferId })
+            }
         }
-        TransferService.dismissOffer(appContext)
+        val nextOffer = after.offer
+        if (nextOffer != null && nextOffer.transferId != prevActiveOfferId) {
+            TransferService.showOfferNotification(appContext, nextOffer)
+        } else if (nextOffer == null && after.textOffer == null) {
+            TransferService.dismissOffer(appContext)
+        }
         val svc = service ?: run { toast("Starting…"); return }
         try {
             if (accept && !alwaysAutoAcceptDeviceId.isNullOrEmpty()) {
@@ -728,10 +812,20 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
     }
 
     fun dismissExpiredOffer(transferId: ULong) {
-        _state.update { s ->
-            if (s.offer?.transferId == transferId) s.copy(offer = null) else s
+        val prevActiveOfferId = _state.value.offer?.transferId
+        val after = _state.updateAndGet { s ->
+            if (s.offer?.transferId == transferId) {
+                promoteNextOffer(s)
+            } else {
+                s.copy(pendingOffers = s.pendingOffers.filterNot { it.transferId == transferId })
+            }
         }
-        TransferService.dismissOffer(appContext)
+        val nextOffer = after.offer
+        if (nextOffer != null && nextOffer.transferId != prevActiveOfferId) {
+            TransferService.showOfferNotification(appContext, nextOffer)
+        } else if (nextOffer == null && after.textOffer == null) {
+            TransferService.dismissOffer(appContext)
+        }
     }
 
     fun dismissExpiredTextOffer(transferId: ULong) {
@@ -886,12 +980,18 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 }
                 is FfiEvent.Trusted -> s.copy(trusted = event.devices)
                 is FfiEvent.PairingQr -> s.copy(qr = event.info)
-                is FfiEvent.Offer -> s.copy(
-                    offer = UiOffer(
+                is FfiEvent.Offer -> {
+                    val incomingOffer = UiOffer(
                         event.transferId, event.fromDeviceId, event.fromName,
                         event.entries, event.totalBytes, receivedAtMs = now,
-                    ),
-                )
+                    )
+                    if (s.offer == null) {
+                        s.copy(offer = incomingOffer)
+                    } else {
+                        val live = s.pendingOffers.filter { now - it.receivedAtMs < 60_000L }
+                        s.copy(pendingOffers = live + incomingOffer)
+                    }
+                }
                 is FfiEvent.TransferStarted -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
                     val targetLabel =
@@ -1051,8 +1151,10 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             is FfiEvent.Paired,
             -> pushIdleNotification(after)
             is FfiEvent.Offer -> {
-                currentIncomingPeerName.set(event.fromName)
-                after.offer?.let { TransferService.showOfferNotification(appContext, it) }
+                if (after.offer?.transferId == event.transferId) {
+                    currentIncomingPeerName.set(event.fromName)
+                    after.offer?.let { TransferService.showOfferNotification(appContext, it) }
+                }
             }
             is FfiEvent.TextOffer -> {
                 after.textOffer?.let { TransferService.showTextOfferNotification(appContext, it) }

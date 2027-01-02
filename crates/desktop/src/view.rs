@@ -9,7 +9,7 @@ use crate::theme::{Palette, ThemeMode, UiPrefs};
 use crate::tray::{self, TrayAction, TrayController};
 use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
-use aerodrop_core::{OrganizeMode, MAX_TEXT_DROP_BYTES};
+use aerodrop_core::{list_network_interfaces, parse_manual_addr, OrganizeMode, MAX_TEXT_DROP_BYTES};
 use aerodrop_core::update::{
     apply_staged_binary, check_for_update, download_and_verify_update, now_unix_secs,
     spawn_relaunch, UpdateCheck, UpdateError, UpdateInfo, UpdateKind, AUTO_CHECK_INTERVAL_SECS,
@@ -122,6 +122,10 @@ pub struct AeroApp {
     rename_open: bool,
     rename_draft: String,
     rename_error: Option<String>,
+    manual_ip_target_id: Option<String>,
+    manual_ip_target_name: String,
+    manual_ip_draft: String,
+    manual_ip_error: Option<String>,
     text_send_open: bool,
     text_draft: String,
     text_target_id: Option<String>,
@@ -478,6 +482,10 @@ impl AeroApp {
             rename_open: false,
             rename_draft: String::new(),
             rename_error: None,
+            manual_ip_target_id: None,
+            manual_ip_target_name: String::new(),
+            manual_ip_draft: String::new(),
+            manual_ip_error: None,
             text_send_open: false,
             text_draft: String::new(),
             text_target_id: None,
@@ -827,15 +835,21 @@ impl AeroApp {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let keep = this
                 .update(cx, |this, cx| {
+                    let now = Instant::now();
+                    this.state.tick(now);
                     let Some(offer) = &this.state.offer else {
                         this.offer_ticker_running = false;
                         return false;
                     };
-                    if offer.remaining_secs(Instant::now()) == 0 {
+                    if offer.remaining_secs(now) == 0 {
                         this.state.clear_offer();
-                        this.offer_ticker_running = false;
+                        this.offer_auto_accept = false;
                         cx.notify();
-                        return false;
+                        if this.state.offer.is_none() {
+                            this.offer_ticker_running = false;
+                            return false;
+                        }
+                        return true;
                     }
                     cx.notify();
                     true
@@ -926,6 +940,9 @@ impl AeroApp {
                 h.respond_offer(offer.transfer_id, accept);
                 self.state.clear_offer();
                 self.offer_auto_accept = false;
+                if self.state.offer.is_some() {
+                    self.ensure_offer_ticker(cx);
+                }
             }
             None => self.show_toast("Service still starting…", ToastKind::Warning, cx),
         }
@@ -1094,8 +1111,139 @@ impl AeroApp {
         cx.notify();
     }
 
+    fn advertise_ip_label(&self) -> String {
+        let Some(selected) = self.prefs.advertise_ip.as_deref() else {
+            return "Auto (LAN)".to_string();
+        };
+        if let Some(iface) = list_network_interfaces()
+            .into_iter()
+            .find(|i| i.ip.to_string() == selected)
+        {
+            if iface.is_vpn {
+                format!("{} (VPN · {})", iface.ip, iface.name)
+            } else {
+                format!("{} ({})", iface.ip, iface.name)
+            }
+        } else {
+            selected.to_string()
+        }
+    }
+
+    fn cycle_advertise_ip(&mut self, cx: &mut Context<Self>) {
+        let mut options: Vec<Option<String>> = vec![None];
+        for iface in list_network_interfaces() {
+            options.push(Some(iface.ip.to_string()));
+        }
+        let cur_idx = options
+            .iter()
+            .position(|o| o.as_deref() == self.prefs.advertise_ip.as_deref())
+            .unwrap_or(0);
+        let next = options[(cur_idx + 1) % options.len()].clone();
+        let parsed = next
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+        self.prefs.advertise_ip = next.clone();
+        self.prefs.save(&self.config_dir);
+        if let Some(h) = &self.handle {
+            h.set_advertise_ip(parsed);
+        }
+        let label = self.advertise_ip_label();
+        self.show_toast(
+            format!("QR / VPN interface set to {label}"),
+            ToastKind::Info,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn save_manual_ip(&mut self, cx: &mut Context<Self>) {
+        let Some(target_id) = self.manual_ip_target_id.clone() else {
+            return;
+        };
+        let raw = self.manual_ip_draft.trim().to_string();
+        let parsed = if raw.is_empty() {
+            None
+        } else {
+            match parse_manual_addr(&raw) {
+                Ok(addr) => Some(addr),
+                Err(e) => {
+                    self.manual_ip_error = Some(format!("{e:#}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        match &self.handle {
+            Some(h) => match h.set_peer_manual_addr(&target_id, parsed) {
+                Ok(()) => {
+                    let msg = match parsed {
+                        Some(a) => format!("Manual IP saved: {a}"),
+                        None => "Manual IP cleared".to_string(),
+                    };
+                    self.manual_ip_target_id = None;
+                    self.manual_ip_error = None;
+                    self.show_toast(msg, ToastKind::Success, cx);
+                }
+                Err(e) => {
+                    self.manual_ip_error = Some(format!("{e:#}"));
+                }
+            },
+            None => {
+                self.manual_ip_error = Some("Service is still starting".into());
+            }
+        }
+        cx.notify();
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.manual_ip_target_id.is_some() {
+            if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        for ch in text.chars() {
+                            if !ch.is_control() && self.manual_ip_draft.len() < 80 {
+                                self.manual_ip_draft.push(ch);
+                            }
+                        }
+                        self.manual_ip_error = None;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => {
+                    self.manual_ip_target_id = None;
+                    self.manual_ip_error = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    self.save_manual_ip(cx);
+                }
+                "backspace" => {
+                    if ks.modifiers.control {
+                        self.manual_ip_draft.clear();
+                    } else {
+                        self.manual_ip_draft.pop();
+                    }
+                    self.manual_ip_error = None;
+                    cx.notify();
+                }
+                _ => {
+                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                        if let Some(ch_str) = &ks.key_char {
+                            if self.manual_ip_draft.len() + ch_str.len() <= 80 {
+                                self.manual_ip_draft.push_str(ch_str);
+                                self.manual_ip_error = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if self.text_send_open {
             if ks.modifiers.control && (ks.key == "v" || ks.key == "V") {
                 if let Some(item) = cx.read_from_clipboard() {
@@ -1536,6 +1684,11 @@ impl Render for AeroApp {
         // Rename own device modal overlay.
         if self.rename_open {
             root = root.child(self.rename_modal(pal, cx));
+        }
+
+        // Manual peer IP / VPN address modal overlay.
+        if self.manual_ip_target_id.is_some() {
+            root = root.child(self.manual_ip_modal(pal, cx));
         }
 
         // Settings modal overlay.
@@ -2876,9 +3029,13 @@ impl AeroApp {
             let aa_target = dev.device_id.clone();
             let aa_on = dev.auto_accept;
             let forget_target = dev.device_id.clone();
+            let ip_target_id = dev.device_id.clone();
+            let ip_target_name = dev.name.clone();
+            let ip_current = dev.manual_addr.map(|a| a.to_string()).unwrap_or_default();
             let send_id = gpui::ElementId::Name(format!("send-{}", dev.device_id).into());
             let aa_id = gpui::ElementId::Name(format!("aa-{}", dev.device_id).into());
             let thumb_id = gpui::ElementId::Name(format!("aa-thumb-{}", dev.device_id).into());
+            let ip_id = gpui::ElementId::Name(format!("ip-{}", dev.device_id).into());
             let forget_id = gpui::ElementId::Name(format!("forget-{}", dev.device_id).into());
 
             let send_btn = if queue_nonempty && online {
@@ -2928,11 +3085,13 @@ impl AeroApp {
             };
 
             let status_text = if online {
-                "Online · Ready"
+                "Online · Ready".to_string()
+            } else if let Some(manual) = dev.manual_addr {
+                format!("Manual · {manual}")
             } else if dev.last_addr.is_some() {
-                "Offline · last IP ready"
+                "Offline · last IP ready".to_string()
             } else {
-                "Offline"
+                "Offline".to_string()
             };
 
             col = col.child(
@@ -3081,39 +3240,80 @@ impl AeroApp {
                             )
                             .child(
                                 div()
-                                    .id(forget_id)
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_md()
-                                    .bg(if confirming_forget {
-                                        pal.status_danger
-                                    } else {
-                                        pal.status_danger_soft
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if confirming_forget {
-                                        rgb(0xFFFFFF)
-                                    } else {
-                                        pal.status_danger
-                                    })
-                                    .child(if confirming_forget {
-                                        "Confirm?"
-                                    } else {
-                                        "Forget"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if confirming_forget {
-                                            if let Some(h) = &this.handle {
-                                                h.remove_trusted(&forget_target);
-                                            }
-                                            this.forget_confirm_id = None;
-                                        } else {
-                                            this.forget_confirm_id = Some(forget_target.clone());
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id(ip_id)
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_md()
+                                            .bg(if dev.manual_addr.is_some() {
+                                                pal.accent_soft
+                                            } else {
+                                                pal.bg_elevated
+                                            })
+                                            .border_1()
+                                            .border_color(if dev.manual_addr.is_some() {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.border_subtle
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if dev.manual_addr.is_some() {
+                                                pal.accent_cyan
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .child("IP")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.manual_ip_target_id = Some(ip_target_id.clone());
+                                                this.manual_ip_target_name = ip_target_name.clone();
+                                                this.manual_ip_draft = ip_current.clone();
+                                                this.manual_ip_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(forget_id)
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_md()
+                                            .bg(if confirming_forget {
+                                                pal.status_danger
+                                            } else {
+                                                pal.status_danger_soft
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if confirming_forget {
+                                                rgb(0xFFFFFF)
+                                            } else {
+                                                pal.status_danger
+                                            })
+                                            .child(if confirming_forget {
+                                                "Confirm?"
+                                            } else {
+                                                "Forget"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if confirming_forget {
+                                                    if let Some(h) = &this.handle {
+                                                        h.remove_trusted(&forget_target);
+                                                    }
+                                                    this.forget_confirm_id = None;
+                                                } else {
+                                                    this.forget_confirm_id = Some(forget_target.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
             );
@@ -3539,6 +3739,125 @@ impl AeroApp {
             )
     }
 
+    fn manual_ip_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let draft_display = if self.manual_ip_draft.is_empty() {
+            "100.64.0.5 or 192.168.1.42:47820".to_string()
+        } else {
+            format!("{}|", self.manual_ip_draft)
+        };
+        let peer_name = self.manual_ip_target_name.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(400.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(format!("Manual address for {peer_name}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child("Set a Tailscale, WireGuard, or cross-subnet IP (port defaults to 47820)."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(if self.manual_ip_error.is_some() {
+                                pal.status_danger
+                            } else {
+                                pal.accent_primary
+                            })
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2p5()
+                            .text_sm()
+                            .text_color(if self.manual_ip_draft.is_empty() {
+                                pal.text_muted
+                            } else {
+                                pal.text_primary
+                            })
+                            .child(draft_display),
+                    )
+                    .when_some(self.manual_ip_error.clone(), |el, err| {
+                        el.child(div().text_xs().text_color(pal.status_danger).child(err))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                secondary_btn("manual-ip-clear", pal)
+                                    .px_2p5()
+                                    .py(px(5.))
+                                    .text_xs()
+                                    .child("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.manual_ip_draft.clear();
+                                        this.manual_ip_error = None;
+                                        this.save_manual_ip(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        secondary_btn("manual-ip-cancel", pal)
+                                            .px_3()
+                                            .py(px(5.))
+                                            .text_xs()
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.manual_ip_target_id = None;
+                                                this.manual_ip_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        primary_btn("manual-ip-save", pal)
+                                            .px_3p5()
+                                            .py(px(5.))
+                                            .text_xs()
+                                            .child("Save")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_manual_ip(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
         let toggle_row = |id: &'static str, title: &'static str, subtitle: &'static str, on: bool| {
             div()
@@ -3858,6 +4177,56 @@ impl AeroApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cycle_organize_mode(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("set-advertise-ip")
+                            .cursor_pointer()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .hover(move |s| s.border_color(pal.border_strong))
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text_primary)
+                                            .child("Network interface (QR / VPN)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child("Click to cycle Auto (LAN), Ethernet, or VPN (Tailscale/WireGuard)."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent_cyan)
+                                    .child(self.advertise_ip_label()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_advertise_ip(cx);
                             })),
                     )
                     .child(
@@ -4639,10 +5008,36 @@ impl AeroApp {
                                     .flex_col()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.text_primary)
-                                            .child(format!("Incoming from {}", offer.from_name)),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.text_primary)
+                                                    .child(format!(
+                                                        "Incoming from {}",
+                                                        offer.from_name
+                                                    )),
+                                            )
+                                            .when(!self.state.pending_offers.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(2.))
+                                                        .rounded_full()
+                                                        .bg(pal.accent_soft)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.accent_cyan)
+                                                        .child(format!(
+                                                            "+{} waiting",
+                                                            self.state.pending_offers.len()
+                                                        )),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()

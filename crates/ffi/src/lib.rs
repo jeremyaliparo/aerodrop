@@ -5,7 +5,8 @@ use aerodrop_core::pairing::PairingQr;
 #[cfg(unix)]
 use aerodrop_core::service::SendItem;
 use aerodrop_core::service::{
-    Direction, Event, PairingQrInfo, PeerInfo, Service, ServiceConfig, ServiceHandle, TrustedInfo,
+    list_network_interfaces, parse_manual_addr, Direction, Event, NetInterfaceInfo, PairingQrInfo,
+    PeerInfo, Service, ServiceConfig, ServiceHandle, TrustedInfo,
 };
 use aerodrop_core::target::ReceiveTarget;
 use std::net::SocketAddr;
@@ -81,6 +82,7 @@ pub struct FfiTrustedInfo {
     pub name: String,
     pub server_fp: String,
     pub last_addr: Option<String>,
+    pub manual_addr: Option<String>,
     pub added_at_secs: u64,
     pub auto_accept: bool,
 }
@@ -92,8 +94,26 @@ impl From<TrustedInfo> for FfiTrustedInfo {
             name: t.name,
             server_fp: hex::encode(t.server_fp),
             last_addr: t.last_addr.map(|a| a.to_string()),
+            manual_addr: t.manual_addr.map(|a| a.to_string()),
             added_at_secs: t.added_at_secs,
             auto_accept: t.auto_accept,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiNetInterface {
+    pub name: String,
+    pub ip: String,
+    pub is_vpn: bool,
+}
+
+impl From<NetInterfaceInfo> for FfiNetInterface {
+    fn from(n: NetInterfaceInfo) -> Self {
+        Self {
+            name: n.name,
+            ip: n.ip.to_string(),
+            is_vpn: n.is_vpn,
         }
     }
 }
@@ -669,6 +689,43 @@ impl FfiService {
         Ok(())
     }
 
+    pub fn set_peer_manual_addr(
+        &self,
+        device_id: String,
+        addr: Option<String>,
+    ) -> Result<(), FfiError> {
+        let parsed = match addr.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => Some(parse_manual_addr(s).map_err(|e| FfiError::Msg {
+                msg: format!("{e:#}"),
+            })?),
+        };
+        self.handle()?
+            .set_peer_manual_addr(&device_id, parsed)
+            .map_err(|e| FfiError::Msg {
+                msg: format!("{e:#}"),
+            })?;
+        Ok(())
+    }
+
+    pub fn set_advertise_ip(&self, ip: Option<String>) -> Result<FfiPairingQr, FfiError> {
+        let parsed = match ip.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => Some(
+                s.parse::<std::net::IpAddr>()
+                    .map_err(|e| FfiError::from(format!("invalid IP address {s:?}: {e}")))?,
+            ),
+        };
+        Ok(FfiPairingQr::from(self.handle()?.set_advertise_ip(parsed)))
+    }
+
+    pub fn list_network_interfaces(&self) -> Result<Vec<FfiNetInterface>, FfiError> {
+        Ok(list_network_interfaces()
+            .into_iter()
+            .map(FfiNetInterface::from)
+            .collect())
+    }
+
     pub fn shutdown(&self) {
         let mut inner = match self.inner.lock() {
             Ok(g) => g,
@@ -997,6 +1054,54 @@ mod tests {
         wait_for(&la.events, "TextSent on A", |e| {
             matches!(e, FfiEvent::TextSent { ok: true, .. })
         });
+
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[test]
+    fn manual_addr_and_advertise_ip_roundtrip() {
+        let la = Arc::new(Collecting::default());
+        let lb = Arc::new(Collecting::default());
+        let ta = tempfile::tempdir().unwrap();
+        let tb = tempfile::tempdir().unwrap();
+        let a = FfiService::start(config("Alice", ta.path()), la.clone(), None).unwrap();
+        let b = FfiService::start(config("Bob", tb.path()), lb.clone(), None).unwrap();
+
+        a.pair_with_uri(b.pairing_qr().unwrap().uri).unwrap();
+        wait_for(&la.events, "Paired on A", |e| {
+            matches!(e, FfiEvent::Paired { .. })
+        });
+        let b_id = b.device_id().unwrap();
+        let b_addr = b.local_addr().unwrap();
+        a.set_peer_manual_addr(b_id.clone(), Some(b_addr.clone()))
+            .unwrap();
+        assert_eq!(
+            a.trusted()
+                .unwrap()
+                .iter()
+                .find(|t| t.device_id == b_id)
+                .unwrap()
+                .manual_addr,
+            Some(b_addr)
+        );
+        assert!(a
+            .set_peer_manual_addr(b_id.clone(), Some("bad-addr".into()))
+            .is_err());
+        a.set_peer_manual_addr(b_id.clone(), None).unwrap();
+        assert!(a
+            .trusted()
+            .unwrap()
+            .iter()
+            .find(|t| t.device_id == b_id)
+            .unwrap()
+            .manual_addr
+            .is_none());
+
+        let qr = a.set_advertise_ip(Some("100.64.0.10".into())).unwrap();
+        assert!(qr.uri.contains("100.64.0.10"));
+        assert!(a.set_advertise_ip(Some("nope".into())).is_err());
+        let _ifaces = a.list_network_interfaces().unwrap();
 
         a.shutdown();
         b.shutdown();

@@ -12,6 +12,7 @@ pub struct TrustedDevice {
     pub server_fp: [u8; 32],
     pub auth: [u8; 32],
     pub last_addr: Option<SocketAddr>,
+    pub manual_addr: Option<SocketAddr>,
     pub added_at_secs: u64,
     pub auto_accept: bool,
 }
@@ -29,6 +30,8 @@ struct StoredDevice {
     server_fp: String,
     auth: String,
     last_addr: Option<StoredAddr>,
+    #[serde(default)]
+    manual_addr: Option<StoredAddr>,
     added_at_secs: u64,
     #[serde(default)]
     auto_accept: bool,
@@ -63,6 +66,7 @@ impl TrustedDevice {
             server_fp,
             auth,
             last_addr,
+            manual_addr: None,
             added_at_secs: now_secs(),
             auto_accept: false,
         }
@@ -74,6 +78,10 @@ impl TrustedDevice {
             server_fp: hex::encode(self.server_fp),
             auth: hex::encode(self.auth),
             last_addr: self.last_addr.map(|a| StoredAddr {
+                ip: a.ip().to_string(),
+                port: a.port(),
+            }),
+            manual_addr: self.manual_addr.map(|a| StoredAddr {
                 ip: a.ip().to_string(),
                 port: a.port(),
             }),
@@ -91,6 +99,9 @@ impl TrustedDevice {
             auth: auth.try_into().ok()?,
             last_addr: s
                 .last_addr
+                .and_then(|a| a.ip.parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, a.port))),
+            manual_addr: s
+                .manual_addr
                 .and_then(|a| a.ip.parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, a.port))),
             added_at_secs: s.added_at_secs,
             auto_accept: s.auto_accept,
@@ -198,6 +209,22 @@ impl TrustStore {
         };
         d.auto_accept = auto_accept;
         self.save_locked(&guard)?;
+        Ok(true)
+    }
+
+    pub fn set_manual_addr(
+        &self,
+        device_id: &str,
+        manual_addr: Option<SocketAddr>,
+    ) -> Result<bool> {
+        let mut guard = self.devices.lock().unwrap();
+        let Some(d) = guard.iter_mut().find(|d| d.device_id == device_id) else {
+            return Ok(false);
+        };
+        if d.manual_addr != manual_addr {
+            d.manual_addr = manual_addr;
+            self.save_locked(&guard)?;
+        }
         Ok(true)
     }
 
@@ -420,6 +447,29 @@ mod tests {
             .unwrap();
         let reloaded = TrustStore::load_or_empty(td.path()).unwrap();
         assert_eq!(reloaded.find_by_id("v6").unwrap().last_addr, Some(addr));
+    }
+
+    #[test]
+    fn manual_addr_roundtrip_and_clear_persists() {
+        let td = tempfile::tempdir().unwrap();
+        let store = TrustStore::load_or_empty(td.path()).unwrap();
+        store
+            .upsert(TrustedDevice::new(
+                "vpn1".into(),
+                "VPN Peer".into(),
+                [7u8; 32],
+                [8u8; 32],
+                None,
+            ))
+            .unwrap();
+        let manual: SocketAddr = "100.64.0.42:47820".parse().unwrap();
+        assert!(store.set_manual_addr("vpn1", Some(manual)).unwrap());
+        let reloaded = TrustStore::load_or_empty(td.path()).unwrap();
+        assert_eq!(reloaded.find_by_id("vpn1").unwrap().manual_addr, Some(manual));
+        assert!(reloaded.set_manual_addr("vpn1", None).unwrap());
+        let reloaded2 = TrustStore::load_or_empty(td.path()).unwrap();
+        assert_eq!(reloaded2.find_by_id("vpn1").unwrap().manual_addr, None);
+        assert!(!reloaded2.set_manual_addr("missing", Some(manual)).unwrap());
     }
 
     #[cfg(unix)]

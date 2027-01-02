@@ -89,6 +89,18 @@ impl FileSink {
         }
         Ok(Self { file })
     }
+
+    pub fn open_or_create(path: &std::path::Path, size: u64) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if file.metadata()?.len() != size {
+            file.set_len(size)?;
+        }
+        Ok(Self { file })
+    }
 }
 
 impl BlockSink for FileSink {

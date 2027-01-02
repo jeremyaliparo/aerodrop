@@ -168,6 +168,9 @@ fun MainScreen(controller: AerodropController) {
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
     var forgetCandidate by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var manualIpTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var manualIpDraft by remember { mutableStateOf("") }
+    var manualIpError by remember { mutableStateOf<String?>(null) }
     var textTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var textDraft by remember { mutableStateOf("") }
     var showUpdateSheet by remember { mutableStateOf(false) }
@@ -646,7 +649,12 @@ fun MainScreen(controller: AerodropController) {
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        if (online) "Online · 24 streams" else "Offline · last IP ready",
+                                        when {
+                                            online -> "Online · 24 streams"
+                                            !dev.manualAddr.isNullOrBlank() -> "Manual · ${dev.manualAddr}"
+                                            !dev.lastAddr.isNullOrBlank() -> "Offline · last IP ready"
+                                            else -> "Offline"
+                                        },
                                         color = if (online) pal.online else pal.warning,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
@@ -712,11 +720,32 @@ fun MainScreen(controller: AerodropController) {
                                         fontSize = 12.sp,
                                     )
                                 }
-                                TextButton(
-                                    onClick = { forgetCandidate = dev.deviceId to dev.name },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Text("Forget", color = pal.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    TextButton(
+                                        onClick = {
+                                            val current = dev.manualAddr ?: ""
+                                            manualIpDraft = current
+                                            manualIpError = null
+                                            manualIpTarget = Triple(dev.deviceId, dev.name, current)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            "IP",
+                                            color = if (!dev.manualAddr.isNullOrBlank()) pal.cyan else pal.textSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { forgetCandidate = dev.deviceId to dev.name },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text("Forget", color = pal.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    }
                                 }
                             }
                         }
@@ -970,7 +999,18 @@ fun MainScreen(controller: AerodropController) {
 
     // Software Updates Bottom Sheet
     if (showUpdateSheet) {
+        LaunchedEffect(showUpdateSheet) {
+            controller.refreshNetworkInterfaces()
+        }
         val upd = state.updateState
+        val advertiseLabel = state.advertiseIp?.let { ip ->
+            val iface = state.netInterfaces.firstOrNull { it.ip == ip }
+            when {
+                iface != null && iface.isVpn -> "$ip (VPN)"
+                iface != null -> "$ip (${iface.name})"
+                else -> ip
+            }
+        } ?: "Auto (LAN)"
         val isBusy = upd is UpdateUiState.Checking || upd is UpdateUiState.Downloading
         val releaseUrl = when (upd) {
             is UpdateUiState.Available -> upd.info.releaseUrl
@@ -1038,6 +1078,48 @@ fun MainScreen(controller: AerodropController) {
                         ) {
                             Text(
                                 state.organizeMode.label(),
+                                color = pal.cyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { controller.cycleAdvertiseIp() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                "Network interface (QR / VPN)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                "Tap to cycle Auto (LAN), Wi-Fi, or VPN (Tailscale/WireGuard).",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                        Surface(
+                            color = pal.accentSoft,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                advertiseLabel,
                                 color = pal.cyan,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1356,6 +1438,81 @@ fun MainScreen(controller: AerodropController) {
         )
     }
 
+    // Manual IP:port / VPN Address Dialog
+    manualIpTarget?.let { (devId, devName, _) ->
+        AlertDialog(
+            onDismissRequest = {
+                manualIpTarget = null
+                manualIpError = null
+            },
+            containerColor = pal.elevated,
+            titleContentColor = pal.textPrimary,
+            textContentColor = pal.textSecondary,
+            title = { Text("Manual address for $devName") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Tailscale, WireGuard, or cross-subnet IP (port defaults to 47820).",
+                        fontSize = 12.sp,
+                        color = pal.textMuted,
+                    )
+                    OutlinedTextField(
+                        value = manualIpDraft,
+                        onValueChange = {
+                            manualIpDraft = it
+                            manualIpError = null
+                        },
+                        singleLine = true,
+                        isError = manualIpError != null,
+                        placeholder = { Text("100.64.0.5 or 192.168.1.42:47820") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    manualIpError?.let { err ->
+                        Text(err, color = pal.danger, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val err = controller.setPeerManualAddr(devId, manualIpDraft)
+                        if (err == null) {
+                            manualIpTarget = null
+                            manualIpError = null
+                        } else {
+                            manualIpError = err
+                        }
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        val err = controller.setPeerManualAddr(devId, null)
+                        if (err == null) {
+                            manualIpTarget = null
+                            manualIpError = null
+                        } else {
+                            manualIpError = err
+                        }
+                    }) {
+                        Text("Clear", color = pal.textSecondary)
+                    }
+                    TextButton(onClick = {
+                        manualIpTarget = null
+                        manualIpError = null
+                    }) {
+                        Text("Cancel", color = pal.textMuted)
+                    }
+                }
+            },
+        )
+    }
+
     // Send Text or Link Dialog
     textTarget?.let { (devId, devName) ->
         AlertDialog(
@@ -1588,12 +1745,31 @@ fun MainScreen(controller: AerodropController) {
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Incoming from ${offer.fromName}",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = pal.textPrimary,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "Incoming from ${offer.fromName}",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = pal.textPrimary,
+                            )
+                            if (state.pendingOffers.isNotEmpty()) {
+                                Surface(
+                                    color = pal.accentSoft,
+                                    shape = CircleShape,
+                                ) {
+                                    Text(
+                                        "+${state.pendingOffers.size} waiting",
+                                        color = pal.cyan,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
                         Text(
                             "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}",
                             fontSize = 12.sp,

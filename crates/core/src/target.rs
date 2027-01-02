@@ -52,6 +52,33 @@ fn bump(path: &Path) -> PathBuf {
     parent.join(format!("{stem} (1){ext}"))
 }
 
+pub(crate) fn move_to_unique_dest(
+    part: &Path,
+    dest_root: &Path,
+    rel_path: &str,
+) -> std::result::Result<PathBuf, String> {
+    let mut candidate = dest_root.to_path_buf();
+    for comp in rel_path.split('/').filter(|c| !c.is_empty()) {
+        candidate.push(comp);
+    }
+    if let Some(parent) = candidate.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    for _ in 0..1024 {
+        while path_occupied(&candidate) {
+            candidate = bump(&candidate);
+        }
+        match std::fs::rename(part, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = bump(&candidate);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not allocate unique destination filename".into())
+}
+
 /// Default target: files under `dest_root`, written to `<final>.aerodrop-part`
 /// and renamed to a unique final path on commit.
 pub struct DirTarget {

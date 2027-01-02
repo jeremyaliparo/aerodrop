@@ -66,6 +66,8 @@ pub struct UiPrefs {
     pub downloads_dir: Option<PathBuf>,
     #[serde(default)]
     pub organize_mode: OrganizeMode,
+    #[serde(default)]
+    pub advertise_ip: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -78,6 +80,7 @@ impl Default for UiPrefs {
             desktop_notifications: true,
             downloads_dir: None,
             organize_mode: OrganizeMode::Flat,
+            advertise_ip: None,
         }
     }
 }
@@ -236,6 +239,7 @@ mod tests {
             desktop_notifications: false,
             downloads_dir: Some(PathBuf::from("D:/Drops")),
             organize_mode: OrganizeMode::ByDevice,
+            advertise_ip: Some("100.64.0.5".into()),
         };
         prefs.save(td.path());
         let loaded = UiPrefs::load(td.path());
@@ -246,6 +250,7 @@ mod tests {
         assert!(!loaded.desktop_notifications);
         assert_eq!(loaded.downloads_dir, Some(PathBuf::from("D:/Drops")));
         assert_eq!(loaded.organize_mode, OrganizeMode::ByDevice);
+        assert_eq!(loaded.advertise_ip.as_deref(), Some("100.64.0.5"));
 
         // Legacy prefs file without updater or tray fields defaults opt-out booleans to true.
         std::fs::write(UiPrefs::path(td.path()), r#"{"theme":"light"}"#).unwrap();
@@ -257,5 +262,6 @@ mod tests {
         assert!(legacy.desktop_notifications);
         assert!(legacy.downloads_dir.is_none());
         assert_eq!(legacy.organize_mode, OrganizeMode::Flat);
+        assert!(legacy.advertise_ip.is_none());
     }
 }

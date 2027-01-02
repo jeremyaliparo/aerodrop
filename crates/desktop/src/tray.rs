@@ -81,23 +81,6 @@ pub fn init_tray() -> Result<(TrayController, mpsc::UnboundedReceiver<TrayAction
     Ok((TrayController { _tray: tray }, rx))
 }
 
-pub fn hide_window(window: &Window) {
-    #[cfg(target_os = "windows")]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-        if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                unsafe {
-                    ShowWindow(win32.hwnd.get() as *mut core::ffi::c_void, SW_HIDE);
-                }
-                return;
-            }
-        }
-    }
-    window.minimize_window();
-}
-
 pub fn show_and_focus_window(window: &Window) {
     #[cfg(target_os = "windows")]
     {

@@ -107,7 +107,7 @@ pub struct AeroApp {
     qr_image: Option<Arc<Image>>,
     qr_uri_cached: String,
     brand_image: Arc<Image>,
-    prefs: UiPrefs,
+    pub(crate) prefs: UiPrefs,
     update_state: UpdateUiState,
     update_modal_open: bool,
     settings_open: bool,
@@ -116,7 +116,8 @@ pub struct AeroApp {
     tray: Option<TrayController>,
     ipc_server: Arc<Mutex<Option<IpcServer>>>,
     instance_mutex: Arc<Mutex<Option<InstanceMutex>>>,
-    window_hidden: bool,
+    active_window: Option<gpui::AnyWindowHandle>,
+    reopening_window: bool,
     force_quit: Arc<AtomicBool>,
     qr_open: bool,
     web_drop_open: bool,
@@ -141,10 +142,127 @@ pub struct AeroApp {
     transfer_ticker_running: bool,
     toast_gen: u64,
     focus_handle: FocusHandle,
-    _appearance_sub: Subscription,
+    _appearance_sub: Option<Subscription>,
+}
+
+/// Keeps the root `AeroApp` entity and window-closed observer alive while no window is open.
+pub struct AeroAppHolder {
+    pub _app: gpui::Entity<AeroApp>,
+    pub _window_closed_sub: Subscription,
+}
+
+impl gpui::Global for AeroAppHolder {}
+
+/// Opens the main GPUI window attached to an existing `AeroApp` entity.
+pub fn open_main_window(app: gpui::Entity<AeroApp>, cx: &mut gpui::App) {
+    if let Some(existing) = cx.windows().into_iter().next() {
+        let _ = existing.update(cx, |_, window, cx| {
+            tray::show_and_focus_window(window);
+            cx.activate(true);
+        });
+        return;
+    }
+    cx.set_window_appearance(app.read(cx).prefs.theme.window_appearance_override());
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(980.), px(660.)), cx);
+    cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            window_min_size: Some(gpui::size(px(800.), px(560.))),
+            show: true,
+            focus: true,
+            window_background: if cfg!(target_os = "windows") {
+                gpui::WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                gpui::WindowBackgroundAppearance::Opaque
+            },
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("aerodrop".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            app.update(cx, |a, cx| a.attach_window(window, cx));
+            app.clone()
+        },
+    )
+    .detach_and_log_err(cx);
+    cx.activate(true);
 }
 
 impl AeroApp {
+    pub(crate) fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    pub(crate) fn is_force_quit(&self) -> bool {
+        self.force_quit.load(Ordering::Acquire)
+    }
+
+    pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_window = Some(window.window_handle());
+        // Let GPUI close and destroy the window; `main.rs`'s `on_window_closed` decides
+        // whether to quit or transition to headless tray mode on Windows.
+        window.on_window_should_close(cx, |_, _| true);
+        let weak_self = cx.entity().downgrade();
+        let appearance_sub = window.observe_window_appearance(move |_, cx| {
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        });
+        self._appearance_sub = Some(appearance_sub);
+        self.focus_handle.focus(window, cx);
+        tray::show_and_focus_window(window);
+    }
+
+    pub fn on_window_closed_id(&mut self, closed_id: gpui::WindowId) {
+        if self.active_window.map(|w| w.window_id()) == Some(closed_id) {
+            self.active_window = None;
+            self._appearance_sub = None;
+        }
+    }
+
+    pub fn present_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(win) = self.active_window {
+            if win
+                .update(cx, |_, window, cx| {
+                    tray::show_and_focus_window(window);
+                    cx.activate(true);
+                })
+                .is_ok()
+            {
+                return;
+            }
+            self.active_window = None;
+            self._appearance_sub = None;
+        }
+        if self.reopening_window {
+            return;
+        }
+        self.reopening_window = true;
+        let app_entity = cx.entity();
+        cx.spawn(async move |this, cx| {
+            #[cfg(target_os = "windows")]
+            {
+                let is_headless = cx.update(|cx| cx.graphical_environment().is_none());
+                if is_headless {
+                    let task = cx.update(|cx| {
+                        cx.request_windowing(gpui::WindowingRequest::Windowed(
+                            gpui::GraphicalEnvironment::detect(),
+                        ))
+                    });
+                    let _ = task.await;
+                }
+            }
+            cx.update(|cx| {
+                open_main_window(app_entity, cx);
+            });
+            let _ = this.update(cx, |this, _| {
+                this.reopening_window = false;
+            });
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         handle_rx: std::sync::mpsc::Receiver<Result<ServiceHandle, String>>,
@@ -157,14 +275,12 @@ impl AeroApp {
         print_pairing_uri: bool,
         demo_queue: Vec<PathBuf>,
         initial_send_paths: Vec<PathBuf>,
-        start_hidden: bool,
         prefs: UiPrefs,
         tray: Option<TrayController>,
         tray_rx: Option<mpsc::UnboundedReceiver<TrayAction>>,
         ipc_server: Arc<Mutex<Option<IpcServer>>>,
         ipc_rx: Option<mpsc::UnboundedReceiver<IpcCommand>>,
         instance_mutex: Arc<Mutex<Option<InstanceMutex>>>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = AppState::new();
@@ -174,47 +290,12 @@ impl AeroApp {
             state.add_paths(demo_queue);
         }
 
-        let has_tray = tray.is_some();
         let force_quit = Arc::new(AtomicBool::new(false));
-        let force_quit_close = force_quit.clone();
-        let weak_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            if force_quit_close.load(Ordering::Acquire) || !has_tray {
-                cx.quit();
-                return true;
-            }
-            let hide = weak_close
-                .update(cx, |this, _| {
-                    if this.prefs.close_to_tray && this.tray.is_some() {
-                        this.window_hidden = true;
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if hide {
-                tray::hide_window(window);
-                false
-            } else {
-                cx.quit();
-                true
-            }
-        });
-
-        let win_handle = window.window_handle();
-
         let brand_image = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             icons::BRAND_PNG.to_vec(),
         ));
         let focus_handle = cx.focus_handle();
-
-        // Live OS Dark/Light mode tracking.
-        let weak_self = cx.entity().downgrade();
-        let appearance_sub = window.observe_window_appearance(move |_, cx| {
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        });
 
         // Zero-idle startup handoff: wakes once when the Tokio service finishes starting.
         cx.spawn(async move |this, cx| {
@@ -339,10 +420,13 @@ impl AeroApp {
                     }
 
                     if !pending_notifs.is_empty() && this.prefs.desktop_notifications {
-                        let win_active = win_handle
-                            .update(cx, |_, window, _| window.is_window_active())
+                        let win_active = this
+                            .active_window
+                            .and_then(|w| {
+                                w.update(cx, |_, window, _| window.is_window_active()).ok()
+                            })
                             .unwrap_or(false);
-                        if this.window_hidden || !win_active {
+                        if !win_active {
                             for (title, body) in pending_notifs {
                                 notifications::notify_async(title, body);
                             }
@@ -407,11 +491,7 @@ impl AeroApp {
                 while let Some(action) = tray_rx.recv().await {
                     let res = this.update(cx, |this, cx| match action {
                         TrayAction::Open => {
-                            this.window_hidden = false;
-                            let _ = win_handle.update(cx, |_, window, _| {
-                                tray::show_and_focus_window(window);
-                            });
-                            cx.notify();
+                            this.present_window(cx);
                         }
                         TrayAction::OpenDownloads => {
                             open_folder(&this.downloads);
@@ -435,10 +515,7 @@ impl AeroApp {
             cx.spawn(async move |this, cx| {
                 while let Some(cmd) = ipc_rx.recv().await {
                     let res = this.update(cx, |this, cx| {
-                        this.window_hidden = false;
-                        let _ = win_handle.update(cx, |_, window, _| {
-                            tray::show_and_focus_window(window);
-                        });
+                        this.present_window(cx);
                         if let IpcCommand::SendPaths(paths) = cmd {
                             if !paths.is_empty() {
                                 this.queue_paths_async(paths, cx);
@@ -492,7 +569,8 @@ impl AeroApp {
             tray,
             ipc_server,
             instance_mutex,
-            window_hidden: start_hidden,
+            active_window: None,
+            reopening_window: false,
             force_quit,
             qr_open: false,
             web_drop_open: false,
@@ -517,7 +595,7 @@ impl AeroApp {
             transfer_ticker_running: false,
             toast_gen: 0,
             focus_handle,
-            _appearance_sub: appearance_sub,
+            _appearance_sub: None,
         }
     }
 
@@ -4251,6 +4329,7 @@ impl AeroApp {
         let toggle_row = |id: &'static str, title: &'static str, subtitle: &'static str, on: bool| {
             div()
                 .id(id)
+                .w_full()
                 .cursor_pointer()
                 .rounded_xl()
                 .border_1()
@@ -4266,6 +4345,8 @@ impl AeroApp {
                 .gap_3()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -4280,6 +4361,8 @@ impl AeroApp {
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px_2()
                         .py(px(3.))
                         .rounded_full()
@@ -4308,13 +4391,17 @@ impl AeroApp {
         div()
             .absolute()
             .inset_0()
+            .px_4()
+            .py_6()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .w(px(440.))
+                    .w(px(500.))
+                    .max_h_full()
+                    .overflow_hidden()
                     .rounded_2xl()
                     .border_1()
                     .border_color(pal.border_strong)
@@ -4326,6 +4413,7 @@ impl AeroApp {
                     .shadow_lg()
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -4345,292 +4433,317 @@ impl AeroApp {
                             ),
                     )
                     .child(
-                        toggle_row(
-                            "set-close-tray",
-                            "Close button hides to system tray",
-                            tray_sub,
-                            self.prefs.close_to_tray && self.tray.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.prefs.close_to_tray = !this.prefs.close_to_tray;
-                            this.prefs.save(&this.config_dir);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        toggle_row(
-                            "set-notifications",
-                            "Desktop notifications",
-                            "Show alerts for incoming offers and completed transfers when unfocused.",
-                            self.prefs.desktop_notifications,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.prefs.desktop_notifications = !this.prefs.desktop_notifications;
-                            this.prefs.save(&this.config_dir);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        toggle_row(
-                            "set-autostart",
-                            "Start at login",
-                            "Launch minimized to the system tray when you sign in.",
-                            self.autostart_enabled,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let target = !this.autostart_enabled;
-                            match os_integration::set_autostart_enabled(target) {
-                                Ok(()) => {
-                                    this.autostart_enabled = target;
-                                    this.show_toast(
-                                        if target {
-                                            "Start at login enabled"
-                                        } else {
-                                            "Start at login disabled"
-                                        },
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                }
-                                Err(e) => {
-                                    this.show_toast(
-                                        format!("Could not update startup setting: {e}"),
-                                        ToastKind::Error,
-                                        cx,
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        toggle_row(
-                            "set-context-menu",
-                            "Right-click \"Send with aerodrop\"",
-                            "Add a file manager context menu entry for quick sending.",
-                            self.context_menu_enabled,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let target = !this.context_menu_enabled;
-                            match os_integration::set_context_menu_enabled(target) {
-                                Ok(()) => {
-                                    this.context_menu_enabled = target;
-                                    this.show_toast(
-                                        if target {
-                                            "Right-click menu enabled"
-                                        } else {
-                                            "Right-click menu removed"
-                                        },
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                }
-                                Err(e) => {
-                                    this.show_toast(
-                                        format!("Could not update context menu: {e}"),
-                                        ToastKind::Error,
-                                        cx,
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
                         div()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .bg(pal.bg_subtle)
-                            .px_3()
-                            .py_2()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pr_1()
                             .flex()
                             .flex_col()
-                            .gap_1p5()
+                            .gap_2()
+                            .child(
+                                toggle_row(
+                                    "set-close-tray",
+                                    "Close button hides to system tray",
+                                    tray_sub,
+                                    self.prefs.close_to_tray && self.tray.is_some(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prefs.close_to_tray = !this.prefs.close_to_tray;
+                                    this.prefs.save(&this.config_dir);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                toggle_row(
+                                    "set-notifications",
+                                    "Desktop notifications",
+                                    "Show alerts for incoming offers and completed transfers when unfocused.",
+                                    self.prefs.desktop_notifications,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prefs.desktop_notifications = !this.prefs.desktop_notifications;
+                                    this.prefs.save(&this.config_dir);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                toggle_row(
+                                    "set-autostart",
+                                    "Start at login",
+                                    "Launch minimized to the system tray when you sign in.",
+                                    self.autostart_enabled,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let target = !this.autostart_enabled;
+                                    match os_integration::set_autostart_enabled(target) {
+                                        Ok(()) => {
+                                            this.autostart_enabled = target;
+                                            this.show_toast(
+                                                if target {
+                                                    "Start at login enabled"
+                                                } else {
+                                                    "Start at login disabled"
+                                                },
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(
+                                                format!("Could not update startup setting: {e}"),
+                                                ToastKind::Error,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                toggle_row(
+                                    "set-context-menu",
+                                    "Right-click \"Send with aerodrop\"",
+                                    "Add a file manager context menu entry for quick sending.",
+                                    self.context_menu_enabled,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let target = !this.context_menu_enabled;
+                                    match os_integration::set_context_menu_enabled(target) {
+                                        Ok(()) => {
+                                            this.context_menu_enabled = target;
+                                            this.show_toast(
+                                                if target {
+                                                    "Right-click menu enabled"
+                                                } else {
+                                                    "Right-click menu removed"
+                                                },
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(
+                                                format!("Could not update context menu: {e}"),
+                                                ToastKind::Error,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
                             .child(
                                 div()
+                                    .w_full()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.text_primary)
+                                                            .child("Receive folder"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(pal.text_muted)
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .child(self.downloads.display().to_string()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap_1p5()
+                                                    .flex_none()
+                                                    .when(self.prefs.downloads_dir.is_some(), |el| {
+                                                        el.child(
+                                                            secondary_btn("set-dl-reset", pal)
+                                                                .px_2()
+                                                                .py(px(3.))
+                                                                .text_xs()
+                                                                .child("Reset")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    let def = this.default_downloads.clone();
+                                                                    this.downloads = def.clone();
+                                                                    this.prefs.downloads_dir = None;
+                                                                    this.prefs.save(&this.config_dir);
+                                                                    if let Some(h) = &this.handle {
+                                                                        h.set_downloads_dir(def);
+                                                                    }
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        secondary_btn("set-dl-change", pal)
+                                                            .px_2p5()
+                                                            .py(px(3.))
+                                                            .text_xs()
+                                                            .child("Change")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.pick_downloads_dir_async(cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-organize-mode")
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .hover(move |s| s.border_color(pal.border_strong))
+                                    .px_3()
+                                    .py_2()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap_3()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
                                             .flex_1()
                                             .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.text_primary)
-                                                    .child("Receive folder"),
+                                                    .child("Organize incoming files"),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(pal.text_muted)
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .child(self.downloads.display().to_string()),
+                                                    .child("Click to cycle Flat, By device, or By date."),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_1p5()
                                             .flex_none()
-                                            .when(self.prefs.downloads_dir.is_some(), |el| {
-                                                el.child(
-                                                    secondary_btn("set-dl-reset", pal)
-                                                        .px_2()
-                                                        .py(px(3.))
-                                                        .text_xs()
-                                                        .child("Reset")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            let def = this.default_downloads.clone();
-                                                            this.downloads = def.clone();
-                                                            this.prefs.downloads_dir = None;
-                                                            this.prefs.save(&this.config_dir);
-                                                            if let Some(h) = &this.handle {
-                                                                h.set_downloads_dir(def);
-                                                            }
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                            })
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py(px(3.))
+                                            .rounded_full()
+                                            .bg(pal.accent_soft)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent_cyan)
+                                            .child(match self.prefs.organize_mode {
+                                                OrganizeMode::Flat => "Flat",
+                                                OrganizeMode::ByDevice => "By device",
+                                                OrganizeMode::ByDate => "By date",
+                                            }),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_organize_mode(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("set-advertise-ip")
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .hover(move |s| s.border_color(pal.border_strong))
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
                                             .child(
-                                                secondary_btn("set-dl-change", pal)
-                                                    .px_2p5()
-                                                    .py(px(3.))
+                                                div()
                                                     .text_xs()
-                                                    .child("Change")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.pick_downloads_dir_async(cx);
-                                                    })),
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text_primary)
+                                                    .child("Network interface (QR / VPN)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(pal.text_muted)
+                                                    .child("Click to cycle Auto (LAN), Ethernet, or VPN (Tailscale/WireGuard)."),
                                             ),
-                                    ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(190.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py(px(3.))
+                                            .rounded_full()
+                                            .bg(pal.accent_soft)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent_cyan)
+                                            .child(self.advertise_ip_label()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_advertise_ip(cx);
+                                    })),
+                            )
+                            .child(
+                                toggle_row(
+                                    "set-auto-update",
+                                    "Auto-check for updates on startup",
+                                    "Turn off for strictly LAN-only use.",
+                                    self.prefs.auto_check_updates,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_auto_check_updates(cx);
+                                })),
                             ),
                     )
                     .child(
                         div()
-                            .id("set-organize-mode")
-                            .cursor_pointer()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .bg(pal.bg_subtle)
-                            .hover(move |s| s.border_color(pal.border_strong))
-                            .px_3()
-                            .py_2()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.text_primary)
-                                            .child("Organize incoming files"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(pal.text_muted)
-                                            .child("Click to cycle Flat, By device, or By date."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .py(px(3.))
-                                    .rounded_full()
-                                    .bg(pal.accent_soft)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.accent_cyan)
-                                    .child(match self.prefs.organize_mode {
-                                        OrganizeMode::Flat => "Flat",
-                                        OrganizeMode::ByDevice => "By device",
-                                        OrganizeMode::ByDate => "By date",
-                                    }),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_organize_mode(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("set-advertise-ip")
-                            .cursor_pointer()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .bg(pal.bg_subtle)
-                            .hover(move |s| s.border_color(pal.border_strong))
-                            .px_3()
-                            .py_2()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.text_primary)
-                                            .child("Network interface (QR / VPN)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(pal.text_muted)
-                                            .child("Click to cycle Auto (LAN), Ethernet, or VPN (Tailscale/WireGuard)."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .py(px(3.))
-                                    .rounded_full()
-                                    .bg(pal.accent_soft)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.accent_cyan)
-                                    .child(self.advertise_ip_label()),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_advertise_ip(cx);
-                            })),
-                    )
-                    .child(
-                        toggle_row(
-                            "set-auto-update",
-                            "Auto-check for updates on startup",
-                            "Turn off for strictly LAN-only use.",
-                            self.prefs.auto_check_updates,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_auto_check_updates(cx);
-                        })),
-                    )
-                    .child(
-                        div()
+                            .flex_none()
                             .pt_1()
                             .flex()
                             .flex_row()
@@ -4723,6 +4836,8 @@ impl AeroApp {
                 .gap_3()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -4742,6 +4857,8 @@ impl AeroApp {
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px_2()
                         .py(px(3.))
                         .rounded_full()

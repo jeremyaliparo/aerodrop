@@ -291,6 +291,34 @@ fun QrGlyph(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
+fun GlobeGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val s = Stroke(width = w * 0.085f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawCircle(
+            color = color,
+            radius = w * 0.39f,
+            center = Offset(w * 0.5f, h * 0.5f),
+            style = s,
+        )
+        drawLine(
+            color = color,
+            start = Offset(w * 0.12f, h * 0.5f),
+            end = Offset(w * 0.88f, h * 0.5f),
+            strokeWidth = w * 0.085f,
+            cap = StrokeCap.Round,
+        )
+        drawOval(
+            color = color,
+            topLeft = Offset(w * 0.31f, h * 0.11f),
+            size = Size(w * 0.38f, h * 0.78f),
+            style = s,
+        )
+    }
+}
+
+@Composable
 fun LaptopGlyph(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val w = size.width

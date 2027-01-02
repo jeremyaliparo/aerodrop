@@ -304,9 +304,9 @@ fun MainScreen(controller: AerodropController) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SlipstreamMark(modifier = Modifier.size(34.dp))
+                SlipstreamMark(modifier = Modifier.size(32.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -315,8 +315,11 @@ fun MainScreen(controller: AerodropController) {
                         Text(
                             "aerodrop",
                             color = pal.textPrimary,
-                            fontSize = 19.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Surface(
                             color = if (state.updateState is UpdateUiState.Available) pal.accentSoft else pal.subtle,
@@ -334,6 +337,8 @@ fun MainScreen(controller: AerodropController) {
                                 color = if (state.updateState is UpdateUiState.Available) pal.cyan else pal.textMuted,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
@@ -374,7 +379,7 @@ fun MainScreen(controller: AerodropController) {
                 // Theme Cycle Button
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .background(pal.surface)
                         .border(1.dp, pal.borderSubtle, CircleShape)
@@ -384,26 +389,38 @@ fun MainScreen(controller: AerodropController) {
                     ThemeGlyph(
                         mode = state.themeMode,
                         color = pal.textPrimary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
 
-                // Guest Web Drop Button
-                OutlinedButton(
-                    onClick = { showWebDropSheet = true },
-                    shape = CircleShape,
-                    border = BorderStroke(
-                        1.dp,
-                        if (state.webDrop != null) pal.accent else pal.borderSubtle,
-                    ),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (state.webDrop != null) pal.accentSoft else pal.surface,
-                        contentColor = if (state.webDrop != null) pal.cyan else pal.textPrimary,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.height(38.dp),
+                // Guest Web Drop Icon Button
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(if (state.webDrop != null) pal.accentSoft else pal.surface)
+                        .border(
+                            1.dp,
+                            if (state.webDrop != null) pal.accent else pal.borderSubtle,
+                            CircleShape,
+                        )
+                        .clickable { showWebDropSheet = true },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text("Web", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    GlobeGlyph(
+                        color = if (state.webDrop != null) pal.cyan else pal.textPrimary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    if (state.webDrop != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 5.dp, end = 5.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(pal.online),
+                        )
+                    }
                 }
 
                 // Pair Pill CTA
@@ -414,12 +431,18 @@ fun MainScreen(controller: AerodropController) {
                     },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp),
                 ) {
                     QrGlyph(color = Color.White, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "Pair",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 

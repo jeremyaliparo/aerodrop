@@ -17,9 +17,6 @@ use aerodrop_core::service::{Event, Service, ServiceConfig, ServiceHandle};
 use anyhow::Result;
 use clap::Parser;
 use gpui::prelude::*;
-use gpui::{
-    px, size, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-};
 use gpui_platform::application;
 use std::io::Write as _;
 use std::net::IpAddr;
@@ -193,71 +190,97 @@ fn main() -> Result<()> {
     let mutex_after = instance_mutex.clone();
     let ui_config_dir = config_dir.clone();
 
-    application()
-        .with_quit_mode(gpui::QuitMode::Explicit)
-        .run(move |cx| {
-            let prefs = theme::UiPrefs::load(&ui_config_dir);
-            cx.set_window_appearance(prefs.theme.window_appearance_override());
+    let mut app_builder = application().with_quit_mode(gpui::QuitMode::Explicit);
+    #[cfg(target_os = "windows")]
+    if start_minimized {
+        app_builder = app_builder.with_windowing(gpui::WindowingRequest::Headless);
+    }
 
-            let (tray_handle, tray_rx) = match tray::init_tray() {
-                Ok((t, rx)) => (Some(t), Some(rx)),
-                Err(e) => {
-                    eprintln!("tray unavailable: {e:#}");
-                    (None, None)
-                }
-            };
-            let start_hidden = start_minimized && tray_handle.is_some();
+    app_builder.run(move |cx| {
+        let prefs = theme::UiPrefs::load(&ui_config_dir);
+        cx.set_window_appearance(prefs.theme.window_appearance_override());
 
-            let bounds = Bounds::centered(None, size(px(980.), px(660.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(800.), px(560.))),
-                    show: !start_hidden,
-                    focus: !start_hidden,
-                    window_background: if cfg!(target_os = "windows") {
-                        WindowBackgroundAppearance::MicaBackdrop
-                    } else {
-                        WindowBackgroundAppearance::Opaque
-                    },
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("aerodrop".into()),
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| {
-                        view::AeroApp::new(
-                            handle_rx,
-                            handle_slot.clone(),
-                            events_rx,
-                            app_name.clone(),
-                            ui_config_dir.clone(),
-                            downloads.clone(),
-                            default_downloads.clone(),
-                            print_pairing_uri,
-                            demo_queue.clone(),
-                            initial_send_paths.clone(),
-                            start_hidden,
-                            prefs.clone(),
-                            tray_handle,
-                            tray_rx,
-                            ipc_server_slot.clone(),
-                            ipc_rx,
-                            instance_mutex.clone(),
-                            window,
-                            cx,
-                        )
-                    })
-                },
+        let (tray_handle, tray_rx) = match tray::init_tray() {
+            Ok((t, rx)) => (Some(t), Some(rx)),
+            Err(e) => {
+                eprintln!("tray unavailable: {e:#}");
+                (None, None)
+            }
+        };
+        let start_hidden = start_minimized && tray_handle.is_some();
+
+        let app = cx.new(|cx| {
+            view::AeroApp::new(
+                handle_rx,
+                handle_slot.clone(),
+                events_rx,
+                app_name.clone(),
+                ui_config_dir.clone(),
+                downloads.clone(),
+                default_downloads.clone(),
+                print_pairing_uri,
+                demo_queue.clone(),
+                initial_send_paths.clone(),
+                prefs.clone(),
+                tray_handle,
+                tray_rx,
+                ipc_server_slot.clone(),
+                ipc_rx,
+                instance_mutex.clone(),
+                cx,
             )
-            .detach_and_log_err(cx);
-            if !start_hidden {
-                cx.activate(true);
+        });
+
+        let window_closed_sub = cx.on_window_closed({
+            let app = app.clone();
+            move |cx, closed_id| {
+                app.update(cx, |a, _| a.on_window_closed_id(closed_id));
+                let should_quit = {
+                    let a = app.read(cx);
+                    a.is_force_quit() || !a.prefs.close_to_tray || !a.has_tray()
+                };
+                if should_quit {
+                    cx.quit();
+                } else {
+                    #[cfg(target_os = "windows")]
+                    cx.defer(|cx| {
+                        // Detach D3D11 and stop VSyncProvider once the window finishes dropping
+                        // so idle CPU drops to 0.0% while tucked into the system tray.
+                        if cx.windows().is_empty() && cx.graphical_environment().is_some() {
+                            cx.request_windowing(gpui::WindowingRequest::Headless)
+                                .detach();
+                        }
+                    });
+                }
             }
         });
+
+        cx.set_global(view::AeroAppHolder {
+            _app: app.clone(),
+            _window_closed_sub: window_closed_sub,
+        });
+
+        if !start_hidden {
+            #[cfg(target_os = "windows")]
+            if cx.graphical_environment().is_none() {
+                let app_open = app.clone();
+                cx.spawn(async move |cx| {
+                    let task = cx.update(|cx| {
+                        cx.request_windowing(gpui::WindowingRequest::Windowed(
+                            gpui::GraphicalEnvironment::detect(),
+                        ))
+                    });
+                    let _ = task.await;
+                    cx.update(|cx| {
+                        view::open_main_window(app_open, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+            view::open_main_window(app, cx);
+        }
+    });
 
     if let Ok(mut guard) = ipc_after.lock() {
         if let Some(srv) = guard.take() {

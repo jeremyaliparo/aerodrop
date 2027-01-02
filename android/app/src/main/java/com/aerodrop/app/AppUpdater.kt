@@ -14,7 +14,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
-internal data class SemVer(
+data class SemVer(
     val major: Int,
     val minor: Int,
     val patch: Int,
@@ -29,7 +29,7 @@ internal data class SemVer(
 }
 
 data class ReleaseUpdateInfo(
-    internal val version: SemVer,
+    val version: SemVer,
     val tag: String,
     val releaseUrl: String,
     val notes: String,
@@ -43,8 +43,8 @@ data class ReleaseUpdateInfo(
 
 sealed class UpdateCheckResult {
     data class UpToDate(
-        internal val current: SemVer,
-        internal val latest: SemVer,
+        val current: SemVer,
+        val latest: SemVer,
     ) : UpdateCheckResult() {
         val latestLabel: String get() = latest.toString()
     }

@@ -305,7 +305,12 @@ class TransferService : Service() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
                 val firstFile = offer.entries.firstOrNull()?.relPath?.substringAfterLast('/')
-                val summary = "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}"
+                val baseSummary = "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}"
+                val summary = if (offer.isPaired) {
+                    baseSummary
+                } else {
+                    "Nearby · Code ${offer.verificationCode ?: "----"} · $baseSummary"
+                }
                 val expanded = if (!firstFile.isNullOrBlank() && offer.entries.size > 1) {
                     "$summary\n$firstFile (+${offer.entries.size - 1} more)"
                 } else if (!firstFile.isNullOrBlank()) {
@@ -313,11 +318,16 @@ class TransferService : Service() {
                 } else {
                     summary
                 }
+                val notifTitle = if (offer.isPaired) {
+                    "Incoming from ${offer.fromName}"
+                } else {
+                    "Nearby offer from ${offer.fromName}"
+                }
                 val notif = NotificationCompat.Builder(context, CHANNEL_OFFERS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
                     .setLargeIcon(brandLargeIcon(context))
                     .setColor(BRAND_ACCENT)
-                    .setContentTitle("Incoming from ${offer.fromName}")
+                    .setContentTitle(notifTitle)
                     .setContentText(summary)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(expanded))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -357,11 +367,16 @@ class TransferService : Service() {
                     declineIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
+                val notifTitle = if (offer.isPaired) {
+                    "Text from ${offer.fromName}"
+                } else {
+                    "Nearby text from ${offer.fromName} (Code ${offer.verificationCode ?: "----"})"
+                }
                 val notif = NotificationCompat.Builder(context, CHANNEL_OFFERS)
                     .setSmallIcon(R.drawable.ic_stat_aerodrop)
                     .setLargeIcon(brandLargeIcon(context))
                     .setColor(BRAND_ACCENT)
-                    .setContentTitle("Text from ${offer.fromName}")
+                    .setContentTitle(notifTitle)
                     .setContentText(offer.preview)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(offer.preview))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)

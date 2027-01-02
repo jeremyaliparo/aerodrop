@@ -9,7 +9,9 @@ use crate::theme::{Palette, ThemeMode, UiPrefs};
 use crate::tray::{self, TrayAction, TrayController};
 use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
-use aerodrop_core::{list_network_interfaces, parse_manual_addr, OrganizeMode, MAX_TEXT_DROP_BYTES};
+use aerodrop_core::{
+    list_network_interfaces, parse_manual_addr, OrganizeMode, ReceiveMode, MAX_TEXT_DROP_BYTES,
+};
 use aerodrop_core::update::{
     apply_staged_binary, check_for_update, download_and_verify_update, now_unix_secs,
     spawn_relaunch, UpdateCheck, UpdateError, UpdateInfo, UpdateKind, AUTO_CHECK_INTERVAL_SECS,
@@ -284,6 +286,7 @@ impl AeroApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = AppState::new();
+        state.receive_mode = prefs.receive_mode.persisted();
         state.history = history::load_history(&config_dir);
         let has_demo_queue = !demo_queue.is_empty();
         if has_demo_queue {
@@ -310,6 +313,8 @@ impl AeroApp {
                         this.device_name = h.device_name();
                         this.state.trusted = h.trusted();
                         this.state.peers = h.peers();
+                        this.state.receive_mode = h.receive_mode();
+                        this.state.receive_mode_expires_at_secs = h.receive_mode_expires_at();
                         this.state.qr = Some(h.pairing_qr());
                         if this.print_pairing_uri && !this.printed_uri {
                             println!("pairing_uri={}", h.pairing_qr().uri);
@@ -356,10 +361,18 @@ impl AeroApp {
                                 from_name,
                                 entries,
                                 total_bytes,
+                                is_paired,
+                                verification_code,
                                 ..
                             } => {
+                                let title = if *is_paired {
+                                    format!("Incoming from {from_name}")
+                                } else {
+                                    let code = verification_code.as_deref().unwrap_or("----");
+                                    format!("Nearby offer from {from_name} (Code {code})")
+                                };
                                 pending_notifs.push((
-                                    format!("Incoming from {from_name}"),
+                                    title,
                                     format!("{} item(s) ({})", entries.len(), fmt_bytes(*total_bytes)),
                                 ));
                             }
@@ -378,12 +391,17 @@ impl AeroApp {
                             Event::TextOffer {
                                 from_name,
                                 preview,
+                                is_paired,
+                                verification_code,
                                 ..
                             } => {
-                                pending_notifs.push((
-                                    format!("Text from {from_name}"),
-                                    preview.clone(),
-                                ));
+                                let title = if *is_paired {
+                                    format!("Text from {from_name}")
+                                } else {
+                                    let code = verification_code.as_deref().unwrap_or("----");
+                                    format!("Nearby text from {from_name} (Code {code})")
+                                };
+                                pending_notifs.push((title, preview.clone()));
                             }
                             Event::TextReceived {
                                 from_name,
@@ -433,6 +451,7 @@ impl AeroApp {
                         }
                     }
 
+                    let had_text_offer = this.state.text_offer.is_some();
                     let cur_toast_exp = this.state.toast.as_ref().map(|(_, exp)| *exp);
                     if cur_toast_exp.is_some() && (cur_toast_exp != had_toast_exp || saw_refresh) {
                         this.schedule_toast_expiry(cx);
@@ -440,6 +459,9 @@ impl AeroApp {
                     if this.state.offer.is_some() && !had_offer {
                         this.offer_auto_accept = false;
                         this.ensure_offer_ticker(cx);
+                    }
+                    if this.state.text_offer.is_some() && !had_text_offer {
+                        this.text_offer_auto_accept = false;
                     }
                     if this.state.transfers.iter().any(|t| t.finished.is_none()) {
                         this.ensure_transfer_ticker(cx);
@@ -608,6 +630,36 @@ impl AeroApp {
         self.prefs.save(&self.config_dir);
         cx.set_window_appearance(self.prefs.theme.window_appearance_override());
         cx.notify();
+    }
+
+    fn cycle_receive_mode(&mut self, cx: &mut Context<Self>) {
+        let next = self.state.receive_mode.next();
+        self.state.receive_mode = next;
+        self.prefs.receive_mode = next.persisted();
+        self.prefs.save(&self.config_dir);
+        if let Some(h) = &self.handle {
+            h.set_receive_mode(next);
+        }
+        let msg = match next {
+            ReceiveMode::Everyone => "Visibility: Everyone (asks before accepting)",
+            ReceiveMode::EveryoneTenMin => "Visibility: Everyone for 10 min (then Paired only)",
+            ReceiveMode::PairedOnly => "Visibility: Paired only",
+        };
+        self.show_toast(msg, ToastKind::Info, cx);
+    }
+
+    fn send_paths_to(&mut self, target_id: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        match &self.handle {
+            Some(h) => {
+                self.state.record_outbound_paths(&target_id, paths.clone());
+                h.send_files(target_id, paths);
+                cx.notify();
+            }
+            None => self.show_toast("Service still starting…", ToastKind::Warning, cx),
+        }
     }
 
     fn has_active_transfer(&self) -> bool {
@@ -1029,13 +1081,17 @@ impl AeroApp {
         let Some(offer) = self.state.offer.clone() else {
             return;
         };
-        let auto_opt = self.offer_auto_accept;
+        let opt_in = self.offer_auto_accept;
         match &self.handle {
             Some(h) => {
-                if accept && auto_opt {
-                    let _ = h.set_auto_accept(&offer.from_device_id, true);
+                if offer.is_paired {
+                    if accept && opt_in {
+                        let _ = h.set_auto_accept(&offer.from_device_id, true);
+                    }
+                    h.respond_offer(offer.transfer_id, accept);
+                } else {
+                    h.respond_offer_with_trust(offer.transfer_id, accept, accept && opt_in);
                 }
-                h.respond_offer(offer.transfer_id, accept);
                 self.state.clear_offer();
                 self.offer_auto_accept = false;
                 if self.state.offer.is_some() {
@@ -1156,13 +1212,17 @@ impl AeroApp {
         let Some(offer) = self.state.text_offer.clone() else {
             return;
         };
-        let auto_opt = self.text_offer_auto_accept;
+        let opt_in = self.text_offer_auto_accept;
         match &self.handle {
             Some(h) => {
-                if accept && auto_opt {
-                    let _ = h.set_auto_accept(&offer.from_device_id, true);
+                if offer.is_paired {
+                    if accept && opt_in {
+                        let _ = h.set_auto_accept(&offer.from_device_id, true);
+                    }
+                    h.respond_offer(offer.transfer_id, accept);
+                } else {
+                    h.respond_offer_with_trust(offer.transfer_id, accept, accept && opt_in);
                 }
-                h.respond_offer(offer.transfer_id, accept);
                 self.state.clear_text_offer();
                 self.text_offer_auto_accept = false;
             }
@@ -1178,15 +1238,26 @@ impl AeroApp {
             .find(|d| self.state.is_online(&d.device_id))
             .or_else(|| self.state.trusted.first())
             .map(|d| d.device_id.clone())
+            .or_else(|| self.state.peers.first().map(|p| p.device_id.clone()))
     }
 
     fn open_text_composer(&mut self, prefill: String, cx: &mut Context<Self>) {
+        self.open_text_composer_for(None, prefill, cx);
+    }
+
+    fn open_text_composer_for(
+        &mut self,
+        target_id: Option<String>,
+        prefill: String,
+        cx: &mut Context<Self>,
+    ) {
         self.text_draft = prefill;
-        if self
-            .text_target_id
-            .as_deref()
-            .is_none_or(|id| !self.state.trusted.iter().any(|d| d.device_id == id))
-        {
+        if let Some(id) = target_id {
+            self.text_target_id = Some(id);
+        } else if self.text_target_id.as_deref().is_none_or(|id| {
+            !self.state.trusted.iter().any(|d| d.device_id == id)
+                && !self.state.peers.iter().any(|p| p.device_id == id)
+        }) {
             self.text_target_id = self.default_text_target_id();
         }
         self.text_send_open = true;
@@ -1208,7 +1279,7 @@ impl AeroApp {
             .clone()
             .or_else(|| self.default_text_target_id())
         else {
-            self.show_toast("Pair a device first", ToastKind::Warning, cx);
+            self.show_toast("No devices found on Wi-Fi yet", ToastKind::Warning, cx);
             return;
         };
         match &self.handle {
@@ -1667,11 +1738,11 @@ impl Render for AeroApp {
                                         .text_color(pal.status_danger)
                                         .child("Couldn't start aerodrop"),
                                 )
-                                .child(
-                                    div()
-                                        .text_color(pal.text_primary)
-                                        .child(format!("{err} — is another instance running?")),
-                                )
+                                    .child(
+                                        div()
+                                            .text_color(pal.text_primary)
+                                            .child(format!("{err}: is another instance running?")),
+                                    )
                                 .child(
                                     div()
                                         .text_xs()
@@ -2315,7 +2386,7 @@ impl AeroApp {
                         div()
                             .text_xs()
                             .text_color(pal.text_muted)
-                            .child("Or paste with Ctrl+V · pick files above"),
+                            .child("Drop files here, or directly onto any device card"),
                     )
             })
             .when(has_queue, |el| {
@@ -2569,10 +2640,19 @@ impl AeroApp {
                 Some(_) => "Finishing…".to_string(),
                 None => "Calculating ETA…".to_string(),
             };
-            let file_summary = if t.files.is_empty() {
-                None
+            let waiting_code = if t.direction == Direction::Outgoing && t.bytes == 0 {
+                t.verification_code.clone()
             } else {
-                Some(summarize_files(&t.files))
+                None
+            };
+            let file_summary = match (t.files.is_empty(), waiting_code) {
+                (true, Some(code)) => Some(format!("Waiting for accept · Code {code}")),
+                (false, Some(code)) => Some(format!(
+                    "{} · Waiting for accept (Code {code})",
+                    summarize_files(&t.files)
+                )),
+                (false, None) => Some(summarize_files(&t.files)),
+                (true, None) => None,
             };
             let row_id = format!("prog-{}-{}", t.id, t.direction as u8);
             let cancel_id = gpui::ElementId::Name(format!("cancel-{tid}-{}", t.direction as u8).into());
@@ -3089,6 +3169,26 @@ impl AeroApp {
             .iter()
             .filter(|d| self.state.is_online(&d.device_id))
             .count();
+        let trusted_ids: Vec<String> = self
+            .state
+            .trusted
+            .iter()
+            .map(|t| t.device_id.clone())
+            .collect();
+        let nearby: Vec<_> = self
+            .state
+            .peers
+            .iter()
+            .filter(|p| !trusted_ids.iter().any(|id| id == &p.device_id))
+            .cloned()
+            .collect();
+        let ready_count = online_count + nearby.len();
+        let vis_mode = self.state.receive_mode;
+        let (vis_bg, vis_fg) = match vis_mode {
+            ReceiveMode::Everyone => (pal.status_online_soft, pal.status_online),
+            ReceiveMode::EveryoneTenMin => (pal.status_warning_soft, pal.status_warning),
+            ReceiveMode::PairedOnly => (pal.bg_subtle, pal.text_muted),
+        };
 
         let mut col = div()
             .flex()
@@ -3102,12 +3202,14 @@ impl AeroApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_sm()
@@ -3117,50 +3219,80 @@ impl AeroApp {
                             )
                             .child(
                                 div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_full()
-                                    .bg(if online_count > 0 {
+                                    .bg(if ready_count > 0 {
                                         pal.status_online_soft
                                     } else {
                                         pal.bg_subtle
                                     })
                                     .text_xs()
-                                    .text_color(if online_count > 0 {
+                                    .text_color(if ready_count > 0 {
                                         pal.status_online
                                     } else {
                                         pal.text_muted
                                     })
-                                    .child(format!("{online_count} online")),
+                                    .child(format!("{ready_count} ready")),
                             ),
                     )
                     .child(
-                        secondary_btn("devices-refresh", pal)
-                            .px_2()
-                            .py(px(3.))
-                            .text_xs()
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_none()
                             .child(
-                                svg()
-                                    .data(icons::ICON_REFRESH)
-                                    .size(px(12.))
-                                    .text_color(if self.state.refreshing_peers {
-                                        pal.accent_primary
-                                    } else {
-                                        pal.text_primary
-                                    }),
+                                div()
+                                    .id("devices-visibility")
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .hover(move |s| s.border_color(pal.border_strong))
+                                    .bg(vis_bg)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(vis_fg)
+                                    .child(vis_mode.label())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_receive_mode(cx);
+                                    })),
                             )
-                            .child(if self.state.refreshing_peers {
-                                "Checking…"
-                            } else {
-                                "Refresh"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_devices(cx);
-                            })),
+                            .child(
+                                secondary_btn("devices-refresh", pal)
+                                    .px_2()
+                                    .py(px(3.))
+                                    .text_xs()
+                                    .child(
+                                        svg()
+                                            .data(icons::ICON_REFRESH)
+                                            .size(px(12.))
+                                            .text_color(if self.state.refreshing_peers {
+                                                pal.accent_primary
+                                            } else {
+                                                pal.text_primary
+                                            }),
+                                    )
+                                    .child(if self.state.refreshing_peers {
+                                        "Checking…"
+                                    } else {
+                                        "Refresh"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_devices(cx);
+                                    })),
+                            ),
                     ),
             );
 
-        if self.state.trusted.is_empty() {
+        if self.state.trusted.is_empty() && nearby.is_empty() {
             col = col.child(
                 div()
                     .rounded_xl()
@@ -3184,13 +3316,13 @@ impl AeroApp {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_primary)
-                            .child("No paired devices yet"),
+                            .child("No devices found yet"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.text_muted)
-                            .child("Pair your phone once using the QR code."),
+                            .child("Open aerodrop on another device on the same Wi-Fi to send instantly, or pair via QR code."),
                     )
                     .child(
                         primary_btn("empty-pair-btn", pal)
@@ -3215,12 +3347,14 @@ impl AeroApp {
             let online = self.state.is_online(&dev.device_id);
             let confirming_forget = self.forget_confirm_id.as_deref() == Some(dev.device_id.as_str());
             let target_id = dev.device_id.clone();
+            let drop_target_id = dev.device_id.clone();
             let aa_target = dev.device_id.clone();
             let aa_on = dev.auto_accept;
             let forget_target = dev.device_id.clone();
             let ip_target_id = dev.device_id.clone();
             let ip_target_name = dev.name.clone();
             let ip_current = dev.manual_addr.map(|a| a.to_string()).unwrap_or_default();
+            let card_id = gpui::ElementId::Name(format!("paired-card-{}", dev.device_id).into());
             let send_id = gpui::ElementId::Name(format!("send-{}", dev.device_id).into());
             let aa_id = gpui::ElementId::Name(format!("aa-{}", dev.device_id).into());
             let thumb_id = gpui::ElementId::Name(format!("aa-thumb-{}", dev.device_id).into());
@@ -3274,7 +3408,7 @@ impl AeroApp {
             };
 
             let status_text = if online {
-                "Online · Ready".to_string()
+                "Online · Drop files here".to_string()
             } else if let Some(manual) = dev.manual_addr {
                 format!("Manual · {manual}")
             } else if dev.last_addr.is_some() {
@@ -3285,10 +3419,21 @@ impl AeroApp {
 
             col = col.child(
                 div()
+                    .id(card_id)
                     .rounded_xl()
                     .border_1()
                     .border_color(pal.border_subtle)
                     .bg(pal.bg_subtle)
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.border_color(pal.accent_primary).bg(pal.accent_soft)
+                    })
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.send_paths_to(
+                            drop_target_id.clone(),
+                            paths.0.iter().cloned().collect(),
+                            cx,
+                        );
+                    }))
                     .p_3()
                     .flex()
                     .flex_col()
@@ -3508,27 +3653,13 @@ impl AeroApp {
             );
         }
 
-        // Unpaired nearby mDNS peers
-        let trusted_ids: Vec<&str> = self
-            .state
-            .trusted
-            .iter()
-            .map(|t| t.device_id.as_str())
-            .collect();
-        let nearby: Vec<_> = self
-            .state
-            .peers
-            .iter()
-            .filter(|p| !trusted_ids.contains(&p.device_id.as_str()))
-            .cloned()
-            .collect();
-
+        // First-class Nearby on Wi-Fi cards (zero pairing required).
         if !nearby.is_empty() {
             let mut nsec = div()
-                .mt_auto()
-                .pt_3()
-                .border_t_1()
-                .border_color(pal.border_subtle)
+                .pt_2()
+                .when(!self.state.trusted.is_empty(), |el| {
+                    el.border_t_1().border_color(pal.border_subtle)
+                })
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -3537,57 +3668,179 @@ impl AeroApp {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text_muted)
-                        .child("Nearby (Unpaired · mDNS)"),
+                        .child("Nearby on Wi-Fi (No pairing needed)"),
                 );
             for (i, peer) in nearby.into_iter().enumerate() {
+                let target_id = peer.device_id.clone();
+                let drop_target_id = peer.device_id.clone();
+                let text_target_id = peer.device_id.clone();
+                let card_id = gpui::ElementId::Name(format!("nearby-card-{i}").into());
+                let send_id = gpui::ElementId::Name(format!("nearby-send-{i}").into());
+                let text_id = gpui::ElementId::Name(format!("nearby-text-{i}").into());
+                let pair_id = gpui::ElementId::Name(format!("nearby-pair-{i}").into());
+                let send_btn = if queue_nonempty {
+                    primary_btn(send_id, pal)
+                        .px_3()
+                        .py(px(5.))
+                        .text_xs()
+                        .child("Send")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match &this.handle {
+                                Some(h) => {
+                                    let paths = this.state.take_queue();
+                                    this.state.record_outbound_paths(&target_id, paths.clone());
+                                    h.send_files(target_id.clone(), paths);
+                                }
+                                None => this.show_toast("Starting…", ToastKind::Warning, cx),
+                            }
+                            cx.notify();
+                        }))
+                } else {
+                    primary_btn(send_id, pal)
+                        .px_2p5()
+                        .py(px(5.))
+                        .text_xs()
+                        .child("Pick & Send")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_files_async(Some(target_id.clone()), cx);
+                        }))
+                };
                 nsec = nsec.child(
                     div()
+                        .id(card_id)
                         .rounded_xl()
                         .bg(pal.bg_subtle)
                         .border_1()
                         .border_color(pal.border_subtle)
-                        .px_2p5()
-                        .py_2()
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                            s.border_color(pal.accent_primary).bg(pal.accent_soft)
+                        })
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            this.send_paths_to(
+                                drop_target_id.clone(),
+                                paths.0.iter().cloned().collect(),
+                                cx,
+                            );
+                        }))
+                        .p_3()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .gap_2()
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .min_w_0()
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.text_primary)
-                                        .child(peer.name),
+                                        .relative()
+                                        .size(px(36.))
+                                        .rounded_xl()
+                                        .bg(pal.bg_elevated)
+                                        .border_1()
+                                        .border_color(pal.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_none()
+                                        .child(
+                                            svg()
+                                                .data(infer_device_icon(&peer.name))
+                                                .size(px(16.))
+                                                .text_color(pal.accent_primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(-2.))
+                                                .right(px(-2.))
+                                                .size(px(11.))
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(pal.bg_surface_solid)
+                                                .bg(pal.status_online),
+                                        ),
                                 )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.text_primary)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(peer.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(pal.status_online)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(format!(
+                                                    "Nearby · {} · Drop files",
+                                                    peer.addr.ip()
+                                                )),
+                                        ),
+                                )
+                                .child(send_btn),
+                        )
+                        .child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(pal.border_subtle)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(pal.text_muted)
-                                        .child(peer.addr.ip().to_string()),
+                                        .child("No pairing required"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            secondary_btn(text_id, pal)
+                                                .px_2()
+                                                .py(px(2.))
+                                                .text_xs()
+                                                .child("Text")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_text_composer_for(
+                                                        Some(text_target_id.clone()),
+                                                        String::new(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            secondary_btn(pair_id, pal)
+                                                .px_2()
+                                                .py(px(2.))
+                                                .text_xs()
+                                                .child("Pair QR")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(h) = &this.handle {
+                                                        this.state.qr = Some(h.pairing_qr());
+                                                    }
+                                                    this.qr_open = true;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
-                        )
-                        .child(
-                            secondary_btn(
-                                gpui::ElementId::Name(format!("nearby-pair-{i}").into()),
-                                pal,
-                            )
-                            .px_2()
-                            .py(px(3.))
-                            .text_xs()
-                            .child("Pair QR")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(h) = &this.handle {
-                                    this.state.qr = Some(h.pairing_qr());
-                                }
-                                this.qr_open = true;
-                                cx.notify();
-                            })),
                         ),
                 );
             }
@@ -4615,6 +4868,71 @@ impl AeroApp {
                             )
                             .child(
                                 div()
+                                    .id("set-receive-mode")
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .bg(pal.bg_subtle)
+                                    .hover(move |s| s.border_color(pal.border_strong))
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text_primary)
+                                                    .child("Nearby visibility"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(pal.text_muted)
+                                                    .child("Click to cycle Everyone, 10 min, or Paired only. Unpaired transfers always ask first."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py(px(3.))
+                                            .rounded_full()
+                                            .bg(match self.state.receive_mode {
+                                                ReceiveMode::Everyone => pal.status_online_soft,
+                                                ReceiveMode::EveryoneTenMin => {
+                                                    pal.status_warning_soft
+                                                }
+                                                ReceiveMode::PairedOnly => pal.track,
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(match self.state.receive_mode {
+                                                ReceiveMode::Everyone => pal.status_online,
+                                                ReceiveMode::EveryoneTenMin => pal.status_warning,
+                                                ReceiveMode::PairedOnly => pal.text_muted,
+                                            })
+                                            .child(self.state.receive_mode.label()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_receive_mode(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
                                     .id("set-organize-mode")
                                     .w_full()
                                     .cursor_pointer()
@@ -5141,6 +5459,19 @@ impl AeroApp {
             format!("{}|", self.text_draft)
         };
         let mut peer_row = div().flex().flex_row().flex_wrap().gap_1p5();
+        let trusted_ids: Vec<&str> = self
+            .state
+            .trusted
+            .iter()
+            .map(|d| d.device_id.as_str())
+            .collect();
+        let nearby_text_peers: Vec<_> = self
+            .state
+            .peers
+            .iter()
+            .filter(|p| !trusted_ids.contains(&p.device_id.as_str()))
+            .collect();
+        let has_any_text_target = !self.state.trusted.is_empty() || !nearby_text_peers.is_empty();
         for dev in &self.state.trusted {
             let selected = self.text_target_id.as_deref() == Some(dev.device_id.as_str());
             let id = dev.device_id.clone();
@@ -5172,6 +5503,40 @@ impl AeroApp {
                         pal.text_muted
                     })
                     .child(dev.name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.text_target_id = Some(id.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        for peer in &nearby_text_peers {
+            let selected = self.text_target_id.as_deref() == Some(peer.device_id.as_str());
+            let id = peer.device_id.clone();
+            peer_row = peer_row.child(
+                div()
+                    .id(gpui::ElementId::Name(format!("txt-nearby-{}", peer.device_id).into()))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if selected {
+                        pal.accent_primary
+                    } else {
+                        pal.border_subtle
+                    })
+                    .bg(if selected {
+                        pal.accent_soft
+                    } else {
+                        pal.bg_subtle
+                    })
+                    .text_xs()
+                    .text_color(if selected {
+                        pal.accent_cyan
+                    } else {
+                        pal.text_primary
+                    })
+                    .child(format!("{} · Nearby", peer.name))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.text_target_id = Some(id.clone());
                         cx.notify();
@@ -5217,11 +5582,11 @@ impl AeroApp {
                                     .child("Sent encrypted over TLS 1.3. Enter to send, Shift+Enter for newline."),
                             ),
                     )
-                    .child(if self.state.trusted.is_empty() {
+                    .child(if !has_any_text_target {
                         div()
                             .text_xs()
                             .text_color(pal.status_warning)
-                            .child("No paired devices yet.")
+                            .child("No devices found on Wi-Fi yet.")
                     } else {
                         peer_row
                     })
@@ -5317,16 +5682,43 @@ impl AeroApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text_primary)
-                                    .child(format!("Text from {}", offer.from_name)),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(format!("Text from {}", offer.from_name)),
+                                    )
+                                    .when(!offer.is_paired, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.))
+                                                .rounded_full()
+                                                .bg(pal.status_warning_soft)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.status_warning)
+                                                .child("Nearby"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(pal.text_muted)
-                                    .child(format!("{} · {rem_secs}s", fmt_bytes(offer.byte_len))),
+                                    .child(if let Some(code) = &offer.verification_code {
+                                        format!(
+                                            "Code {code} · {} · {rem_secs}s",
+                                            fmt_bytes(offer.byte_len)
+                                        )
+                                    } else {
+                                        format!("{} · {rem_secs}s", fmt_bytes(offer.byte_len))
+                                    }),
                             ),
                     )
                     .child(
@@ -5369,7 +5761,11 @@ impl AeroApp {
                                         pal.bg_subtle
                                     }),
                             )
-                            .child(format!("Always auto-accept from {}", offer.from_name))
+                            .child(if offer.is_paired {
+                                format!("Always auto-accept from {}", offer.from_name)
+                            } else {
+                                format!("Trust & pair {} for future transfers", offer.from_name)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.text_offer_auto_accept = !this.text_offer_auto_accept;
                                 cx.notify();
@@ -5528,6 +5924,19 @@ impl AeroApp {
                                                         offer.from_name
                                                     )),
                                             )
+                                            .when(!offer.is_paired, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(2.))
+                                                        .rounded_full()
+                                                        .bg(pal.status_warning_soft)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.status_warning)
+                                                        .child("Nearby"),
+                                                )
+                                            })
                                             .when(!self.state.pending_offers.is_empty(), |el| {
                                                 el.child(
                                                     div()
@@ -5549,11 +5958,23 @@ impl AeroApp {
                                         div()
                                             .text_xs()
                                             .text_color(pal.text_muted)
-                                            .child(format!(
-                                                "{} item(s) · {} · verified identity",
-                                                offer.entries.len(),
-                                                fmt_bytes(offer.total_bytes)
-                                            )),
+                                            .child(if offer.is_paired {
+                                                format!(
+                                                    "{} item(s) · {} · verified identity",
+                                                    offer.entries.len(),
+                                                    fmt_bytes(offer.total_bytes)
+                                                )
+                                            } else {
+                                                let code = offer
+                                                    .verification_code
+                                                    .as_deref()
+                                                    .unwrap_or("----");
+                                                format!(
+                                                    "{} item(s) · {} · Code {code}",
+                                                    offer.entries.len(),
+                                                    fmt_bytes(offer.total_bytes)
+                                                )
+                                            }),
                                     ),
                             ),
                     )
@@ -5597,10 +6018,17 @@ impl AeroApp {
                                 div()
                                     .text_xs()
                                     .text_color(pal.text_secondary)
-                                    .child(format!(
-                                        "Always auto-accept future transfers from {}",
-                                        offer.from_name
-                                    )),
+                                    .child(if offer.is_paired {
+                                        format!(
+                                            "Always auto-accept future transfers from {}",
+                                            offer.from_name
+                                        )
+                                    } else {
+                                        format!(
+                                            "Trust & pair {} for future transfers",
+                                            offer.from_name
+                                        )
+                                    }),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.offer_auto_accept = !this.offer_auto_accept;

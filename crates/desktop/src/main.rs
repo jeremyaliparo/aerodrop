@@ -142,6 +142,7 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| default_downloads.clone());
     let initial_organize_mode = initial_prefs.organize_mode;
+    let initial_receive_mode = initial_prefs.receive_mode.persisted();
     let initial_advertise_ip: Option<IpAddr> = initial_prefs
         .advertise_ip
         .as_deref()
@@ -171,6 +172,7 @@ fn main() -> Result<()> {
         cfg.enable_mdns = true;
         cfg.downloads_dir = Some(thread_downloads);
         cfg.organize_mode = initial_organize_mode;
+        cfg.receive_mode = initial_receive_mode;
         cfg.advertise_ip = initial_advertise_ip;
         match runtime.block_on(async move { Service::start(cfg, events_tx).await }) {
             Ok(h) => {

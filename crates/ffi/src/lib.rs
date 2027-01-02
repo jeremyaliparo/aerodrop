@@ -6,7 +6,7 @@ use aerodrop_core::pairing::PairingQr;
 use aerodrop_core::service::SendItem;
 use aerodrop_core::service::{
     list_network_interfaces, parse_manual_addr, Direction, Event, NetInterfaceInfo, PairingQrInfo,
-    PeerInfo, Service, ServiceConfig, ServiceHandle, TrustedInfo,
+    PeerInfo, ReceiveMode, Service, ServiceConfig, ServiceHandle, TrustedInfo,
 };
 use aerodrop_core::target::ReceiveTarget;
 use aerodrop_core::webdrop::WebDropInfo;
@@ -198,6 +198,33 @@ pub enum FfiDirection {
     Outgoing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiReceiveMode {
+    Everyone,
+    EveryoneTenMin,
+    PairedOnly,
+}
+
+impl From<ReceiveMode> for FfiReceiveMode {
+    fn from(m: ReceiveMode) -> Self {
+        match m {
+            ReceiveMode::Everyone => Self::Everyone,
+            ReceiveMode::EveryoneTenMin => Self::EveryoneTenMin,
+            ReceiveMode::PairedOnly => Self::PairedOnly,
+        }
+    }
+}
+
+impl From<FfiReceiveMode> for ReceiveMode {
+    fn from(m: FfiReceiveMode) -> Self {
+        match m {
+            FfiReceiveMode::Everyone => Self::Everyone,
+            FfiReceiveMode::EveryoneTenMin => Self::EveryoneTenMin,
+            FfiReceiveMode::PairedOnly => Self::PairedOnly,
+        }
+    }
+}
+
 fn map_direction(d: Direction) -> FfiDirection {
     match d {
         Direction::Incoming => FfiDirection::Incoming,
@@ -223,6 +250,8 @@ pub enum FfiEvent {
         from_name: String,
         entries: Vec<FfiEntry>,
         total_bytes: u64,
+        is_paired: bool,
+        verification_code: Option<String>,
     },
     TransferStarted {
         transfer_id: u64,
@@ -230,6 +259,7 @@ pub enum FfiEvent {
         target: String,
         files: Vec<String>,
         total: u64,
+        verification_code: Option<String>,
     },
     Progress {
         transfer_id: u64,
@@ -252,6 +282,8 @@ pub enum FfiEvent {
         from_name: String,
         preview: String,
         byte_len: u64,
+        is_paired: bool,
+        verification_code: Option<String>,
     },
     TextReceived {
         transfer_id: u64,
@@ -268,6 +300,10 @@ pub enum FfiEvent {
     },
     Paired {
         device: FfiTrustedInfo,
+    },
+    ReceiveModeChanged {
+        mode: FfiReceiveMode,
+        expires_at_secs: Option<u64>,
     },
     WebDropStarted {
         info: FfiWebDropInfo,
@@ -304,6 +340,8 @@ fn map_event(ev: Event) -> FfiEvent {
             from_name,
             entries,
             total_bytes,
+            is_paired,
+            verification_code,
         } => FfiEvent::Offer {
             transfer_id,
             from_device_id,
@@ -317,6 +355,8 @@ fn map_event(ev: Event) -> FfiEvent {
                 })
                 .collect(),
             total_bytes,
+            is_paired,
+            verification_code,
         },
         Event::TransferStarted {
             transfer_id,
@@ -324,12 +364,14 @@ fn map_event(ev: Event) -> FfiEvent {
             target,
             files,
             total,
+            verification_code,
         } => FfiEvent::TransferStarted {
             transfer_id,
             direction: map_direction(direction),
             target,
             files,
             total,
+            verification_code,
         },
         Event::Progress {
             transfer_id,
@@ -365,12 +407,16 @@ fn map_event(ev: Event) -> FfiEvent {
             from_name,
             preview,
             byte_len,
+            is_paired,
+            verification_code,
         } => FfiEvent::TextOffer {
             transfer_id,
             from_device_id,
             from_name,
             preview,
             byte_len,
+            is_paired,
+            verification_code,
         },
         Event::TextReceived {
             transfer_id,
@@ -398,6 +444,13 @@ fn map_event(ev: Event) -> FfiEvent {
         },
         Event::Paired(info) => FfiEvent::Paired {
             device: FfiTrustedInfo::from(info),
+        },
+        Event::ReceiveModeChanged {
+            mode,
+            expires_at_secs,
+        } => FfiEvent::ReceiveModeChanged {
+            mode: FfiReceiveMode::from(mode),
+            expires_at_secs,
         },
         Event::WebDropStarted(info) => FfiEvent::WebDropStarted {
             info: FfiWebDropInfo::from(info),
@@ -637,6 +690,26 @@ impl FfiService {
 
     pub fn respond_offer(&self, transfer_id: u64, accept: bool) -> Result<(), FfiError> {
         self.handle()?.respond_offer(transfer_id, accept);
+        Ok(())
+    }
+
+    pub fn respond_offer_with_trust(
+        &self,
+        transfer_id: u64,
+        accept: bool,
+        trust_peer: bool,
+    ) -> Result<(), FfiError> {
+        self.handle()?
+            .respond_offer_with_trust(transfer_id, accept, trust_peer);
+        Ok(())
+    }
+
+    pub fn receive_mode(&self) -> Result<FfiReceiveMode, FfiError> {
+        Ok(FfiReceiveMode::from(self.handle()?.receive_mode()))
+    }
+
+    pub fn set_receive_mode(&self, mode: FfiReceiveMode) -> Result<(), FfiError> {
+        self.handle()?.set_receive_mode(ReceiveMode::from(mode));
         Ok(())
     }
 
@@ -1297,6 +1370,43 @@ mod tests {
             matches!(e, FfiEvent::WebDropStopped { .. })
         });
         assert!(a.web_drop_info().unwrap().is_none());
+
+        a.shutdown();
+    }
+
+    #[test]
+    fn unpaired_receive_mode_and_respond_offer_with_trust_via_ffi() {
+        let la = Arc::new(Collecting::default());
+        let ta = tempfile::tempdir().unwrap();
+        let a = FfiService::start(config("Alice", ta.path()), la.clone(), None).unwrap();
+
+        assert_eq!(a.receive_mode().unwrap(), FfiReceiveMode::Everyone);
+        a.set_receive_mode(FfiReceiveMode::PairedOnly).unwrap();
+        assert_eq!(a.receive_mode().unwrap(), FfiReceiveMode::PairedOnly);
+        wait_for(&la.events, "ReceiveModeChanged PairedOnly", |e| {
+            matches!(
+                e,
+                FfiEvent::ReceiveModeChanged {
+                    mode: FfiReceiveMode::PairedOnly,
+                    expires_at_secs: None,
+                }
+            )
+        });
+
+        a.set_receive_mode(FfiReceiveMode::EveryoneTenMin).unwrap();
+        assert_eq!(a.receive_mode().unwrap(), FfiReceiveMode::EveryoneTenMin);
+        wait_for(&la.events, "ReceiveModeChanged EveryoneTenMin", |e| {
+            matches!(
+                e,
+                FfiEvent::ReceiveModeChanged {
+                    mode: FfiReceiveMode::EveryoneTenMin,
+                    expires_at_secs: Some(_),
+                }
+            )
+        });
+
+        // Safe no-op for unknown transfer id.
+        a.respond_offer_with_trust(999_999, true, true).unwrap();
 
         a.shutdown();
     }

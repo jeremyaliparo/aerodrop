@@ -8,7 +8,7 @@ use crate::protocol::{
 };
 use crate::transfer::{
     connect_and_send, pair as pair_client, rand_bytes, receive_data_phase, HelloParams,
-    ProgressFn, SendOutcome, ServerStream, TransferControl, DEFAULT_BLOCK_SIZE,
+    PairedInfo, ProgressFn, SendOutcome, ServerStream, TransferControl, DEFAULT_BLOCK_SIZE,
     LAZY_OPEN_THRESHOLD,
 };
 use crate::trust::{TrustStore, TrustedDevice};
@@ -39,6 +39,67 @@ pub enum OrganizeMode {
     Flat,
     ByDevice,
     ByDate,
+}
+
+/// Incoming visibility policy for unpaired devices discovered on the same LAN.
+/// Unpaired senders always require explicit user acceptance regardless of mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveMode {
+    #[default]
+    Everyone,
+    EveryoneTenMin,
+    PairedOnly,
+}
+
+impl ReceiveMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Everyone => Self::EveryoneTenMin,
+            Self::EveryoneTenMin => Self::PairedOnly,
+            Self::PairedOnly => Self::Everyone,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Everyone => "Everyone",
+            Self::EveryoneTenMin => "10 min",
+            Self::PairedOnly => "Paired only",
+        }
+    }
+
+    /// Temporary 10-minute windows never silently re-open after a cold restart.
+    pub fn persisted(self) -> Self {
+        match self {
+            Self::EveryoneTenMin => Self::PairedOnly,
+            other => other,
+        }
+    }
+}
+
+/// Decision returned when responding to an incoming file or text offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferDecision {
+    pub accept: bool,
+    pub trust_peer: bool,
+}
+
+/// Deterministic symmetric 4-digit SAS verification code derived from two TLS fingerprints.
+pub fn compute_verification_code(fp_a: &[u8; 32], fp_b: &[u8; 32]) -> String {
+    let (lo, hi) = if fp_a <= fp_b {
+        (fp_a, fp_b)
+    } else {
+        (fp_b, fp_a)
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aerodrop-sas-v1");
+    hasher.update(lo);
+    hasher.update(hi);
+    let digest = hasher.finalize();
+    let b = digest.as_bytes();
+    let raw = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    format!("{:04}", raw % 10_000)
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +167,8 @@ pub enum Event {
         from_name: String,
         entries: Vec<Entry>,
         total_bytes: u64,
+        is_paired: bool,
+        verification_code: Option<String>,
     },
     TransferStarted {
         transfer_id: u64,
@@ -113,6 +176,7 @@ pub enum Event {
         target: String,
         files: Vec<String>,
         total: u64,
+        verification_code: Option<String>,
     },
     Progress {
         transfer_id: u64,
@@ -135,6 +199,8 @@ pub enum Event {
         from_name: String,
         preview: String,
         byte_len: u64,
+        is_paired: bool,
+        verification_code: Option<String>,
     },
     TextReceived {
         transfer_id: u64,
@@ -150,6 +216,10 @@ pub enum Event {
         message: String,
     },
     Paired(TrustedInfo),
+    ReceiveModeChanged {
+        mode: ReceiveMode,
+        expires_at_secs: Option<u64>,
+    },
     WebDropStarted(crate::webdrop::WebDropInfo),
     WebDropStopped {
         reason: String,
@@ -167,6 +237,8 @@ pub enum Event {
 pub const DEFAULT_PORT: u16 = 47820;
 /// Default limit for concurrent incoming transfers from distinct peers.
 pub const DEFAULT_MAX_CONCURRENT_INCOMING: usize = 2;
+/// Duration of the temporary "Everyone for 10 minutes" visibility window.
+pub const DEFAULT_RECEIVE_MODE_TEN_MIN_SECS: u64 = 600;
 const MAX_DEVICE_NAME_CHARS: usize = 48;
 const MAX_EVENT_FILES: usize = 50;
 const MAX_CONCURRENT_CONNS: usize = 128;
@@ -433,6 +505,7 @@ pub struct ServiceConfig {
     pub discard: bool,
     pub downloads_dir: Option<PathBuf>,
     pub organize_mode: OrganizeMode,
+    pub receive_mode: ReceiveMode,
     pub resume_min_bytes: u64,
     pub max_concurrent_incoming: usize,
     pub on_accepted: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -460,6 +533,7 @@ impl ServiceConfig {
             discard: false,
             downloads_dir: None,
             organize_mode: OrganizeMode::Flat,
+            receive_mode: ReceiveMode::Everyone,
             resume_min_bytes: crate::resume::DEFAULT_RESUME_MIN_BYTES,
             max_concurrent_incoming: DEFAULT_MAX_CONCURRENT_INCOMING,
             on_accepted: None,
@@ -484,11 +558,19 @@ enum Command {
     RefreshPeers,
 }
 
+struct ReceiveModeState {
+    mode: ReceiveMode,
+    expires_at: Option<std::time::Instant>,
+    expires_at_unix_secs: Option<u64>,
+    timer_handle: Option<AbortHandle>,
+}
+
 struct Shared {
     config: ServiceConfig,
     device_name: Mutex<String>,
     downloads_dir: Mutex<PathBuf>,
     organize_mode: Mutex<OrganizeMode>,
+    receive_mode: Mutex<ReceiveModeState>,
     advertise_ip_override: Mutex<Option<IpAddr>>,
     identity: Identity,
     device_id: String,
@@ -497,7 +579,7 @@ struct Shared {
     addr: SocketAddr,
     events: mpsc::UnboundedSender<Event>,
     attach_map: Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<ServerStream>>>>,
-    offers: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    offers: Mutex<HashMap<u64, oneshot::Sender<OfferDecision>>>,
     controls: Mutex<HashMap<u64, Arc<TransferControl>>>,
     active_peers: Mutex<std::collections::HashSet<String>>,
     next_transfer: AtomicU64,
@@ -721,6 +803,107 @@ impl Shared {
         }
         *guard = next;
     }
+    fn current_receive_mode(&self) -> (ReceiveMode, Option<u64>) {
+        let expired = {
+            let mut state = self.receive_mode.lock().unwrap();
+            if state.mode == ReceiveMode::EveryoneTenMin
+                && state
+                    .expires_at
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                state.mode = ReceiveMode::PairedOnly;
+                state.expires_at = None;
+                state.expires_at_unix_secs = None;
+                if let Some(h) = state.timer_handle.take() {
+                    h.abort();
+                }
+                true
+            } else {
+                return (state.mode, state.expires_at_unix_secs);
+            }
+        };
+        if expired {
+            self.emit(Event::ReceiveModeChanged {
+                mode: ReceiveMode::PairedOnly,
+                expires_at_secs: None,
+            });
+        }
+        (ReceiveMode::PairedOnly, None)
+    }
+    fn set_receive_mode_inner(self: &Arc<Self>, mode: ReceiveMode, ten_min_dur: Duration) {
+        let expires_at_secs = {
+            let mut state = self.receive_mode.lock().unwrap();
+            if let Some(old) = state.timer_handle.take() {
+                old.abort();
+            }
+            state.mode = mode;
+            if mode == ReceiveMode::EveryoneTenMin {
+                let deadline = std::time::Instant::now() + ten_min_dur;
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let expires_unix = now_unix.saturating_add(ten_min_dur.as_secs().max(1));
+                state.expires_at = Some(deadline);
+                state.expires_at_unix_secs = Some(expires_unix);
+                let sh = self.clone();
+                let timer = self.rt.spawn(async move {
+                    tokio::time::sleep(ten_min_dur).await;
+                    let reverted = {
+                        let mut st = sh.receive_mode.lock().unwrap();
+                        if st.mode == ReceiveMode::EveryoneTenMin
+                            && st.expires_at == Some(deadline)
+                        {
+                            st.mode = ReceiveMode::PairedOnly;
+                            st.expires_at = None;
+                            st.expires_at_unix_secs = None;
+                            st.timer_handle = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if reverted {
+                        sh.emit(Event::ReceiveModeChanged {
+                            mode: ReceiveMode::PairedOnly,
+                            expires_at_secs: None,
+                        });
+                    }
+                });
+                state.timer_handle = Some(timer.abort_handle());
+                Some(expires_unix)
+            } else {
+                state.expires_at = None;
+                state.expires_at_unix_secs = None;
+                None
+            }
+        };
+        self.emit(Event::ReceiveModeChanged {
+            mode,
+            expires_at_secs,
+        });
+    }
+    fn mark_peer_trusted(&self, device_id: &str, name: &str) {
+        let updated = {
+            let mut peers = self.peers.lock().unwrap();
+            let mut changed = false;
+            for p in peers.iter_mut() {
+                if p.device_id == device_id {
+                    p.trusted = true;
+                    p.name = name.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                Some(peers.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = updated {
+            self.emit(Event::Peers(snapshot));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -756,7 +939,10 @@ impl ServiceHandle {
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let mut handled = false;
         if let Some(tx) = self.shared.offers.lock().unwrap().remove(&transfer_id) {
-            let _ = tx.send(false);
+            let _ = tx.send(OfferDecision {
+                accept: false,
+                trust_peer: false,
+            });
             handled = true;
         }
         let ctrl = self.shared.controls.lock().unwrap().get(&transfer_id).cloned();
@@ -778,9 +964,39 @@ impl ServiceHandle {
         self.shared.emit(Event::PairingQr(info.clone()));
         info
     }
+    pub fn receive_mode(&self) -> ReceiveMode {
+        self.shared.current_receive_mode().0
+    }
+    pub fn receive_mode_expires_at(&self) -> Option<u64> {
+        self.shared.current_receive_mode().1
+    }
+    pub fn set_receive_mode(&self, mode: ReceiveMode) {
+        self.shared
+            .set_receive_mode_inner(mode, Duration::from_secs(DEFAULT_RECEIVE_MODE_TEN_MIN_SECS));
+    }
+    #[cfg(test)]
+    pub(crate) fn set_receive_mode_for_test(&self, mode: ReceiveMode, dur: Duration) {
+        self.shared.set_receive_mode_inner(mode, dur);
+    }
+    #[cfg(test)]
+    pub(crate) fn inject_peer_for_test(&self, peer: PeerInfo) {
+        let snapshot = {
+            let mut peers = self.shared.peers.lock().unwrap();
+            peers.retain(|p| p.device_id != peer.device_id);
+            peers.push(peer);
+            peers.clone()
+        };
+        self.shared.emit(Event::Peers(snapshot));
+    }
     pub fn respond_offer(&self, transfer_id: u64, accept: bool) {
+        self.respond_offer_with_trust(transfer_id, accept, false);
+    }
+    pub fn respond_offer_with_trust(&self, transfer_id: u64, accept: bool, trust_peer: bool) {
         if let Some(tx) = self.shared.offers.lock().unwrap().remove(&transfer_id) {
-            let _ = tx.send(accept);
+            let _ = tx.send(OfferDecision {
+                accept,
+                trust_peer: accept && trust_peer,
+            });
         }
     }
     pub fn send_items(&self, target_device_id: String, items: Vec<SendItem>) {
@@ -1012,8 +1228,21 @@ impl ServiceHandle {
     }
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self
+            .shared
+            .receive_mode
+            .lock()
+            .unwrap()
+            .timer_handle
+            .take()
+        {
+            h.abort();
+        }
         for (_, tx) in self.shared.offers.lock().unwrap().drain() {
-            let _ = tx.send(false);
+            let _ = tx.send(OfferDecision {
+                accept: false,
+                trust_peer: false,
+            });
         }
         let controls: Vec<Arc<TransferControl>> = self
             .shared
@@ -1095,6 +1324,7 @@ impl Service {
             .clone()
             .unwrap_or_else(|| config.config_dir.join("downloads"));
         let initial_organize = config.organize_mode;
+        let initial_receive_mode = config.receive_mode;
         if !config.discard {
             std::fs::create_dir_all(&initial_dl)?;
             if config.receive_target.is_none() {
@@ -1108,6 +1338,16 @@ impl Service {
             device_name: Mutex::new(initial_name),
             downloads_dir: Mutex::new(initial_dl),
             organize_mode: Mutex::new(initial_organize),
+            receive_mode: Mutex::new(ReceiveModeState {
+                mode: if initial_receive_mode == ReceiveMode::EveryoneTenMin {
+                    ReceiveMode::PairedOnly
+                } else {
+                    initial_receive_mode
+                },
+                expires_at: None,
+                expires_at_unix_secs: None,
+                timer_handle: None,
+            }),
             advertise_ip_override: Mutex::new(initial_advertise_ip),
             identity,
             device_id,
@@ -1134,6 +1374,12 @@ impl Service {
             shared: shared.clone(),
             cmd_tx,
         };
+        if initial_receive_mode == ReceiveMode::EveryoneTenMin {
+            shared.set_receive_mode_inner(
+                ReceiveMode::EveryoneTenMin,
+                Duration::from_secs(DEFAULT_RECEIVE_MODE_TEN_MIN_SECS),
+            );
+        }
 
         let tls_cfg = crate::tls::server_config(&shared.identity)?;
         let accept_task = tokio::spawn(accept_loop(listener, shared.clone(), tls_cfg));
@@ -1384,60 +1630,137 @@ async fn handle_hello<S>(
         shared.emit(Event::Paired(info));
         return;
     }
-    // Established path.
-    let trusted = match auth {
-        Some(a) => shared.store.find_by_auth(&a),
-        None => None,
-    };
-    let Some(mut dev) = trusted else {
-        let _ = write_message(
-            &mut stream,
-            &Message::Done {
-                ok: false,
-                message: Some("unauthorized".into()),
-            },
-        )
-        .await;
-        return;
-    };
-    if device_id != dev.device_id {
-        let _ = write_message(
-            &mut stream,
-            &Message::Done {
-                ok: false,
-                message: Some("unauthorized".into()),
-            },
-        )
-        .await;
-        return;
-    }
-    let new_name = sanitize_device_name(&name).ok();
-    let new_addr = if listen_port > 0 {
-        peer_ip.map(|ip| SocketAddr::new(ip, listen_port))
-    } else {
-        None
-    };
-    if let Some(clean_peer_name) = &new_name {
-        dev.name = clean_peer_name.clone();
-    }
-    match shared
-        .store
-        .update_peer_metadata(&dev.device_id, new_name, new_addr)
-    {
-        Ok(true) => shared.emit_trusted(),
-        Ok(false) => {}
-        Err(e) => shared.emit(Event::Error(format!("trusted store failed: {e:#}"))),
-    }
+    // Established paired path or zero-pairing nearby path.
+    let (from_name, from_id, auto_accept, is_paired, peer_fp, peer_last_addr, verification_code) =
+        match auth {
+            Some(a) => {
+                let Some(mut dev) = shared.store.find_by_auth(&a) else {
+                    let _ = write_message(
+                        &mut stream,
+                        &Message::Done {
+                            ok: false,
+                            message: Some("unauthorized".into()),
+                        },
+                    )
+                    .await;
+                    return;
+                };
+                if device_id != dev.device_id {
+                    let _ = write_message(
+                        &mut stream,
+                        &Message::Done {
+                            ok: false,
+                            message: Some("unauthorized".into()),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                let new_name = sanitize_device_name(&name).ok();
+                let new_addr = if listen_port > 0 {
+                    peer_ip.map(|ip| SocketAddr::new(ip, listen_port))
+                } else {
+                    None
+                };
+                if let Some(clean_peer_name) = &new_name {
+                    dev.name = clean_peer_name.clone();
+                }
+                match shared
+                    .store
+                    .update_peer_metadata(&dev.device_id, new_name, new_addr)
+                {
+                    Ok(true) => shared.emit_trusted(),
+                    Ok(false) => {}
+                    Err(e) => shared.emit(Event::Error(format!("trusted store failed: {e:#}"))),
+                }
+                (
+                    dev.name,
+                    dev.device_id,
+                    dev.auto_accept,
+                    true,
+                    Some(dev.server_fp),
+                    new_addr,
+                    None,
+                )
+            }
+            None => {
+                let (mode, _) = shared.current_receive_mode();
+                if mode == ReceiveMode::PairedOnly {
+                    let _ = write_message(
+                        &mut stream,
+                        &Message::Done {
+                            ok: false,
+                            message: Some("paired_only".into()),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                let Some(sender_fp) = server_fp else {
+                    let _ = write_message(
+                        &mut stream,
+                        &Message::Done {
+                            ok: false,
+                            message: Some("unauthorized".into()),
+                        },
+                    )
+                    .await;
+                    return;
+                };
+                if device_id != hex::encode(sender_fp) {
+                    let _ = write_message(
+                        &mut stream,
+                        &Message::Done {
+                            ok: false,
+                            message: Some("unauthorized".into()),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                // Anti-spoofing: reject if a trusted device with this ID has a different key.
+                if let Some(existing) = shared.store.find_by_id(&device_id) {
+                    if existing.server_fp != sender_fp {
+                        let _ = write_message(
+                            &mut stream,
+                            &Message::Done {
+                                ok: false,
+                                message: Some("unauthorized".into()),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                let clean_name = sanitize_peer_name(&name);
+                let code = compute_verification_code(&shared.identity.fingerprint(), &sender_fp);
+                let last_addr = if listen_port > 0 {
+                    peer_ip.map(|ip| SocketAddr::new(ip, listen_port))
+                } else {
+                    None
+                };
+                // Never auto-accept unpaired senders.
+                (
+                    clean_name,
+                    device_id,
+                    false,
+                    false,
+                    Some(sender_fp),
+                    last_addr,
+                    Some(code),
+                )
+            }
+        };
     // Busy gate (keyed on verified device_id and released by RAII guard).
     // Allows up to `max_concurrent_incoming` distinct peers simultaneously while
     // rejecting duplicate concurrent sends from the same peer.
     let max_inc = shared.config.max_concurrent_incoming.max(1);
     let is_busy = {
         let mut active = shared.active_peers.lock().unwrap();
-        if active.contains(&dev.device_id) || active.len() >= max_inc {
+        if active.contains(&from_id) || active.len() >= max_inc {
             true
         } else {
-            active.insert(dev.device_id.clone());
+            active.insert(from_id.clone());
             false
         }
     };
@@ -1454,19 +1777,74 @@ async fn handle_hello<S>(
     }
     let _active_guard = ActiveTransferGuard {
         shared: shared.clone(),
-        device_id: dev.device_id.clone(),
+        device_id: from_id.clone(),
     };
     session(
         stream,
         shared.clone(),
-        dev.name.clone(),
-        dev.device_id.clone(),
-        dev.auto_accept,
+        from_name,
+        from_id,
+        auto_accept,
         negotiated_ver,
+        is_paired,
+        peer_fp,
+        peer_last_addr,
+        verification_code,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn maybe_trust_on_accept<S>(
+    stream: &mut S,
+    shared: &Arc<Shared>,
+    is_paired: bool,
+    trust_peer: bool,
+    from_id: &str,
+    from_name: &str,
+    peer_fp: Option<[u8; 32]>,
+    peer_last_addr: Option<SocketAddr>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    if is_paired || !trust_peer {
+        return;
+    }
+    let Some(fp) = peer_fp else {
+        return;
+    };
+    if from_id != hex::encode(fp) {
+        return;
+    }
+    let new_auth: [u8; 32] = rand_bytes();
+    let clean_name = sanitize_peer_name(from_name);
+    let device = TrustedDevice::new(
+        from_id.to_string(),
+        clean_name.clone(),
+        fp,
+        new_auth,
+        peer_last_addr,
+    );
+    if let Err(e) = shared.store.upsert(device.clone()) {
+        shared.emit(Event::Error(format!("pairing store failed: {e:#}")));
+        return;
+    }
+    let info = TrustedInfo::from(&device);
+    let _ = write_message(
+        stream,
+        &Message::Paired {
+            device_id: shared.device_id.clone(),
+            name: shared.current_name(),
+            auth: new_auth,
+        },
+    )
+    .await;
+    shared.emit_trusted();
+    shared.mark_peer_trusted(from_id, &clean_name);
+    shared.emit(Event::Paired(info));
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session<S>(
     mut stream: S,
     shared: Arc<Shared>,
@@ -1474,9 +1852,14 @@ async fn session<S>(
     from_id: String,
     auto_accept: bool,
     negotiated_ver: u16,
+    is_paired: bool,
+    peer_fp: Option<[u8; 32]>,
+    peer_last_addr: Option<SocketAddr>,
+    verification_code: Option<String>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let effective_auto_accept = is_paired && auto_accept;
     let (entries, block_size) = match tokio::time::timeout(
         Duration::from_secs(30),
         read_message_limited(&mut stream, MAX_OFFER_CONTROL),
@@ -1488,7 +1871,19 @@ async fn session<S>(
             block_size,
         })) => (entries, block_size),
         Ok(Ok(Message::TextDrop { text })) => {
-            handle_text_drop(&mut stream, shared, from_name, from_id, auto_accept, text).await;
+            handle_text_drop(
+                &mut stream,
+                shared,
+                from_name,
+                from_id,
+                effective_auto_accept,
+                is_paired,
+                peer_fp,
+                peer_last_addr,
+                verification_code,
+                text,
+            )
+            .await;
             return;
         }
         _ => return,
@@ -1540,10 +1935,13 @@ async fn session<S>(
         }
     };
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
-    let accept = if auto_accept {
-        true
+    let decision = if effective_auto_accept {
+        OfferDecision {
+            accept: true,
+            trust_peer: false,
+        }
     } else {
-        let (tx, rx) = oneshot::channel::<bool>();
+        let (tx, rx) = oneshot::channel::<OfferDecision>();
         shared.offers.lock().unwrap().insert(transfer_id, tx);
         shared.emit(Event::Offer {
             transfer_id,
@@ -1551,17 +1949,22 @@ async fn session<S>(
             from_name: from_name.clone(),
             entries: entries.clone(),
             total_bytes,
+            is_paired,
+            verification_code,
         });
-        let accept = tokio::time::timeout(Duration::from_secs(60), rx)
+        let decision = tokio::time::timeout(Duration::from_secs(60), rx)
             .await
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or(false);
+            .unwrap_or(OfferDecision {
+                accept: false,
+                trust_peer: false,
+            });
         // Drop the pending entry on timeout (respond_offer removes it on response).
         shared.offers.lock().unwrap().remove(&transfer_id);
-        accept
+        decision
     };
-    if !accept {
+    if !decision.accept {
         let _ = write_message(
             &mut stream,
             &Message::Accept {
@@ -1572,6 +1975,17 @@ async fn session<S>(
         .await;
         return;
     }
+    maybe_trust_on_accept(
+        &mut stream,
+        &shared,
+        is_paired,
+        decision.trust_peer,
+        &from_id,
+        &from_name,
+        peer_fp,
+        peer_last_addr,
+    )
+    .await;
     let files = entry_file_names(&entries);
     let token: [u8; 16] = rand_bytes();
     let (attach_tx, attach_rx) =
@@ -1585,6 +1999,7 @@ async fn session<S>(
         target: from_name.clone(),
         files: files.clone(),
         total: total_bytes,
+        verification_code: None,
     });
     let progress = make_progress_coalescer(
         shared.clone(),
@@ -1637,12 +2052,93 @@ async fn session<S>(
     }
 }
 
+struct ResolvedTarget {
+    label: String,
+    server_fp: [u8; 32],
+    auth: Option<[u8; 32]>,
+    candidates: Vec<SocketAddr>,
+    is_paired: bool,
+}
+
+fn resolve_outbound_target(shared: &Shared, target_id: &str) -> Option<ResolvedTarget> {
+    let live_peers = shared.peers.lock().unwrap().clone();
+    if let Some(trusted) = shared.store.find_by_id(target_id) {
+        let candidates = shared.peer_candidate_addrs(&trusted, &live_peers);
+        return Some(ResolvedTarget {
+            label: trusted.name,
+            server_fp: trusted.server_fp,
+            auth: Some(trusted.auth),
+            candidates,
+            is_paired: true,
+        });
+    }
+    let peer = live_peers.into_iter().find(|p| p.device_id == target_id)?;
+    let fp = peer.server_fp?;
+    if hex::encode(fp) != peer.device_id {
+        return None;
+    }
+    let candidates = if !peer.addrs.is_empty() {
+        peer.addrs
+    } else {
+        vec![peer.addr]
+    };
+    Some(ResolvedTarget {
+        label: peer.name,
+        server_fp: fp,
+        auth: None,
+        candidates,
+        is_paired: false,
+    })
+}
+
+fn friendly_outbound_error(err_msg: &str, is_paired: bool) -> String {
+    if err_msg.contains("paired_only") {
+        "Peer only accepts paired devices (switch visibility or pair via QR)".to_string()
+    } else if !is_paired && err_msg.contains("unauthorized") {
+        "Peer requires pairing or an aerodrop update".to_string()
+    } else {
+        err_msg.to_string()
+    }
+}
+
+fn save_trust_on_accept_sender(
+    shared: &Shared,
+    pinned_fp: [u8; 32],
+    addr: SocketAddr,
+    paired: PairedInfo,
+) {
+    if paired.device_id != hex::encode(pinned_fp) {
+        return;
+    }
+    let clean_name = sanitize_peer_name(&paired.name);
+    let device = TrustedDevice::new(
+        paired.device_id.clone(),
+        clean_name.clone(),
+        pinned_fp,
+        paired.auth,
+        Some(addr),
+    );
+    if let Err(e) = shared.store.upsert(device.clone()) {
+        shared.emit(Event::Error(format!("pairing store failed: {e:#}")));
+        return;
+    }
+    let info = TrustedInfo::from(&device);
+    shared.emit_trusted();
+    shared.mark_peer_trusted(&paired.device_id, &clean_name);
+    shared.emit(Event::Paired(info));
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_text_drop<S>(
     stream: &mut S,
     shared: Arc<Shared>,
     from_name: String,
     from_id: String,
     auto_accept: bool,
+    is_paired: bool,
+    peer_fp: Option<[u8; 32]>,
+    peer_last_addr: Option<SocketAddr>,
+    verification_code: Option<String>,
     text: String,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -1659,10 +2155,13 @@ async fn handle_text_drop<S>(
         return;
     }
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
-    let accept = if auto_accept {
-        true
+    let decision = if is_paired && auto_accept {
+        OfferDecision {
+            accept: true,
+            trust_peer: false,
+        }
     } else {
-        let (tx, rx) = oneshot::channel::<bool>();
+        let (tx, rx) = oneshot::channel::<OfferDecision>();
         shared.offers.lock().unwrap().insert(transfer_id, tx);
         shared.emit(Event::TextOffer {
             transfer_id,
@@ -1670,16 +2169,32 @@ async fn handle_text_drop<S>(
             from_name: from_name.clone(),
             preview: truncate_text_preview(&text, 240),
             byte_len: text.len() as u64,
+            is_paired,
+            verification_code,
         });
-        let accepted = tokio::time::timeout(Duration::from_secs(60), rx)
+        let decision = tokio::time::timeout(Duration::from_secs(60), rx)
             .await
             .ok()
             .and_then(|r| r.ok())
-            .unwrap_or(false);
+            .unwrap_or(OfferDecision {
+                accept: false,
+                trust_peer: false,
+            });
         shared.offers.lock().unwrap().remove(&transfer_id);
-        accepted
+        decision
     };
-    if accept {
+    if decision.accept {
+        maybe_trust_on_accept(
+            stream,
+            &shared,
+            is_paired,
+            decision.trust_peer,
+            &from_id,
+            &from_name,
+            peer_fp,
+            peer_last_addr,
+        )
+        .await;
         let _ = write_message(
             stream,
             &Message::Done {
@@ -1708,10 +2223,10 @@ async fn handle_text_drop<S>(
 
 async fn outbound_text(shared: Arc<Shared>, target_id: String, text: String) {
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
-    let trusted = shared.store.find_by_id(&target_id);
-    let target_label = trusted
+    let resolved = resolve_outbound_target(&shared, &target_id);
+    let target_label = resolved
         .as_ref()
-        .map(|t| t.name.clone())
+        .map(|t| t.label.clone())
         .unwrap_or_else(|| target_id.clone());
     let finish = |ok: bool, message: String| Event::TextSent {
         transfer_id,
@@ -1720,24 +2235,22 @@ async fn outbound_text(shared: Arc<Shared>, target_id: String, text: String) {
         ok,
         message,
     };
-    let Some(trusted) = trusted else {
+    let Some(target) = resolved else {
         shared.emit(finish(false, "unknown target".into()));
         return;
     };
-    let live_peers = shared.peers.lock().unwrap().clone();
-    let candidates = shared.peer_candidate_addrs(&trusted, &live_peers);
-    let Some(addr) = select_fastest_addr(&candidates).await else {
+    let Some(addr) = select_fastest_addr(&target.candidates).await else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
     };
     let hello = HelloParams {
         name: shared.current_name(),
         device_id: shared.device_id.clone(),
-        auth: Some(trusted.auth),
+        auth: target.auth,
         server_fp: Some(shared.identity.fingerprint()),
         listen_port: shared.addr.port(),
     };
-    let mut control = match crate::transfer::tls_client(addr, trusted.server_fp).await {
+    let mut control = match crate::transfer::tls_client(addr, target.server_fp).await {
         Ok(s) => s,
         Err(e) => {
             shared.emit(finish(false, format!("{e:#}")));
@@ -1746,7 +2259,7 @@ async fn outbound_text(shared: Arc<Shared>, target_id: String, text: String) {
     };
     if let Err(e) = tokio::time::timeout(
         Duration::from_secs(15),
-        write_message(&mut control, &hello.message(Some(trusted.auth))),
+        write_message(&mut control, &hello.message(target.auth)),
     )
     .await
     .map_err(|_| anyhow::anyhow!("hello timed out"))
@@ -1766,26 +2279,56 @@ async fn outbound_text(shared: Arc<Shared>, target_id: String, text: String) {
         shared.emit(finish(false, format!("{e:#}")));
         return;
     }
-    match tokio::time::timeout(
-        Duration::from_secs(70),
-        read_message_limited(&mut control, crate::protocol::MAX_SMALL_CONTROL),
-    )
-    .await
-    {
-        Ok(Ok(Message::Done { ok, message })) => {
-            shared.emit(finish(ok, message.unwrap_or_default()));
-        }
-        Ok(Err(_)) => {
-            shared.emit(finish(
-                false,
-                "peer does not support text drop (update aerodrop on that device)".into(),
-            ));
-        }
-        Ok(Ok(other)) => {
-            shared.emit(finish(false, format!("unexpected reply: {other:?}")));
-        }
-        Err(_) => {
-            shared.emit(finish(false, "timed out waiting for peer".into()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(70);
+    let mut paired_seen = false;
+    loop {
+        match tokio::time::timeout_at(
+            deadline,
+            read_message_limited(&mut control, crate::protocol::MAX_SMALL_CONTROL),
+        )
+        .await
+        {
+            Ok(Ok(Message::Paired {
+                device_id,
+                name,
+                auth,
+            })) if !target.is_paired && !paired_seen => {
+                paired_seen = true;
+                save_trust_on_accept_sender(
+                    &shared,
+                    target.server_fp,
+                    addr,
+                    PairedInfo {
+                        device_id,
+                        name,
+                        auth,
+                    },
+                );
+            }
+            Ok(Ok(Message::Done { ok, message })) => {
+                let msg = if ok {
+                    message.unwrap_or_default()
+                } else {
+                    friendly_outbound_error(&message.unwrap_or_default(), target.is_paired)
+                };
+                shared.emit(finish(ok, msg));
+                return;
+            }
+            Ok(Err(_)) => {
+                shared.emit(finish(
+                    false,
+                    "peer does not support text drop (update aerodrop on that device)".into(),
+                ));
+                return;
+            }
+            Ok(Ok(other)) => {
+                shared.emit(finish(false, format!("unexpected reply: {other:?}")));
+                return;
+            }
+            Err(_) => {
+                shared.emit(finish(false, "timed out waiting for peer".into()));
+                return;
+            }
         }
     }
 }
@@ -2000,10 +2543,10 @@ async fn outbound_entries(
 ) {
     let transfer_id = shared.next_transfer.fetch_add(1, Ordering::SeqCst);
     let files = entry_file_names(&entries);
-    let trusted = shared.store.find_by_id(&target_id);
-    let target_label = trusted
+    let resolved = resolve_outbound_target(&shared, &target_id);
+    let target_label = resolved
         .as_ref()
-        .map(|t| t.name.clone())
+        .map(|t| t.label.clone())
         .unwrap_or_else(|| target_id.clone());
     let finish = |ok: bool, message: String| Event::Finished {
         transfer_id,
@@ -2013,15 +2556,13 @@ async fn outbound_entries(
         message,
         files: files.clone(),
     };
-    let Some(trusted) = trusted else {
+    let Some(target) = resolved else {
         shared.emit(finish(false, "unknown target".into()));
         return;
     };
     // Build deduplicated candidate list: live mDNS addresses first (multi-interface
     // happy-eyeballs prefers USB/2.5GbE when reachable), then manual_addr, then last_addr.
-    let live_peers = shared.peers.lock().unwrap().clone();
-    let candidates = shared.peer_candidate_addrs(&trusted, &live_peers);
-    let Some(addr) = select_fastest_addr(&candidates).await else {
+    let Some(addr) = select_fastest_addr(&target.candidates).await else {
         shared.emit(finish(false, "target address unknown".into()));
         return;
     };
@@ -2029,10 +2570,12 @@ async fn outbound_entries(
     let hello = HelloParams {
         name: shared.current_name(),
         device_id: shared.device_id.clone(),
-        auth: Some(trusted.auth),
+        auth: target.auth,
         server_fp: Some(shared.identity.fingerprint()),
         listen_port: shared.addr.port(),
     };
+    let verification_code = (!target.is_paired)
+        .then(|| compute_verification_code(&shared.identity.fingerprint(), &target.server_fp));
     let ctrl = Arc::new(TransferControl::new());
     shared.controls.lock().unwrap().insert(transfer_id, ctrl.clone());
     shared.emit(Event::TransferStarted {
@@ -2041,6 +2584,7 @@ async fn outbound_entries(
         target: target_label.clone(),
         files: files.clone(),
         total,
+        verification_code,
     });
     let progress = make_progress_coalescer(
         shared.clone(),
@@ -2049,9 +2593,18 @@ async fn outbound_entries(
         target_label.clone(),
         total,
     );
+    let on_paired = if !target.is_paired {
+        let sh = shared.clone();
+        let fp = target.server_fp;
+        Some(Arc::new(move |paired: PairedInfo| {
+            save_trust_on_accept_sender(&sh, fp, addr, paired);
+        }) as Arc<dyn Fn(PairedInfo) + Send + Sync>)
+    } else {
+        None
+    };
     let result = connect_and_send(
         addr,
-        trusted.server_fp,
+        target.server_fp,
         &hello,
         entries,
         sources,
@@ -2060,6 +2613,7 @@ async fn outbound_entries(
             streams: shared.config.streams.max(1),
             block_size: DEFAULT_BLOCK_SIZE,
             control: Some(ctrl),
+            on_paired,
             ..Default::default()
         },
     )
@@ -2068,7 +2622,10 @@ async fn outbound_entries(
     match result {
         Ok(SendOutcome::Sent { .. }) => shared.emit(finish(true, String::new())),
         Ok(SendOutcome::Rejected) => shared.emit(finish(false, "declined".into())),
-        Err(e) => shared.emit(finish(false, format!("{e:#}"))),
+        Err(e) => shared.emit(finish(
+            false,
+            friendly_outbound_error(&format!("{e:#}"), target.is_paired),
+        )),
     }
 }
 
@@ -2387,9 +2944,14 @@ fn spawn_mdns_browse(shared: Arc<Shared>, daemon: &mdns_sd::ServiceDaemon) -> Re
                         };
                         sh.emit(Event::Peers(snapshot));
                     } else {
-                        let Some(reachable) =
-                            probe_tcp_addrs(&addrs, UNPAIRED_PROBE_TIMEOUT).await
-                        else {
+                        let reachable = match fp {
+                            Some(server_fp) if hex::encode(server_fp) == id => {
+                                probe_trusted_addrs(&addrs, server_fp, UNPAIRED_PROBE_TIMEOUT).await
+                            }
+                            None => probe_tcp_addrs(&addrs, UNPAIRED_PROBE_TIMEOUT).await,
+                            Some(_) => return,
+                        };
+                        let Some(reachable) = reachable else {
                             return;
                         };
                         let mut sorted_addrs = Vec::with_capacity(addrs.len().max(1));
@@ -3775,6 +4337,7 @@ mod tests {
                     disable_compression: false,
                     force_v3: true,
                     control: None,
+                    on_paired: None,
                 },
             )
             .await
@@ -4899,5 +5462,338 @@ mod tests {
             }
         }
         a.handle.shutdown();
+    }
+
+    fn nearby_peer_for(node: &Node) -> PeerInfo {
+        PeerInfo {
+            device_id: node.handle.device_id(),
+            name: node.handle.device_name(),
+            addr: node.handle.local_addr(),
+            addrs: vec![node.handle.local_addr()],
+            server_fp: Some(node.handle.fingerprint()),
+            trusted: false,
+        }
+    }
+
+    #[test]
+    fn verification_code_is_symmetric_and_four_digits() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let c = [3u8; 32];
+        let ab = compute_verification_code(&a, &b);
+        let ba = compute_verification_code(&b, &a);
+        let ac = compute_verification_code(&a, &c);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.len(), 4);
+        assert!(ab.chars().all(|ch| ch.is_ascii_digit()));
+        assert_ne!(ab, ac);
+    }
+
+    #[tokio::test]
+    async fn unpaired_nearby_file_and_text_accept_once_does_not_trust() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            a.accept.store(2, Ordering::SeqCst);
+            b.handle.inject_peer_for_test(nearby_peer_for(&a));
+
+            let expected_code =
+                compute_verification_code(&a.handle.fingerprint(), &b.handle.fingerprint());
+
+            let src = b.dir.path().join("nearby.txt");
+            fs::write(&src, b"zero-pair payload").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+
+            let (tid, is_paired, code) = loop {
+                if let Event::Offer {
+                    transfer_id,
+                    is_paired,
+                    verification_code,
+                    ..
+                } = a.rx.recv().await.unwrap()
+                {
+                    break (transfer_id, is_paired, verification_code);
+                }
+            };
+            assert!(!is_paired);
+            assert_eq!(code.as_deref(), Some(expected_code.as_str()));
+
+            a.handle.respond_offer_with_trust(tid, true, false);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+            assert_eq!(
+                fs::read(a.downloads().join("nearby.txt")).unwrap(),
+                b"zero-pair payload"
+            );
+
+            // Text drop without pairing.
+            b.handle.send_text(a.handle.device_id(), "hi nearby".into());
+            let (ttid, t_paired, t_code) = loop {
+                if let Event::TextOffer {
+                    transfer_id,
+                    is_paired,
+                    verification_code,
+                    ..
+                } = a.rx.recv().await.unwrap()
+                {
+                    break (transfer_id, is_paired, verification_code);
+                }
+            };
+            assert!(!t_paired);
+            assert_eq!(t_code.as_deref(), Some(expected_code.as_str()));
+            a.handle.respond_offer_with_trust(ttid, true, false);
+
+            loop {
+                if let Event::TextSent { ok, message, .. } = b.rx.recv().await.unwrap() {
+                    assert!(ok, "{message}");
+                    break;
+                }
+            }
+            assert!(a.handle.trusted().is_empty());
+            assert!(b.handle.trusted().is_empty());
+            a.handle.shutdown();
+            b.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpaired_nearby_accept_and_trust_pairs_both_sides() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            a.accept.store(2, Ordering::SeqCst);
+            b.handle.inject_peer_for_test(nearby_peer_for(&a));
+
+            let src1 = b.dir.path().join("first.txt");
+            fs::write(&src1, b"first").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src1]);
+
+            let tid = wait_offer(&mut a.rx).await.0;
+            a.handle.respond_offer_with_trust(tid, true, true);
+
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok, "{msg}");
+
+            assert_eq!(a.handle.trusted().len(), 1);
+            assert_eq!(b.handle.trusted().len(), 1);
+
+            // Switch Alice to PairedOnly and verify Bob can still send files and text.
+            a.handle.set_receive_mode(ReceiveMode::PairedOnly);
+            a.accept.store(1, Ordering::SeqCst);
+
+            let src2 = b.dir.path().join("second.txt");
+            fs::write(&src2, b"second").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src2]);
+            let (ok2, msg2) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(ok2, "{msg2}");
+            assert_eq!(fs::read(a.downloads().join("second.txt")).unwrap(), b"second");
+
+            a.handle.set_auto_accept(&b.handle.device_id(), true).unwrap();
+            b.handle.send_text(a.handle.device_id(), "paired now".into());
+            loop {
+                if let Event::TextSent { ok, message, .. } = b.rx.recv().await.unwrap() {
+                    assert!(ok, "{message}");
+                    break;
+                }
+            }
+            a.handle.shutdown();
+            b.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpaired_text_accept_and_trust_pairs_both_sides() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.inject_peer_for_test(nearby_peer_for(&a));
+
+            b.handle.send_text(a.handle.device_id(), "pair me".into());
+            let tid = loop {
+                if let Event::TextOffer {
+                    transfer_id,
+                    is_paired,
+                    ..
+                } = a.rx.recv().await.unwrap()
+                {
+                    assert!(!is_paired);
+                    break transfer_id;
+                }
+            };
+            a.handle.respond_offer_with_trust(tid, true, true);
+            loop {
+                if let Event::TextSent { ok, message, .. } = b.rx.recv().await.unwrap() {
+                    assert!(ok, "{message}");
+                    break;
+                }
+            }
+            assert_eq!(a.handle.trusted().len(), 1);
+            assert_eq!(b.handle.trusted().len(), 1);
+            a.handle.shutdown();
+            b.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_mode_paired_only_rejects_unpaired_no_offer() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            a.handle.set_receive_mode(ReceiveMode::PairedOnly);
+            b.handle.inject_peer_for_test(nearby_peer_for(&a));
+
+            let src = b.dir.path().join("blocked.txt");
+            fs::write(&src, b"nope").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(!ok);
+            assert!(msg.contains("paired devices"), "unexpected msg: {msg}");
+
+            b.handle.send_text(a.handle.device_id(), "blocked".into());
+            loop {
+                if let Event::TextSent { ok, message, .. } = b.rx.recv().await.unwrap() {
+                    assert!(!ok);
+                    assert!(
+                        message.contains("paired devices"),
+                        "unexpected msg: {message}"
+                    );
+                    break;
+                }
+            }
+            assert_no_offer(&mut a.rx, Duration::from_millis(250)).await;
+            a.handle.shutdown();
+            b.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_mode_ten_min_auto_reverts_to_paired_only() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let mut b = start_node("Bob", false).await;
+            b.handle.inject_peer_for_test(nearby_peer_for(&a));
+
+            a.handle
+                .set_receive_mode_for_test(ReceiveMode::EveryoneTenMin, Duration::from_millis(120));
+            loop {
+                if matches!(
+                    a.rx.recv().await,
+                    Some(Event::ReceiveModeChanged {
+                        mode: ReceiveMode::EveryoneTenMin,
+                        expires_at_secs: Some(_),
+                    })
+                ) {
+                    break;
+                }
+            }
+            loop {
+                if matches!(
+                    a.rx.recv().await,
+                    Some(Event::ReceiveModeChanged {
+                        mode: ReceiveMode::PairedOnly,
+                        expires_at_secs: None,
+                    })
+                ) {
+                    break;
+                }
+            }
+            assert_eq!(a.handle.receive_mode(), ReceiveMode::PairedOnly);
+
+            let src = b.dir.path().join("late.txt");
+            fs::write(&src, b"too late").unwrap();
+            b.handle.send_files(a.handle.device_id(), vec![src]);
+            let (ok, msg) = wait_finished(&mut b.rx, Direction::Outgoing).await;
+            assert!(!ok);
+            assert!(msg.contains("paired devices"), "unexpected msg: {msg}");
+            a.handle.shutdown();
+            b.handle.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpaired_spoofed_trusted_device_id_rejected() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut a = start_node("Alice", false).await;
+            let b = start_node("Bob", false).await;
+            let c = start_node("Carol", false).await;
+            b.handle.pair_with(&a.handle.pairing_qr()).await.unwrap();
+            a.handle.set_auto_accept(&b.handle.device_id(), true).unwrap();
+
+            // Mallory impersonates Bob's device_id with her own fingerprint and auth: None.
+            let spoof = HelloParams {
+                name: "Mallory".into(),
+                device_id: b.handle.device_id(),
+                auth: None,
+                server_fp: Some(c.handle.fingerprint()),
+                listen_port: c.handle.local_addr().port(),
+            };
+            let mut s = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+                .await
+                .unwrap();
+            write_message(&mut s, &spoof.message(None)).await.unwrap();
+            match read_message(&mut s).await.unwrap() {
+                Message::Done { ok: false, message } => {
+                    assert_eq!(message.as_deref(), Some("unauthorized"));
+                }
+                other => panic!("expected unauthorized Done, got {other:?}"),
+            }
+            assert_no_offer(&mut a.rx, Duration::from_millis(200)).await;
+
+            // Even with Bob's real fingerprint and auto_accept = true, auth: None MUST prompt.
+            a.accept.store(2, Ordering::SeqCst);
+            let bob_unauth = HelloParams {
+                name: "Bob".into(),
+                device_id: b.handle.device_id(),
+                auth: None,
+                server_fp: Some(b.handle.fingerprint()),
+                listen_port: b.handle.local_addr().port(),
+            };
+            let mut s2 = tls_client(a.handle.local_addr(), a.handle.fingerprint())
+                .await
+                .unwrap();
+            write_message(&mut s2, &bob_unauth.message(None))
+                .await
+                .unwrap();
+            write_message(
+                &mut s2,
+                &Message::Offer {
+                    entries: vec![Entry {
+                        rel_path: "check.txt".into(),
+                        is_dir: false,
+                        size: 5,
+                    }],
+                    block_size: DEFAULT_BLOCK_SIZE,
+                },
+            )
+            .await
+            .unwrap();
+            let (tid, is_paired) = loop {
+                if let Event::Offer {
+                    transfer_id,
+                    is_paired,
+                    ..
+                } = a.rx.recv().await.unwrap()
+                {
+                    break (transfer_id, is_paired);
+                }
+            };
+            assert!(!is_paired);
+            a.handle.respond_offer(tid, false);
+            a.handle.shutdown();
+            b.handle.shutdown();
+            c.handle.shutdown();
+        })
+        .await
+        .unwrap();
     }
 }

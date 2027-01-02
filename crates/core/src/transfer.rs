@@ -371,6 +371,9 @@ pub struct SendOpts {
     pub force_v3: bool,
     /// Optional cancellation handle.
     pub control: Option<Arc<TransferControl>>,
+    /// Optional callback invoked when an unpaired receiver upgrades the session
+    /// to permanent pairing (`Message::Paired` sent right before `Accept`/`AcceptV4`).
+    pub on_paired: Option<Arc<dyn Fn(PairedInfo) + Send + Sync>>,
 }
 
 fn prepare_block_frame(
@@ -438,31 +441,56 @@ pub async fn connect_and_send(
     .await
     .map_err(|_| anyhow::anyhow!("offer send timed out"))??;
 
-    let (token, have_blocks, use_v4) = tokio::select! {
-        biased;
-        _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
-        res = tokio::time::timeout(
-            OFFER_ACCEPT_TIMEOUT,
-            read_message_limited(&mut control, MAX_SMALL_CONTROL),
-        ) => {
-            let msg = res.map_err(|_| anyhow::anyhow!("offer response timed out"))??;
-            match msg {
-                Message::Accept {
-                    accept: true,
-                    token,
-                } => (token, Vec::new(), false),
-                Message::AcceptV4 {
-                    accept: true,
-                    token,
-                    have_blocks,
-                } => (token, have_blocks, !opts.force_v3),
-                Message::Accept { accept: false, .. } | Message::AcceptV4 { accept: false, .. } => {
-                    return Ok(SendOutcome::Rejected)
+    let offer_deadline = tokio::time::Instant::now() + OFFER_ACCEPT_TIMEOUT;
+    let mut paired_received = false;
+    let (token, have_blocks, use_v4) = loop {
+        tokio::select! {
+            biased;
+            _ = wait_ctrl_cancel(&opts.control) => bail!("cancelled"),
+            res = tokio::time::timeout_at(
+                offer_deadline,
+                read_message_limited(&mut control, MAX_SMALL_CONTROL),
+            ) => {
+                let msg = res.map_err(|_| anyhow::anyhow!("offer response timed out"))??;
+                match msg {
+                    Message::Paired {
+                        device_id,
+                        name,
+                        auth,
+                    } => {
+                        if hello.auth.is_some() || paired_received {
+                            bail!("unexpected Paired message");
+                        }
+                        if device_id != hex::encode(pinned_fp) {
+                            bail!("paired device id mismatch");
+                        }
+                        paired_received = true;
+                        if let Some(cb) = &opts.on_paired {
+                            cb(PairedInfo {
+                                device_id,
+                                name,
+                                auth,
+                            });
+                        }
+                        continue;
+                    }
+                    Message::Accept {
+                        accept: true,
+                        token,
+                    } => break (token, Vec::new(), false),
+                    Message::AcceptV4 {
+                        accept: true,
+                        token,
+                        have_blocks,
+                    } => break (token, have_blocks, !opts.force_v3),
+                    Message::Accept { accept: false, .. } | Message::AcceptV4 { accept: false, .. } => {
+                        return Ok(SendOutcome::Rejected)
+                    }
+                    Message::Done { ok: false, message } => {
+                        bail!("{}", message.unwrap_or_else(|| "rejected".into()))
+                    }
+                    other => bail!("expected Accept, got {other:?}"),
                 }
-                Message::Done { ok: false, message } => {
-                    bail!("{}", message.unwrap_or_else(|| "rejected".into()))
-                }
-                other => bail!("expected Accept, got {other:?}"),
             }
         }
     };

@@ -20,9 +20,10 @@ pub use protocol::{
     PROTOCOL_VERSION,
 };
 pub use service::{
-    list_network_interfaces, organized_receive_dir, parse_manual_addr, sanitize_subfolder_name,
-    Direction, Event, NetInterfaceInfo, OrganizeMode, PairingQrInfo, PeerInfo, SendItem, Service,
-    ServiceConfig, ServiceHandle, TrustedInfo, DEFAULT_MAX_CONCURRENT_INCOMING, DEFAULT_PORT,
+    compute_verification_code, list_network_interfaces, organized_receive_dir, parse_manual_addr,
+    sanitize_subfolder_name, Direction, Event, NetInterfaceInfo, OfferDecision, OrganizeMode,
+    PairingQrInfo, PeerInfo, ReceiveMode, SendItem, Service, ServiceConfig, ServiceHandle,
+    TrustedInfo, DEFAULT_MAX_CONCURRENT_INCOMING, DEFAULT_PORT, DEFAULT_RECEIVE_MODE_TEN_MIN_SECS,
 };
 pub use resume::DEFAULT_RESUME_MIN_BYTES;
 pub use webdrop::{collect_web_drop_files, WebDropFile, WebDropInfo, WebDropSource};

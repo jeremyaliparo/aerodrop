@@ -1,4 +1,4 @@
-use aerodrop_core::OrganizeMode;
+use aerodrop_core::{OrganizeMode, ReceiveMode};
 use gpui::{rgba, Hsla, Rgba, WindowAppearance};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,8 @@ pub struct UiPrefs {
     #[serde(default)]
     pub organize_mode: OrganizeMode,
     #[serde(default)]
+    pub receive_mode: ReceiveMode,
+    #[serde(default)]
     pub advertise_ip: Option<String>,
 }
 
@@ -80,6 +82,7 @@ impl Default for UiPrefs {
             desktop_notifications: true,
             downloads_dir: None,
             organize_mode: OrganizeMode::Flat,
+            receive_mode: ReceiveMode::Everyone,
             advertise_ip: None,
         }
     }
@@ -239,6 +242,7 @@ mod tests {
             desktop_notifications: false,
             downloads_dir: Some(PathBuf::from("D:/Drops")),
             organize_mode: OrganizeMode::ByDevice,
+            receive_mode: ReceiveMode::PairedOnly,
             advertise_ip: Some("100.64.0.5".into()),
         };
         prefs.save(td.path());
@@ -250,6 +254,7 @@ mod tests {
         assert!(!loaded.desktop_notifications);
         assert_eq!(loaded.downloads_dir, Some(PathBuf::from("D:/Drops")));
         assert_eq!(loaded.organize_mode, OrganizeMode::ByDevice);
+        assert_eq!(loaded.receive_mode, ReceiveMode::PairedOnly);
         assert_eq!(loaded.advertise_ip.as_deref(), Some("100.64.0.5"));
 
         // Legacy prefs file without updater or tray fields defaults opt-out booleans to true.
@@ -262,6 +267,7 @@ mod tests {
         assert!(legacy.desktop_notifications);
         assert!(legacy.downloads_dir.is_none());
         assert_eq!(legacy.organize_mode, OrganizeMode::Flat);
+        assert_eq!(legacy.receive_mode, ReceiveMode::Everyone);
         assert!(legacy.advertise_ip.is_none());
     }
 }

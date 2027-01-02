@@ -92,6 +92,7 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.delay
+import uniffi.aerodrop_ffi.FfiReceiveMode
 import java.io.File
 import java.util.Locale
 
@@ -285,6 +286,10 @@ fun MainScreen(controller: AerodropController) {
 
     val activeTransfers = state.transfers.filter { it.finished == null }
     val onlineCount = state.trusted.count { state.onlineIds.contains(it.deviceId) }
+    val trustedIds = remember(state.trusted) { state.trusted.map { it.deviceId }.toSet() }
+    val nearbyPeers = remember(state.peers, trustedIds) {
+        state.peers.filterNot { trustedIds.contains(it.deviceId) }
+    }
 
     Box(
         modifier = Modifier
@@ -564,6 +569,17 @@ fun MainScreen(controller: AerodropController) {
             }
 
             // Devices Section
+            val readyCount = onlineCount + nearbyPeers.size
+            val visColor = when (state.receiveMode) {
+                FfiReceiveMode.EVERYONE -> pal.online
+                FfiReceiveMode.EVERYONE_TEN_MIN -> pal.warning
+                FfiReceiveMode.PAIRED_ONLY -> pal.textMuted
+            }
+            val visBg = when (state.receiveMode) {
+                FfiReceiveMode.EVERYONE -> pal.onlineSoft
+                FfiReceiveMode.EVERYONE_TEN_MIN -> pal.subtle
+                FfiReceiveMode.PAIRED_ONLY -> pal.subtle
+            }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -574,49 +590,78 @@ fun MainScreen(controller: AerodropController) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        "PAIRED DEVICES",
+                        "DEVICES",
                         color = pal.textMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 0.8.sp,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                     Text(
-                        "$onlineCount online",
-                        color = if (onlineCount > 0) pal.online else pal.textMuted,
+                        "$readyCount ready",
+                        color = if (readyCount > 0) pal.online else pal.textMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = pal.surface,
-                    border = BorderStroke(1.dp, pal.borderSubtle),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable(enabled = !state.refreshingPeers) {
-                            controller.refreshDevices()
-                        },
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    Surface(
+                        shape = CircleShape,
+                        color = visBg,
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { controller.cycleReceiveMode() },
                     ) {
-                        RefreshGlyph(
-                            color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
-                            modifier = Modifier.size(12.dp),
-                        )
                         Text(
-                            if (state.refreshingPeers) "Checking…" else "Refresh",
-                            color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                            state.receiveMode.label(),
+                            color = visColor,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = pal.surface,
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(enabled = !state.refreshingPeers) {
+                                controller.refreshDevices()
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            RefreshGlyph(
+                                color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                if (state.refreshingPeers) "Checking…" else "Refresh",
+                                color = if (state.refreshingPeers) pal.accent else pal.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
 
-            if (state.trusted.isEmpty()) {
+            if (state.trusted.isEmpty() && nearbyPeers.isEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = pal.surface,
@@ -630,13 +675,13 @@ fun MainScreen(controller: AerodropController) {
                     ) {
                         QrGlyph(color = pal.accent, modifier = Modifier.size(34.dp))
                         Text(
-                            "Pair your PC to start",
+                            "No devices found yet",
                             color = pal.textPrimary,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            "Open aerodrop on your PC, click Pair, and scan the QR code.",
+                            "Open aerodrop on your PC on the same Wi-Fi to send instantly, or scan its QR code to pair permanently.",
                             color = pal.textMuted,
                             fontSize = 13.sp,
                         )
@@ -799,6 +844,100 @@ fun MainScreen(controller: AerodropController) {
                                     ) {
                                         Text("Forget", color = pal.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (nearbyPeers.isNotEmpty()) {
+                    Text(
+                        "NEARBY ON WI-FI",
+                        color = pal.textMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = if (state.trusted.isNotEmpty()) 6.dp else 0.dp),
+                    )
+                    nearbyPeers.forEach { peer ->
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = pal.surface,
+                            border = BorderStroke(1.dp, pal.borderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(modifier = Modifier.size(42.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(pal.subtle)
+                                            .border(1.dp, pal.borderSubtle, RoundedCornerShape(13.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LaptopGlyph(
+                                            color = pal.accent,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(12.dp)
+                                            .align(Alignment.BottomEnd)
+                                            .clip(CircleShape)
+                                            .background(pal.surface)
+                                            .padding(2.dp)
+                                            .clip(CircleShape)
+                                            .background(pal.online),
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        peer.name,
+                                        color = pal.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        "Nearby · no pairing needed",
+                                        color = pal.online,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        textDraft = ""
+                                        textTarget = peer.deviceId to peer.name
+                                    },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, pal.borderSubtle),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.height(36.dp),
+                                ) {
+                                    Text("Text", color = pal.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                                Button(
+                                    onClick = {
+                                        pendingDevice = peer.deviceId
+                                        pickFiles.launch(arrayOf("*/*"))
+                                    },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = pal.accent,
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                    modifier = Modifier.height(36.dp),
+                                ) {
+                                    Text("Send", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
@@ -1278,6 +1417,50 @@ fun MainScreen(controller: AerodropController) {
                     fontFamily = FontFamily.Monospace,
                     color = pal.textMuted,
                 )
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { controller.cycleReceiveMode() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                "Nearby visibility",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                "Tap to cycle Everyone, 10 min, or Paired only. Unpaired transfers always ask first.",
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                        Surface(
+                            color = pal.accentSoft,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                state.receiveMode.label(),
+                                color = pal.cyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
 
                 Surface(
                     color = pal.subtle,
@@ -1840,14 +2023,41 @@ fun MainScreen(controller: AerodropController) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            "Text from ${offer.fromName}",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = pal.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (!offer.isPaired) {
+                            Surface(
+                                color = pal.accentSoft,
+                                shape = CircleShape,
+                            ) {
+                                Text(
+                                    "Nearby",
+                                    color = pal.warning,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        "Text from ${offer.fromName}",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = pal.textPrimary,
-                    )
-                    Text(
-                        "${fmtBytes(offer.byteLen)} · ${remSecs}s",
+                        if (!offer.isPaired && offer.verificationCode != null) {
+                            "Code ${offer.verificationCode} · ${fmtBytes(offer.byteLen)} · ${remSecs}s"
+                        } else {
+                            "${fmtBytes(offer.byteLen)} · ${remSecs}s"
+                        },
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = pal.textMuted,
@@ -1882,7 +2092,11 @@ fun MainScreen(controller: AerodropController) {
                         ),
                     )
                     Text(
-                        "Always auto-accept from ${offer.fromName}",
+                        if (offer.isPaired) {
+                            "Always auto-accept from ${offer.fromName}"
+                        } else {
+                            "Trust & pair ${offer.fromName}"
+                        },
                         fontSize = 12.sp,
                         color = pal.textSecondary,
                     )
@@ -1904,7 +2118,8 @@ fun MainScreen(controller: AerodropController) {
                             controller.respondOffer(
                                 offer.transferId,
                                 true,
-                                if (alwaysAuto) offer.fromDeviceId else null,
+                                alwaysAutoAcceptDeviceId = if (offer.isPaired && alwaysAuto) offer.fromDeviceId else null,
+                                trustPeer = !offer.isPaired && alwaysAuto,
                             )
                         },
                         modifier = Modifier.weight(1f).height(44.dp),
@@ -1988,7 +2203,24 @@ fun MainScreen(controller: AerodropController) {
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = pal.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                            if (!offer.isPaired) {
+                                Surface(
+                                    color = pal.accentSoft,
+                                    shape = CircleShape,
+                                ) {
+                                    Text(
+                                        "Nearby",
+                                        color = pal.warning,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                             if (state.pendingOffers.isNotEmpty()) {
                                 Surface(
                                     color = pal.accentSoft,
@@ -2005,7 +2237,11 @@ fun MainScreen(controller: AerodropController) {
                             }
                         }
                         Text(
-                            "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}",
+                            if (!offer.isPaired && offer.verificationCode != null) {
+                                "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)} · Code ${offer.verificationCode}"
+                            } else {
+                                "${offer.entries.size} item(s) · ${fmtBytes(offer.totalBytes)}"
+                            },
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             color = pal.textMuted,
@@ -2070,7 +2306,11 @@ fun MainScreen(controller: AerodropController) {
                         ),
                     )
                     Text(
-                        "Always auto-accept from ${offer.fromName}",
+                        if (offer.isPaired) {
+                            "Always auto-accept from ${offer.fromName}"
+                        } else {
+                            "Trust & pair ${offer.fromName}"
+                        },
                         fontSize = 12.sp,
                         color = pal.textSecondary,
                     )
@@ -2093,7 +2333,8 @@ fun MainScreen(controller: AerodropController) {
                             controller.respondOffer(
                                 offer.transferId,
                                 true,
-                                if (alwaysAuto) offer.fromDeviceId else null,
+                                alwaysAutoAcceptDeviceId = if (offer.isPaired && alwaysAuto) offer.fromDeviceId else null,
+                                trustPeer = !offer.isPaired && alwaysAuto,
                             )
                         },
                         modifier = Modifier.weight(1f).height(44.dp),
@@ -2174,7 +2415,16 @@ private fun ActiveTransferCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (t.files.isNotEmpty()) {
+                    if (!t.incoming && t.verificationCode != null && t.bytes == 0uL) {
+                        Text(
+                            "Waiting for accept · Code ${t.verificationCode}",
+                            color = pal.warning,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (t.files.isNotEmpty()) {
                         Text(
                             summarizeFiles(t.files),
                             color = pal.textMuted,

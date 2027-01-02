@@ -1,6 +1,6 @@
 use crate::history::{self, HistoryDirection, HistoryKind, PersistedHistoryEntry, MAX_HISTORY_ENTRIES};
 use aerodrop_core::protocol::Entry;
-use aerodrop_core::service::{Direction, Event, PairingQrInfo, PeerInfo, TrustedInfo};
+use aerodrop_core::service::{Direction, Event, PairingQrInfo, PeerInfo, ReceiveMode, TrustedInfo};
 use aerodrop_core::WebDropInfo;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -67,6 +67,7 @@ pub struct TransferRow {
     pub files: Vec<String>,
     pub bytes: u64,
     pub total: u64,
+    pub verification_code: Option<String>,
     pub finished: Option<(bool, String, Instant)>,
     pub started: Option<Instant>,
     samples: VecDeque<(Instant, u64)>,
@@ -82,6 +83,7 @@ impl TransferRow {
             files: Vec::new(),
             bytes: 0,
             total: 0,
+            verification_code: None,
             finished: None,
             started: None,
             samples: VecDeque::new(),
@@ -153,6 +155,8 @@ pub struct TextOfferInfo {
     pub from_name: String,
     pub preview: String,
     pub byte_len: u64,
+    pub is_paired: bool,
+    pub verification_code: Option<String>,
     pub received_at: Instant,
 }
 
@@ -170,6 +174,8 @@ pub struct OfferInfo {
     pub from_name: String,
     pub entries: Vec<Entry>,
     pub total_bytes: u64,
+    pub is_paired: bool,
+    pub verification_code: Option<String>,
     pub received_at: Instant,
 }
 
@@ -197,6 +203,8 @@ pub enum ToastKind {
 pub struct AppState {
     pub trusted: Vec<TrustedInfo>,
     pub peers: Vec<PeerInfo>,
+    pub receive_mode: ReceiveMode,
+    pub receive_mode_expires_at_secs: Option<u64>,
     pub qr: Option<PairingQrInfo>,
     pub web_drop: Option<WebDropInfo>,
     pub offer: Option<OfferInfo>,
@@ -361,6 +369,12 @@ impl AppState {
             .iter()
             .find(|t| t.device_id == raw)
             .map(|t| t.name.clone())
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .find(|p| p.device_id == raw)
+                    .map(|p| p.name.clone())
+            })
             .unwrap_or_else(|| raw.to_string())
     }
 
@@ -386,12 +400,22 @@ impl AppState {
                         .filter(|d| self.is_online(&d.device_id))
                         .count();
                     let total = self.trusted.len();
-                    let msg = if total == 0 {
-                        "Devices refreshed".to_string()
-                    } else {
-                        format!("Devices refreshed · {online} of {total} online")
+                    let nearby = self
+                        .peers
+                        .iter()
+                        .filter(|p| !self.trusted.iter().any(|t| t.device_id == p.device_id))
+                        .count();
+                    let msg = match (total > 0, nearby > 0) {
+                        (true, true) => {
+                            format!("Devices refreshed · {online} of {total} online, {nearby} nearby")
+                        }
+                        (true, false) => {
+                            format!("Devices refreshed · {online} of {total} online")
+                        }
+                        (false, true) => format!("Devices refreshed · {nearby} nearby on Wi-Fi"),
+                        (false, false) => "Devices refreshed".to_string(),
                     };
-                    let kind = if online > 0 || total == 0 {
+                    let kind = if online > 0 || nearby > 0 || total == 0 {
                         ToastKind::Success
                     } else {
                         ToastKind::Info
@@ -401,6 +425,13 @@ impl AppState {
             }
             Event::Trusted(trusted) => self.trusted = trusted,
             Event::PairingQr(qr) => self.qr = Some(qr),
+            Event::ReceiveModeChanged {
+                mode,
+                expires_at_secs,
+            } => {
+                self.receive_mode = mode;
+                self.receive_mode_expires_at_secs = expires_at_secs;
+            }
             Event::Paired(info) => {
                 if let Some(slot) = self
                     .trusted
@@ -419,6 +450,8 @@ impl AppState {
                 from_name,
                 entries,
                 total_bytes,
+                is_paired,
+                verification_code,
             } => {
                 let info = OfferInfo {
                     transfer_id,
@@ -426,6 +459,8 @@ impl AppState {
                     from_name,
                     entries,
                     total_bytes,
+                    is_paired,
+                    verification_code,
                     received_at: now,
                 };
                 if self.offer.is_none() {
@@ -440,6 +475,7 @@ impl AppState {
                 target,
                 files,
                 total,
+                verification_code,
             } => {
                 let target_label = self.display_target(&target);
                 let idx = match self
@@ -458,6 +494,7 @@ impl AppState {
                 if let Some(row) = self.transfers.get_mut(idx) {
                     row.files = files;
                     row.total = total;
+                    row.verification_code = verification_code;
                     if row.started.is_none() {
                         row.started = Some(now);
                     }
@@ -543,7 +580,13 @@ impl AppState {
                     .trusted
                     .iter()
                     .find(|d| d.name == target || d.device_id == target)
-                    .map(|d| d.device_id.clone());
+                    .map(|d| d.device_id.clone())
+                    .or_else(|| {
+                        self.peers
+                            .iter()
+                            .find(|p| p.name == target || p.device_id == target)
+                            .map(|p| p.device_id.clone())
+                    });
                 let source_paths = if direction == Direction::Outgoing {
                     target_device_id
                         .as_deref()
@@ -608,6 +651,8 @@ impl AppState {
                 from_name,
                 preview,
                 byte_len,
+                is_paired,
+                verification_code,
             } => {
                 let label = self.display_target(&from_name);
                 self.text_offer = Some(TextOfferInfo {
@@ -616,6 +661,8 @@ impl AppState {
                     from_name: label,
                     preview,
                     byte_len,
+                    is_paired,
+                    verification_code,
                     received_at: now,
                 });
             }
@@ -655,7 +702,13 @@ impl AppState {
                     .trusted
                     .iter()
                     .find(|d| d.name == target || d.device_id == target)
-                    .map(|d| d.device_id.clone());
+                    .map(|d| d.device_id.clone())
+                    .or_else(|| {
+                        self.peers
+                            .iter()
+                            .find(|p| p.name == target || p.device_id == target)
+                            .map(|p| p.device_id.clone())
+                    });
                 self.push_history(PersistedHistoryEntry {
                     direction: HistoryDirection::Outgoing,
                     kind: HistoryKind::Text,
@@ -902,6 +955,8 @@ mod tests {
                 from_name: "Alice".into(),
                 entries: vec![],
                 total_bytes: 42,
+                is_paired: true,
+                verification_code: None,
             },
             t0,
         );
@@ -929,6 +984,8 @@ mod tests {
                     from_name: name.into(),
                     entries: vec![],
                     total_bytes: id * 10,
+                    is_paired: true,
+                    verification_code: None,
                 },
                 t0,
             );
@@ -1014,6 +1071,7 @@ mod tests {
                 target: "Phone".into(),
                 files: vec!["clip.mov".into()],
                 total: 1000,
+                verification_code: None,
             },
             t0,
         );
@@ -1031,6 +1089,8 @@ mod tests {
                 from_name: "Phone".into(),
                 preview: "hello".into(),
                 byte_len: 5,
+                is_paired: true,
+                verification_code: None,
             },
             t0,
         );
@@ -1156,5 +1216,57 @@ mod tests {
         );
         assert!(s.web_drop.is_none());
         assert!(s.toast.as_ref().unwrap().0.contains("expired"));
+    }
+
+    #[test]
+    fn nearby_peer_display_target_receive_mode_and_unpaired_offer() {
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        s.apply_event(
+            Event::Peers(vec![PeerInfo {
+                device_id: "abcd1234".into(),
+                name: "Nearby Phone".into(),
+                addr: "192.168.1.44:47820".parse().unwrap(),
+                addrs: vec!["192.168.1.44:47820".parse().unwrap()],
+                server_fp: Some([4u8; 32]),
+                trusted: false,
+            }]),
+            t0,
+        );
+        assert_eq!(s.display_target("abcd1234"), "Nearby Phone");
+        assert_eq!(s.receive_mode, ReceiveMode::Everyone);
+
+        s.apply_event(
+            Event::ReceiveModeChanged {
+                mode: ReceiveMode::EveryoneTenMin,
+                expires_at_secs: Some(1234),
+            },
+            t0,
+        );
+        assert_eq!(s.receive_mode, ReceiveMode::EveryoneTenMin);
+        assert_eq!(s.receive_mode_expires_at_secs, Some(1234));
+
+        s.apply_event(
+            Event::Offer {
+                transfer_id: 55,
+                from_device_id: "abcd1234".into(),
+                from_name: "Nearby Phone".into(),
+                entries: vec![],
+                total_bytes: 12,
+                is_paired: false,
+                verification_code: Some("4207".into()),
+            },
+            t0,
+        );
+        let offer = s.offer.as_ref().unwrap();
+        assert!(!offer.is_paired);
+        assert_eq!(offer.verification_code.as_deref(), Some("4207"));
+
+        s.begin_refresh_peers();
+        s.apply_event(Event::PeersRefreshed, t0);
+        assert_eq!(
+            s.toast.as_ref().unwrap().0,
+            "Devices refreshed · 1 nearby on Wi-Fi"
+        );
     }
 }

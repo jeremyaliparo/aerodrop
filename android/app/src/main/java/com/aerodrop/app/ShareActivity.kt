@@ -171,6 +171,13 @@ class ShareActivity : ComponentActivity() {
                             }
                         }
 
+                        val trustedIds = remember(state.trusted) {
+                            state.trusted.map { it.deviceId }.toSet()
+                        }
+                        val nearbyPeers = remember(state.peers, trustedIds) {
+                            state.peers.filterNot { trustedIds.contains(it.deviceId) }
+                        }
+
                         if (sentToName != null) {
                             Surface(
                                 color = pal.onlineSoft,
@@ -190,15 +197,15 @@ class ShareActivity : ComponentActivity() {
                                     modifier = Modifier.padding(16.dp),
                                 )
                             }
-                        } else if (state.trusted.isEmpty()) {
+                        } else if (state.trusted.isEmpty() && nearbyPeers.isEmpty()) {
                             Text(
-                                "No paired devices yet. Open aerodrop, scan your PC's QR code to pair, then share again.",
+                                "No devices found yet. Open aerodrop on your PC on the same Wi-Fi, then tap Refresh.",
                                 fontSize = 13.sp,
                                 color = pal.textMuted,
                                 modifier = Modifier.padding(vertical = 8.dp),
                             )
                         } else {
-                            // Sort online devices first for fastest 1-tap send.
+                            // Sort online paired devices first, then show nearby unpaired Wi-Fi peers.
                             val sorted = state.trusted.sortedByDescending { state.onlineIds.contains(it.deviceId) }
                             sorted.forEach { dev ->
                                 val online = state.onlineIds.contains(dev.deviceId)
@@ -280,6 +287,98 @@ class ShareActivity : ComponentActivity() {
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
+                                    }
+                                }
+                            }
+                            if (nearbyPeers.isNotEmpty()) {
+                                Text(
+                                    "NEARBY ON WI-FI",
+                                    color = pal.textMuted,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.8.sp,
+                                    modifier = Modifier.padding(top = if (sorted.isNotEmpty()) 4.dp else 0.dp),
+                                )
+                                nearbyPeers.forEach { peer ->
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = pal.subtle,
+                                        border = BorderStroke(1.dp, pal.borderStrong),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = !sending) {
+                                                sending = true
+                                                if (sharedText != null) {
+                                                    controller.sendTextAsync(peer.deviceId, sharedText) { ok ->
+                                                        if (ok) {
+                                                            sentToName = peer.name
+                                                        } else {
+                                                            finish()
+                                                        }
+                                                    }
+                                                } else {
+                                                    controller.sendUrisAsync(peer.deviceId, uris) { ok ->
+                                                        if (ok) {
+                                                            sentToName = peer.name
+                                                        } else {
+                                                            finish()
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Box(modifier = Modifier.size(38.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(38.dp)
+                                                        .clip(RoundedCornerShape(11.dp))
+                                                        .background(pal.accentSoft),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    LaptopGlyph(
+                                                        color = pal.accent,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(11.dp)
+                                                        .align(Alignment.BottomEnd)
+                                                        .clip(CircleShape)
+                                                        .background(pal.subtle)
+                                                        .padding(2.dp)
+                                                        .clip(CircleShape)
+                                                        .background(pal.online),
+                                                )
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    peer.name,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = pal.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    "Nearby · no pairing needed",
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = pal.online,
+                                                )
+                                            }
+                                            Text(
+                                                "Send →",
+                                                color = pal.accent,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
                                     }
                                 }
                             }

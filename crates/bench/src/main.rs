@@ -209,6 +209,7 @@ async fn selftest_once(
             disable_compression: no_compress,
             force_v3: false,
             control: None,
+            on_paired: None,
         },
     )
     .await?;

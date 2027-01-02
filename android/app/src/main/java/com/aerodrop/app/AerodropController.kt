@@ -37,6 +37,7 @@ import uniffi.aerodrop_ffi.FfiException
 import uniffi.aerodrop_ffi.FfiNetInterface
 import uniffi.aerodrop_ffi.FfiPairingQr
 import uniffi.aerodrop_ffi.FfiPeerInfo
+import uniffi.aerodrop_ffi.FfiReceiveMode
 import uniffi.aerodrop_ffi.FfiReceiveTarget
 import uniffi.aerodrop_ffi.FfiSendItem
 import uniffi.aerodrop_ffi.FfiService
@@ -53,6 +54,23 @@ fun summarizeFiles(files: List<String>): String = when (files.size) {
     else -> "${files[0]}, ${files[1]} +${files.size - 2} more"
 }
 
+fun FfiReceiveMode.label(): String = when (this) {
+    FfiReceiveMode.EVERYONE -> "Everyone"
+    FfiReceiveMode.EVERYONE_TEN_MIN -> "10 min"
+    FfiReceiveMode.PAIRED_ONLY -> "Paired only"
+}
+
+fun FfiReceiveMode.next(): FfiReceiveMode = when (this) {
+    FfiReceiveMode.EVERYONE -> FfiReceiveMode.EVERYONE_TEN_MIN
+    FfiReceiveMode.EVERYONE_TEN_MIN -> FfiReceiveMode.PAIRED_ONLY
+    FfiReceiveMode.PAIRED_ONLY -> FfiReceiveMode.EVERYONE
+}
+
+fun FfiReceiveMode.persisted(): FfiReceiveMode = when (this) {
+    FfiReceiveMode.EVERYONE_TEN_MIN -> FfiReceiveMode.PAIRED_ONLY
+    else -> this
+}
+
 data class UiTransfer(
     val id: ULong,
     val incoming: Boolean,
@@ -60,6 +78,7 @@ data class UiTransfer(
     val files: List<String> = emptyList(),
     val bytes: ULong = 0uL,
     val total: ULong = 0uL,
+    val verificationCode: String? = null,
     val samples: List<Pair<Long, ULong>> = emptyList(),
     val sparkSamples: List<Float> = emptyList(),
     val finished: Triple<Boolean, String, Long>? = null,
@@ -109,6 +128,8 @@ data class UiTextOffer(
     val fromName: String,
     val preview: String,
     val byteLen: ULong,
+    val isPaired: Boolean = true,
+    val verificationCode: String? = null,
     val receivedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -118,6 +139,8 @@ data class UiOffer(
     val fromName: String,
     val entries: List<FfiEntry>,
     val totalBytes: ULong,
+    val isPaired: Boolean = true,
+    val verificationCode: String? = null,
     val receivedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -154,6 +177,8 @@ data class UiState(
     val refreshingPeers: Boolean = false,
     val autoCheckUpdates: Boolean = true,
     val organizeMode: OrganizeMode = OrganizeMode.FLAT,
+    val receiveMode: FfiReceiveMode = FfiReceiveMode.EVERYONE,
+    val receiveModeExpiresAtSecs: Long? = null,
     val advertiseIp: String? = null,
     val netInterfaces: List<FfiNetInterface> = emptyList(),
     val updateState: UpdateUiState = UpdateUiState.Idle,
@@ -243,6 +268,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             themeMode = loadThemeMode(),
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
             organizeMode = loadOrganizeMode(),
+            receiveMode = loadReceiveMode(),
             advertiseIp = prefs.getString("advertise_ip", null)?.takeIf { it.isNotBlank() },
             recentActivity = loadPersistedHistory(),
         ),
@@ -313,6 +339,13 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             .getOrDefault(OrganizeMode.FLAT)
     }
 
+    private fun loadReceiveMode(): FfiReceiveMode {
+        val raw = prefs.getString("receive_mode", FfiReceiveMode.EVERYONE.name)
+        val parsed = runCatching { FfiReceiveMode.valueOf(raw ?: FfiReceiveMode.EVERYONE.name) }
+            .getOrDefault(FfiReceiveMode.EVERYONE)
+        return parsed.persisted()
+    }
+
     private fun loadPersistedHistory(): List<ActivityItem> =
         HistoryStore.load(historyFile).map { s ->
             ActivityItem(
@@ -355,6 +388,21 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         val next = _state.value.organizeMode.next()
         prefs.edit().putString("organize_mode", next.name).apply()
         _state.update { it.copy(organizeMode = next) }
+    }
+
+    fun cycleReceiveMode() {
+        val next = _state.value.receiveMode.next()
+        prefs.edit().putString("receive_mode", next.persisted().name).apply()
+        _state.update { it.copy(receiveMode = next) }
+        service?.let { svc ->
+            runCatching { svc.setReceiveMode(next) }
+        }
+        val msg = when (next) {
+            FfiReceiveMode.EVERYONE -> "Visibility: Everyone (asks before accepting)"
+            FfiReceiveMode.EVERYONE_TEN_MIN -> "Visibility: Everyone for 10 min (then Paired only)"
+            FfiReceiveMode.PAIRED_ONLY -> "Visibility: Paired only"
+        }
+        toast(msg)
     }
 
     fun setPeerManualAddr(deviceId: String, addr: String?): String? {
@@ -711,6 +759,8 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                     if (!savedAdvertiseIp.isNullOrBlank()) {
                         runCatching { svc.setAdvertiseIp(savedAdvertiseIp) }
                     }
+                    runCatching { svc.setReceiveMode(_state.value.receiveMode.persisted()) }
+                    val snapReceiveMode = runCatching { svc.receiveMode() }.getOrDefault(_state.value.receiveMode)
                     val snapIfaces =
                         runCatching { svc.listNetworkInterfaces() }.getOrDefault(emptyList())
                     val snapQr = runCatching { svc.pairingQr() }.getOrNull()
@@ -723,6 +773,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                             trusted = snapTrusted,
                             peers = snapPeers,
                             onlineIds = snapPeers.map { p -> p.deviceId }.toSet(),
+                            receiveMode = snapReceiveMode,
                             listeningAddr = snapAddr,
                             deviceName = snapName ?: it.deviceName,
                         )
@@ -785,7 +836,12 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         )
     }
 
-    fun respondOffer(transferId: ULong, accept: Boolean, alwaysAutoAcceptDeviceId: String? = null) {
+    fun respondOffer(
+        transferId: ULong,
+        accept: Boolean,
+        alwaysAutoAcceptDeviceId: String? = null,
+        trustPeer: Boolean = false,
+    ) {
         val prevActiveOfferId = _state.value.offer?.transferId
         val after = _state.updateAndGet { s ->
             val base = s.copy(
@@ -805,10 +861,14 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
         }
         val svc = service ?: run { toast("Starting…"); return }
         try {
-            if (accept && !alwaysAutoAcceptDeviceId.isNullOrEmpty()) {
-                runCatching { svc.setAutoAccept(alwaysAutoAcceptDeviceId, true) }
+            if (accept && trustPeer) {
+                svc.respondOfferWithTrust(transferId, true, true)
+            } else {
+                if (accept && !alwaysAutoAcceptDeviceId.isNullOrEmpty()) {
+                    runCatching { svc.setAutoAccept(alwaysAutoAcceptDeviceId, true) }
+                }
+                svc.respondOffer(transferId, accept)
             }
-            svc.respondOffer(transferId, accept)
         } catch (e: Exception) {
             toast("Failed to respond: ${e.message}")
         }
@@ -1040,10 +1100,16 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 is FfiEvent.PeersRefreshed -> {
                     if (s.refreshingPeers) {
                         val onlineCount = s.trusted.count { s.onlineIds.contains(it.deviceId) }
-                        val msg = if (s.trusted.isEmpty()) {
-                            "Devices refreshed"
-                        } else {
-                            "$onlineCount of ${s.trusted.size} paired online"
+                        val trustedIds = s.trusted.map { it.deviceId }.toSet()
+                        val nearbyCount = s.peers.count { !trustedIds.contains(it.deviceId) }
+                        val msg = when {
+                            s.trusted.isNotEmpty() && nearbyCount > 0 ->
+                                "$onlineCount of ${s.trusted.size} paired online, $nearbyCount nearby"
+                            s.trusted.isNotEmpty() ->
+                                "$onlineCount of ${s.trusted.size} paired online"
+                            nearbyCount > 0 ->
+                                "$nearbyCount nearby on Wi-Fi"
+                            else -> "Devices refreshed"
                         }
                         s.copy(refreshingPeers = false, toast = msg, toastAt = now)
                     } else {
@@ -1052,10 +1118,17 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 }
                 is FfiEvent.Trusted -> s.copy(trusted = event.devices)
                 is FfiEvent.PairingQr -> s.copy(qr = event.info)
+                is FfiEvent.ReceiveModeChanged -> s.copy(
+                    receiveMode = event.mode,
+                    receiveModeExpiresAtSecs = event.expiresAtSecs?.toLong(),
+                )
                 is FfiEvent.Offer -> {
                     val incomingOffer = UiOffer(
                         event.transferId, event.fromDeviceId, event.fromName,
-                        event.entries, event.totalBytes, receivedAtMs = now,
+                        event.entries, event.totalBytes,
+                        isPaired = event.isPaired,
+                        verificationCode = event.verificationCode,
+                        receivedAtMs = now,
                     )
                     if (s.offer == null) {
                         s.copy(offer = incomingOffer)
@@ -1067,10 +1140,16 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 is FfiEvent.TransferStarted -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
                     val targetLabel =
-                        s.trusted.firstOrNull { it.deviceId == event.target }?.name ?: event.target
+                        s.trusted.firstOrNull { it.deviceId == event.target }?.name
+                            ?: s.peers.firstOrNull { it.deviceId == event.target }?.name
+                            ?: event.target
                     val idx = s.transfers.indexOfFirst { it.id == event.transferId && it.incoming == incoming }
                     val row = if (idx >= 0) {
-                        s.transfers[idx].copy(files = event.files, total = event.total)
+                        s.transfers[idx].copy(
+                            files = event.files,
+                            total = event.total,
+                            verificationCode = event.verificationCode,
+                        )
                     } else {
                         UiTransfer(
                             id = event.transferId,
@@ -1078,6 +1157,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                             target = targetLabel,
                             files = event.files,
                             total = event.total,
+                            verificationCode = event.verificationCode,
                             startedAtMs = now,
                         )
                     }
@@ -1088,7 +1168,9 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 is FfiEvent.Progress -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
                     val targetLabel =
-                        s.trusted.firstOrNull { it.deviceId == event.target }?.name ?: event.target
+                        s.trusted.firstOrNull { it.deviceId == event.target }?.name
+                            ?: s.peers.firstOrNull { it.deviceId == event.target }?.name
+                            ?: event.target
                     val idx = s.transfers.indexOfFirst { it.id == event.transferId && it.incoming == incoming }
                     val row = if (idx >= 0) s.transfers[idx] else UiTransfer(
                         event.transferId, incoming, targetLabel, startedAtMs = now,
@@ -1110,7 +1192,9 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 is FfiEvent.Finished -> {
                     val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
                     val targetLabel =
-                        s.trusted.firstOrNull { it.deviceId == event.target }?.name ?: event.target
+                        s.trusted.firstOrNull { it.deviceId == event.target }?.name
+                            ?: s.peers.firstOrNull { it.deviceId == event.target }?.name
+                            ?: event.target
                     val idx = s.transfers.indexOfFirst { it.id == event.transferId && it.incoming == incoming }
                     val row = if (idx >= 0) s.transfers[idx] else UiTransfer(
                         event.transferId, incoming, targetLabel,
@@ -1154,11 +1238,14 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         fromName = event.fromName,
                         preview = event.preview,
                         byteLen = event.byteLen,
+                        isPaired = event.isPaired,
+                        verificationCode = event.verificationCode,
                         receivedAtMs = now,
                     ),
                 )
                 is FfiEvent.TextReceived -> {
                     val label = s.trusted.firstOrNull { it.deviceId == event.fromDeviceId }?.name
+                        ?: s.peers.firstOrNull { it.deviceId == event.fromDeviceId }?.name
                         ?: event.fromName
                     val item = ActivityItem(
                         incoming = true,
@@ -1181,6 +1268,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 }
                 is FfiEvent.TextSent -> {
                     val label = s.trusted.firstOrNull { it.deviceId == event.target }?.name
+                        ?: s.peers.firstOrNull { it.deviceId == event.target }?.name
                         ?: event.target
                     val item = ActivityItem(
                         incoming = false,
@@ -1337,6 +1425,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             is FfiEvent.WebDropActivity -> {
                 persistHistoryAsync(after.recentActivity)
             }
+            is FfiEvent.ReceiveModeChanged -> {}
             is FfiEvent.Error -> {}
         }
     }

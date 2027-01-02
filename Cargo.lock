@@ -105,7 +105,7 @@ checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "aerodrop-bench"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "aerodrop-core",
  "anyhow",
@@ -116,12 +116,13 @@ dependencies = [
 
 [[package]]
 name = "aerodrop-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "blake3",
  "hex",
  "if-addrs",
+ "libc",
  "mdns-sd",
  "postcard",
  "rcgen",
@@ -137,11 +138,12 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "aerodrop-desktop"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "aerodrop-core",
  "anyhow",
@@ -167,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "aerodrop-ffi"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "aerodrop-core",
  "hex",

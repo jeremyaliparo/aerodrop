@@ -5567,7 +5567,10 @@ mod tests {
 
         // Download file 0 over loopback.
         let mut s = tokio::net::TcpStream::connect(info.addr).await.unwrap();
-        let req = format!("GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\n\r\n", info.token);
+        let req = format!(
+            "GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            info.token
+        );
         s.write_all(req.as_bytes()).await.unwrap();
         let mut dl = Vec::new();
         s.read_to_end(&mut dl).await.unwrap();

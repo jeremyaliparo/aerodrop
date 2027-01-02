@@ -430,3 +430,39 @@ fun RefreshGlyph(color: Color, modifier: Modifier = Modifier) {
         drawPath(arrow, color, style = s)
     }
 }
+
+@Composable
+fun SettingsGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val c = Offset(w / 2f, h / 2f)
+        val strokeW = w * 0.085f
+        val innerR = w * 0.145f
+        val bodyR = w * 0.305f
+        val toothInner = w * 0.305f
+        val toothOuter = w * 0.435f
+        for (i in 0 until 8) {
+            val a = i * Math.PI / 4.0
+            drawLine(
+                color = color,
+                start = Offset((c.x + toothInner * cos(a)).toFloat(), (c.y + toothInner * sin(a)).toFloat()),
+                end = Offset((c.x + toothOuter * cos(a)).toFloat(), (c.y + toothOuter * sin(a)).toFloat()),
+                strokeWidth = w * 0.115f,
+                cap = StrokeCap.Round,
+            )
+        }
+        drawCircle(
+            color = color,
+            radius = bodyR,
+            center = c,
+            style = Stroke(width = strokeW),
+        )
+        drawCircle(
+            color = color,
+            radius = innerR,
+            center = c,
+            style = Stroke(width = strokeW),
+        )
+    }
+}

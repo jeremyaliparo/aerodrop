@@ -399,21 +399,36 @@ fun MainScreen(controller: AerodropController) {
                     }
                 }
 
-                // Theme Cycle Button
+                // Settings Gear Button (with dot when an update is ready)
+                val hasUpdateNotice = state.updateState is UpdateUiState.Available ||
+                    state.updateState is UpdateUiState.ReadyToInstall
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(pal.surface)
-                        .border(1.dp, pal.borderSubtle, CircleShape)
-                        .clickable { controller.cycleTheme() },
+                        .background(if (hasUpdateNotice) pal.accentSoft else pal.surface)
+                        .border(
+                            1.dp,
+                            if (hasUpdateNotice) pal.accent else pal.borderStrong,
+                            CircleShape,
+                        )
+                        .clickable { showUpdateSheet = true },
                     contentAlignment = Alignment.Center,
                 ) {
-                    ThemeGlyph(
-                        mode = state.themeMode,
-                        color = pal.textPrimary,
-                        modifier = Modifier.size(17.dp),
+                    SettingsGlyph(
+                        color = if (hasUpdateNotice) pal.cyan else pal.textPrimary,
+                        modifier = Modifier.size(18.dp),
                     )
+                    if (hasUpdateNotice) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 5.dp, end = 5.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(pal.accent),
+                        )
+                    }
                 }
 
                 // Guest Web Drop Icon Button
@@ -1419,12 +1434,13 @@ fun MainScreen(controller: AerodropController) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    "Settings & updates",
+                    "Settings",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = pal.textPrimary,
@@ -1435,6 +1451,61 @@ fun MainScreen(controller: AerodropController) {
                     fontFamily = FontFamily.Monospace,
                     color = pal.textMuted,
                 )
+
+                Surface(
+                    color = pal.subtle,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, pal.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { controller.cycleTheme() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            ThemeGlyph(
+                                mode = state.themeMode,
+                                color = pal.textPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column {
+                                Text(
+                                    "Appearance",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = pal.textPrimary,
+                                )
+                                Text(
+                                    "Tap to cycle Auto, Dark, or Light.",
+                                    fontSize = 11.sp,
+                                    color = pal.textMuted,
+                                )
+                            }
+                        }
+                        Surface(
+                            color = pal.accentSoft,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                state.themeMode.label(),
+                                color = pal.cyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
 
                 Surface(
                     color = pal.subtle,

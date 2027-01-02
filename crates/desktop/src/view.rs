@@ -21,8 +21,8 @@ use gpui::prelude::*;
 use gpui::{
     div, img, linear_color_stop, linear_gradient, px, relative, rgb, svg, uniform_list,
     AnimationExt as _, ClipboardEntry, ClipboardItem, Context, Div, ExternalPaths, FocusHandle,
-    FontWeight, Image, ImageFormat, KeyDownEvent, SpringAnimation, Subscription, Window,
-    WindowControlArea,
+    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, SpringAnimation, Subscription,
+    Window, WindowControlArea,
 };
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -3869,7 +3869,7 @@ impl AeroApp {
         )
     }
 
-    fn web_drop_modal(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn web_drop_modal(&mut self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let info = self.state.web_drop.clone();
         let url_text = info
             .as_ref()
@@ -3889,14 +3889,21 @@ impl AeroApp {
         let allow_upload = self.web_drop_allow_upload;
 
         div()
+            .id("web-drop-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.web_drop_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(380.))
                     .rounded_2xl()
                     .border_1()
@@ -4147,7 +4154,7 @@ impl AeroApp {
             )
     }
 
-    fn qr_popover(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn qr_popover(&mut self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let addr_text = self
             .state
             .qr
@@ -4157,14 +4164,21 @@ impl AeroApp {
         let uri_to_copy = self.state.qr.as_ref().map(|q| q.uri.clone());
 
         div()
+            .id("qr-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.qr_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(340.))
                     .rounded_2xl()
                     .border_1()
@@ -4336,7 +4350,7 @@ impl AeroApp {
             )
     }
 
-    fn rename_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn rename_modal(&self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let draft_len = self.rename_draft.chars().count();
         let draft_display = if self.rename_draft.is_empty() {
             "Type a device name…".to_string()
@@ -4345,14 +4359,21 @@ impl AeroApp {
         };
         let default_name = self.default_device_name.clone();
         div()
+            .id("rename-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.rename_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(380.))
                     .rounded_2xl()
                     .border_1()
@@ -4471,7 +4492,7 @@ impl AeroApp {
             )
     }
 
-    fn manual_ip_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn manual_ip_modal(&self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let draft_display = if self.manual_ip_draft.is_empty() {
             "100.64.0.5 or 192.168.1.42:47820".to_string()
         } else {
@@ -4479,14 +4500,22 @@ impl AeroApp {
         };
         let peer_name = self.manual_ip_target_name.clone();
         div()
+            .id("manual-ip-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.manual_ip_target_id = None;
+                this.manual_ip_error = None;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(400.))
                     .rounded_2xl()
                     .border_1()
@@ -4590,7 +4619,7 @@ impl AeroApp {
             )
     }
 
-    fn settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let toggle_row = |id: &'static str, title: &'static str, subtitle: &'static str, on: bool| {
             div()
                 .id(id)
@@ -4654,6 +4683,8 @@ impl AeroApp {
         };
 
         div()
+            .id("settings-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .px_4()
@@ -4662,9 +4693,15 @@ impl AeroApp {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(500.))
+                    .h(px(580.))
                     .max_h_full()
                     .overflow_hidden()
                     .rounded_2xl()
@@ -4704,10 +4741,13 @@ impl AeroApp {
                             .min_h_0()
                             .overflow_y_scroll()
                             .pr_1()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
                             .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
                                 toggle_row(
                                     "set-close-tray",
                                     "Close button hides to system tray",
@@ -5127,6 +5167,7 @@ impl AeroApp {
                                         cx.notify();
                                     })),
                             ),
+                            ),
                     )
                     .child(
                         div()
@@ -5163,7 +5204,7 @@ impl AeroApp {
             )
     }
 
-    fn legal_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn legal_modal(&self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let tab = self.legal_tab;
         let active_lines: &'static Vec<String> = if tab == 0 {
             static NOTICE_GPL_LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -5203,6 +5244,8 @@ impl AeroApp {
         .w_full();
 
         div()
+            .id("legal-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .px_4()
@@ -5211,8 +5254,13 @@ impl AeroApp {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.legal_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(640.))
                     .h(px(520.))
                     .max_h_full()
@@ -5368,7 +5416,7 @@ impl AeroApp {
             )
     }
 
-    fn update_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn update_modal(&self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let active_transfer = self.has_active_transfer();
         let auto_on = self.prefs.auto_check_updates;
         let busy_updating = matches!(
@@ -5704,14 +5752,26 @@ impl AeroApp {
         );
 
         div()
+            .id("update-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if !matches!(
+                    this.update_state,
+                    UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+                ) {
+                    this.update_modal_open = false;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(440.))
                     .rounded_2xl()
                     .border_1()
@@ -5725,7 +5785,7 @@ impl AeroApp {
             )
     }
 
-    fn text_send_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn text_send_modal(&self, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let draft_len = self.text_draft.len();
         let draft_display = if self.text_draft.is_empty() {
             "Type or paste text or a link…".to_string()
@@ -5819,14 +5879,21 @@ impl AeroApp {
         }
 
         div()
+            .id("text-send-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.text_send_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .occlude()
                     .w(px(440.))
                     .rounded_2xl()
                     .border_1()
@@ -5926,10 +5993,12 @@ impl AeroApp {
             )
     }
 
-    fn text_offer_modal(&self, offer: TextOfferInfo, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn text_offer_modal(&self, offer: TextOfferInfo, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let now = Instant::now();
         let rem_secs = offer.remaining_secs(now);
         div()
+            .id("text-offer-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
@@ -5938,6 +6007,7 @@ impl AeroApp {
             .justify_center()
             .child(
                 div()
+                    .occlude()
                     .w(px(420.))
                     .rounded_2xl()
                     .border_1()
@@ -6071,7 +6141,7 @@ impl AeroApp {
             )
     }
 
-    fn offer_modal(&self, offer: OfferInfo, pal: Palette, cx: &mut Context<Self>) -> Div {
+    fn offer_modal(&self, offer: OfferInfo, pal: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let now = Instant::now();
         let rem_secs = offer.remaining_secs(now);
         let rem_frac = offer.remaining_fraction(now);
@@ -6130,6 +6200,8 @@ impl AeroApp {
         }
 
         div()
+            .id("offer-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(pal.scrim)
@@ -6138,6 +6210,7 @@ impl AeroApp {
             .justify_center()
             .child(
                 div()
+                    .occlude()
                     .w(px(440.))
                     .rounded_2xl()
                     .border_1()

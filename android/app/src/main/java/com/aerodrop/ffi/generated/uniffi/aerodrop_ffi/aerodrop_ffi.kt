@@ -837,7 +837,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_shutdown(
     ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_start_web_drop(
+    ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_stop_web_drop(
+    ): Int
     external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_trusted(
+    ): Int
+    external fun uniffi_aerodrop_ffi_checksum_method_ffiservice_web_drop_info(
     ): Int
     external fun uniffi_aerodrop_ffi_checksum_constructor_ffiservice_start(
     ): Int
@@ -930,7 +936,13 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_shutdown(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_start_web_drop(`ptr`: Long,`items`: RustBuffer.ByValue,`allowUpload`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_stop_web_drop(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_aerodrop_ffi_fn_method_ffiservice_trusted(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_aerodrop_ffi_fn_method_ffiservice_web_drop_info(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_aerodrop_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1123,7 +1135,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_shutdown() and 0xFFFF) != 20384) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_start_web_drop() and 0xFFFF) != 16731) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_stop_web_drop() and 0xFFFF) != 23380) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_trusted() and 0xFFFF) != 59016) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_aerodrop_ffi_checksum_method_ffiservice_web_drop_info() and 0xFFFF) != 56100) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_aerodrop_ffi_checksum_constructor_ffiservice_start() and 0xFFFF) != 14278) {
@@ -1490,6 +1511,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
         val byteBuf = toUtf8(value)
         buf.putInt(byteBuf.limit())
         buf.put(byteBuf)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
     }
 }
 
@@ -2336,7 +2376,13 @@ public interface FfiServiceInterface {
     
     fun `shutdown`()
     
+    fun `startWebDrop`(`items`: List<FfiSendItem>, `allowUpload`: kotlin.Boolean): FfiWebDropInfo
+    
+    fun `stopWebDrop`()
+    
     fun `trusted`(): List<FfiTrustedInfo>
+    
+    fun `webDropInfo`(): FfiWebDropInfo?
     
     companion object
 }
@@ -2734,11 +2780,54 @@ open class FfiService: Disposable, AutoCloseable, FfiServiceInterface
     
 
     
+    @Throws(FfiException::class)override fun `startWebDrop`(`items`: List<FfiSendItem>, `allowUpload`: kotlin.Boolean): FfiWebDropInfo {
+            return FfiConverterTypeFfiWebDropInfo.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_start_web_drop(
+        it,
+        
+        FfiConverterSequenceTypeFfiSendItem.lower(`items`),
+        FfiConverterBoolean.lower(`allowUpload`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `stopWebDrop`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_stop_web_drop(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `trusted`(): List<FfiTrustedInfo> {
             return FfiConverterSequenceTypeFfiTrustedInfo.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_trusted(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `webDropInfo`(): FfiWebDropInfo? {
+            return FfiConverterOptionalTypeFfiWebDropInfo.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_aerodrop_ffi_fn_method_ffiservice_web_drop_info(
         it,
         _status)
 }
@@ -3167,6 +3256,74 @@ public object FfiConverterTypeFfiTrustedInfo: FfiConverterRustBuffer<FfiTrustedI
 
 
 
+data class FfiWebDropInfo (
+    var `url`: kotlin.String
+    , 
+    var `addr`: kotlin.String
+    , 
+    var `filesCount`: kotlin.UInt
+    , 
+    var `totalBytes`: kotlin.ULong
+    , 
+    var `allowUpload`: kotlin.Boolean
+    , 
+    var `expiresAtSecs`: kotlin.ULong
+    , 
+    var `qrWidth`: kotlin.UInt
+    , 
+    var `qrModules`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWebDropInfo: FfiConverterRustBuffer<FfiWebDropInfo> {
+    override fun read(buf: ByteBuffer): FfiWebDropInfo {
+        return FfiWebDropInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiWebDropInfo) = (
+            FfiConverterString.allocationSize(value.`url`) +
+            FfiConverterString.allocationSize(value.`addr`) +
+            FfiConverterUInt.allocationSize(value.`filesCount`) +
+            FfiConverterULong.allocationSize(value.`totalBytes`) +
+            FfiConverterBoolean.allocationSize(value.`allowUpload`) +
+            FfiConverterULong.allocationSize(value.`expiresAtSecs`) +
+            FfiConverterUInt.allocationSize(value.`qrWidth`) +
+            FfiConverterByteArray.allocationSize(value.`qrModules`)
+    )
+
+    override fun write(value: FfiWebDropInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`url`, buf)
+            FfiConverterString.write(value.`addr`, buf)
+            FfiConverterUInt.write(value.`filesCount`, buf)
+            FfiConverterULong.write(value.`totalBytes`, buf)
+            FfiConverterBoolean.write(value.`allowUpload`, buf)
+            FfiConverterULong.write(value.`expiresAtSecs`, buf)
+            FfiConverterUInt.write(value.`qrWidth`, buf)
+            FfiConverterByteArray.write(value.`qrModules`, buf)
+    }
+}
+
+
+
 
 enum class FfiDirection {
     
@@ -3395,6 +3552,36 @@ sealed class FfiEvent {
         companion object
     }
     
+    data class WebDropStarted(
+        val `info`: uniffi.aerodrop_ffi.FfiWebDropInfo) : FfiEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class WebDropStopped(
+        val `reason`: kotlin.String) : FfiEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class WebDropActivity(
+        val `direction`: uniffi.aerodrop_ffi.FfiDirection, 
+        val `name`: kotlin.String, 
+        val `bytes`: kotlin.ULong, 
+        val `peerIp`: kotlin.String) : FfiEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
     data class Error(
         val `message`: kotlin.String) : FfiEvent()
         
@@ -3482,7 +3669,19 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
             12 -> FfiEvent.Paired(
                 FfiConverterTypeFfiTrustedInfo.read(buf),
                 )
-            13 -> FfiEvent.Error(
+            13 -> FfiEvent.WebDropStarted(
+                FfiConverterTypeFfiWebDropInfo.read(buf),
+                )
+            14 -> FfiEvent.WebDropStopped(
+                FfiConverterString.read(buf),
+                )
+            15 -> FfiEvent.WebDropActivity(
+                FfiConverterTypeFfiDirection.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                )
+            16 -> FfiEvent.Error(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -3601,6 +3800,30 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 + FfiConverterTypeFfiTrustedInfo.allocationSize(value.`device`)
             )
         }
+        is FfiEvent.WebDropStarted -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeFfiWebDropInfo.allocationSize(value.`info`)
+            )
+        }
+        is FfiEvent.WebDropStopped -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+        }
+        is FfiEvent.WebDropActivity -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeFfiDirection.allocationSize(value.`direction`)
+                + FfiConverterString.allocationSize(value.`name`)
+                + FfiConverterULong.allocationSize(value.`bytes`)
+                + FfiConverterString.allocationSize(value.`peerIp`)
+            )
+        }
         is FfiEvent.Error -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
@@ -3699,8 +3922,26 @@ public object FfiConverterTypeFfiEvent : FfiConverterRustBuffer<FfiEvent>{
                 FfiConverterTypeFfiTrustedInfo.write(value.`device`, buf)
                 Unit
             }
-            is FfiEvent.Error -> {
+            is FfiEvent.WebDropStarted -> {
                 buf.putInt(13)
+                FfiConverterTypeFfiWebDropInfo.write(value.`info`, buf)
+                Unit
+            }
+            is FfiEvent.WebDropStopped -> {
+                buf.putInt(14)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is FfiEvent.WebDropActivity -> {
+                buf.putInt(15)
+                FfiConverterTypeFfiDirection.write(value.`direction`, buf)
+                FfiConverterString.write(value.`name`, buf)
+                FfiConverterULong.write(value.`bytes`, buf)
+                FfiConverterString.write(value.`peerIp`, buf)
+                Unit
+            }
+            is FfiEvent.Error -> {
+                buf.putInt(16)
                 FfiConverterString.write(value.`message`, buf)
                 Unit
             }
@@ -3770,6 +4011,38 @@ public object FfiConverterOptionalTypeFfiReceiveTarget: FfiConverterRustBuffer<F
         } else {
             buf.put(1)
             FfiConverterTypeFfiReceiveTarget.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiWebDropInfo: FfiConverterRustBuffer<FfiWebDropInfo?> {
+    override fun read(buf: ByteBuffer): FfiWebDropInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiWebDropInfo.read(buf)
+    }
+
+    override fun allocationSize(value: FfiWebDropInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiWebDropInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiWebDropInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiWebDropInfo.write(value, buf)
         }
     }
 }

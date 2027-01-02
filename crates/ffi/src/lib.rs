@@ -9,6 +9,7 @@ use aerodrop_core::service::{
     PeerInfo, Service, ServiceConfig, ServiceHandle, TrustedInfo,
 };
 use aerodrop_core::target::ReceiveTarget;
+use aerodrop_core::webdrop::WebDropInfo;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -119,6 +120,51 @@ impl From<NetInterfaceInfo> for FfiNetInterface {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWebDropInfo {
+    pub url: String,
+    pub addr: String,
+    pub files_count: u32,
+    pub total_bytes: u64,
+    pub allow_upload: bool,
+    pub expires_at_secs: u64,
+    pub qr_width: u32,
+    pub qr_modules: Vec<u8>,
+}
+
+fn build_qr_matrix(url: &str) -> (u32, Vec<u8>) {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
+    else {
+        return (0, Vec::new());
+    };
+    let width = code.width() as u32;
+    let modules = code
+        .into_colors()
+        .into_iter()
+        .map(|c| match c {
+            qrcode::Color::Dark => 1u8,
+            qrcode::Color::Light => 0u8,
+        })
+        .collect();
+    (width, modules)
+}
+
+impl From<WebDropInfo> for FfiWebDropInfo {
+    fn from(w: WebDropInfo) -> Self {
+        let (qr_width, qr_modules) = build_qr_matrix(&w.url);
+        Self {
+            url: w.url,
+            addr: w.addr.to_string(),
+            files_count: w.files_count as u32,
+            total_bytes: w.total_bytes,
+            allow_upload: w.allow_upload,
+            expires_at_secs: w.expires_at_secs,
+            qr_width,
+            qr_modules,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPeerInfo {
     pub device_id: String,
     pub name: String,
@@ -222,6 +268,18 @@ pub enum FfiEvent {
     },
     Paired {
         device: FfiTrustedInfo,
+    },
+    WebDropStarted {
+        info: FfiWebDropInfo,
+    },
+    WebDropStopped {
+        reason: String,
+    },
+    WebDropActivity {
+        direction: FfiDirection,
+        name: String,
+        bytes: u64,
+        peer_ip: String,
     },
     Error {
         message: String,
@@ -340,6 +398,24 @@ fn map_event(ev: Event) -> FfiEvent {
         },
         Event::Paired(info) => FfiEvent::Paired {
             device: FfiTrustedInfo::from(info),
+        },
+        Event::WebDropStarted(info) => FfiEvent::WebDropStarted {
+            info: FfiWebDropInfo::from(info),
+        },
+        Event::WebDropStopped { reason } => FfiEvent::WebDropStopped { reason },
+        Event::WebDropActivity {
+            direction,
+            name,
+            bytes,
+            peer_ip,
+        } => FfiEvent::WebDropActivity {
+            direction: match direction {
+                Direction::Incoming => FfiDirection::Incoming,
+                Direction::Outgoing => FfiDirection::Outgoing,
+            },
+            name,
+            bytes,
+            peer_ip,
         },
         Event::Error(message) => FfiEvent::Error { message },
     }
@@ -726,6 +802,96 @@ impl FfiService {
             .collect())
     }
 
+    pub fn start_web_drop(
+        &self,
+        items: Vec<FfiSendItem>,
+        allow_upload: bool,
+    ) -> Result<FfiWebDropInfo, FfiError> {
+        if items.is_empty() {
+            let info = self
+                .handle()?
+                .start_web_drop_files(Vec::new(), allow_upload)
+                .map_err(|e| FfiError::from(format!("{e:#}")))?;
+            return Ok(FfiWebDropInfo::from(info));
+        }
+        #[cfg(unix)]
+        {
+            fn close_unique_fds(items: &[FfiSendItem]) {
+                let mut closed = std::collections::HashSet::new();
+                for it in items {
+                    if it.fd >= 0 && closed.insert(it.fd) {
+                        // SAFETY: caller transferred ownership of each fd to us;
+                        // deduplicated close prevents double-close.
+                        unsafe {
+                            libc::close(it.fd);
+                        }
+                    }
+                }
+            }
+            let mut seen_fds = std::collections::HashSet::with_capacity(items.len());
+            for item in &items {
+                let single_name = !item.name.is_empty()
+                    && !item.name.contains('/')
+                    && !item.name.contains('\\')
+                    && aerodrop_core::paths::sanitize_rel_path(&item.name).is_ok();
+                if !single_name {
+                    close_unique_fds(&items);
+                    return Err(FfiError::from(format!(
+                        "invalid file name: {:?}",
+                        item.name
+                    )));
+                }
+                if item.fd < 0 {
+                    close_unique_fds(&items);
+                    return Err(FfiError::from(format!("invalid fd {}", item.fd)));
+                }
+                if !seen_fds.insert(item.fd) {
+                    close_unique_fds(&items);
+                    return Err(FfiError::from(format!("duplicate fd {}", item.fd)));
+                }
+            }
+            let mut web_files = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                // SAFETY: fcntl(F_GETFD) validates the fd is open before wrapping.
+                let valid = unsafe { libc::fcntl(item.fd, libc::F_GETFD) } != -1;
+                if !valid {
+                    close_unique_fds(&items[i..]);
+                    return Err(FfiError::from(format!("invalid fd {}", item.fd)));
+                }
+                // SAFETY: fd validated open and unique above; ownership transferred to us.
+                let source: Arc<dyn BlockSource> =
+                    Arc::new(unsafe { FdSource::from_raw_fd(item.fd, item.size) });
+                web_files.push(aerodrop_core::webdrop::WebDropFile {
+                    id: i,
+                    name: item.name.clone(),
+                    size: item.size,
+                    source: aerodrop_core::webdrop::WebDropSource::Stream(source),
+                });
+            }
+            let info = self
+                .handle()?
+                .start_web_drop_files(web_files, allow_upload)
+                .map_err(|e| FfiError::from(format!("{e:#}")))?;
+            Ok(FfiWebDropInfo::from(info))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = items;
+            Err(FfiError::from(
+                "non-empty start_web_drop requires unix file descriptors",
+            ))
+        }
+    }
+
+    pub fn stop_web_drop(&self) -> Result<(), FfiError> {
+        self.handle()?.stop_web_drop();
+        Ok(())
+    }
+
+    pub fn web_drop_info(&self) -> Result<Option<FfiWebDropInfo>, FfiError> {
+        Ok(self.handle()?.web_drop_info().map(FfiWebDropInfo::from))
+    }
+
     pub fn shutdown(&self) {
         let mut inner = match self.inner.lock() {
             Ok(g) => g,
@@ -1105,5 +1271,33 @@ mod tests {
 
         a.shutdown();
         b.shutdown();
+    }
+
+    #[test]
+    fn web_drop_start_and_stop_via_ffi() {
+        let la = Arc::new(Collecting::default());
+        let ta = tempfile::tempdir().unwrap();
+        let a = FfiService::start(config("Alice", ta.path()), la.clone(), None).unwrap();
+
+        assert!(a.web_drop_info().unwrap().is_none());
+        let info = a.start_web_drop(vec![], true).unwrap();
+        assert!(info.url.starts_with("http://"));
+        assert!(info.qr_width > 0);
+        assert_eq!(
+            info.qr_modules.len(),
+            (info.qr_width * info.qr_width) as usize
+        );
+        wait_for(&la.events, "WebDropStarted", |e| {
+            matches!(e, FfiEvent::WebDropStarted { .. })
+        });
+        assert!(a.web_drop_info().unwrap().is_some());
+
+        a.stop_web_drop().unwrap();
+        wait_for(&la.events, "WebDropStopped", |e| {
+            matches!(e, FfiEvent::WebDropStopped { .. })
+        });
+        assert!(a.web_drop_info().unwrap().is_none());
+
+        a.shutdown();
     }
 }

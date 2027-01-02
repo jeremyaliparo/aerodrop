@@ -150,6 +150,16 @@ pub enum Event {
         message: String,
     },
     Paired(TrustedInfo),
+    WebDropStarted(crate::webdrop::WebDropInfo),
+    WebDropStopped {
+        reason: String,
+    },
+    WebDropActivity {
+        direction: Direction,
+        name: String,
+        bytes: u64,
+        peer_ip: String,
+    },
     Error(String),
 }
 
@@ -497,6 +507,8 @@ struct Shared {
     abort_handles: Mutex<Vec<AbortHandle>>,
     mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
     mdns_browse_handle: Mutex<Option<AbortHandle>>,
+    rt: tokio::runtime::Handle,
+    web_drop: Mutex<Option<crate::webdrop::WebDropServer>>,
 }
 
 fn is_virtual_iface(name: &str) -> bool {
@@ -878,6 +890,104 @@ impl ServiceHandle {
     pub fn list_network_interfaces(&self) -> Vec<NetInterfaceInfo> {
         list_network_interfaces()
     }
+    pub fn start_web_drop(
+        &self,
+        paths: Vec<PathBuf>,
+        allow_upload: bool,
+    ) -> Result<crate::webdrop::WebDropInfo> {
+        let files = crate::webdrop::collect_web_drop_files(&paths);
+        self.start_web_drop_files(files, allow_upload)
+    }
+    pub fn start_web_drop_files(
+        &self,
+        files: Vec<crate::webdrop::WebDropFile>,
+        allow_upload: bool,
+    ) -> Result<crate::webdrop::WebDropInfo> {
+        self.stop_web_drop();
+        let cfg = crate::webdrop::WebDropConfig {
+            bind: self.shared.config.bind,
+            advertise_ip: self.shared.advertise_ip(),
+            port: 0,
+            device_name: self.shared.current_name(),
+            files,
+            allow_upload,
+            downloads_dir: self.shared.resolve_receive_root("Web Guest"),
+            receive_target: self.shared.config.receive_target.clone(),
+            idle_timeout: crate::webdrop::DEFAULT_IDLE_TIMEOUT,
+        };
+        let sh = self.shared.clone();
+        let token_slot = Arc::new(Mutex::new(String::new()));
+        let token_cb = token_slot.clone();
+        let srv = crate::webdrop::WebDropServer::start_on(
+            &self.shared.rt,
+            cfg,
+            Arc::new(move |ev| match ev {
+                crate::webdrop::WebDropEvent::Downloaded {
+                    file_name,
+                    bytes,
+                    peer_ip,
+                } => sh.emit(Event::WebDropActivity {
+                    direction: Direction::Outgoing,
+                    name: file_name,
+                    bytes,
+                    peer_ip,
+                }),
+                crate::webdrop::WebDropEvent::Uploaded {
+                    file_name,
+                    bytes,
+                    peer_ip,
+                } => sh.emit(Event::WebDropActivity {
+                    direction: Direction::Incoming,
+                    name: file_name,
+                    bytes,
+                    peer_ip,
+                }),
+                crate::webdrop::WebDropEvent::TextUploaded { text, peer_ip } => {
+                    let transfer_id = sh.next_transfer.fetch_add(1, Ordering::SeqCst);
+                    sh.emit(Event::TextReceived {
+                        transfer_id,
+                        from_device_id: "web-guest".into(),
+                        from_name: format!("Web Guest ({peer_ip})"),
+                        text,
+                    });
+                }
+                crate::webdrop::WebDropEvent::Expired => {
+                    let my_tok = token_cb.lock().unwrap().clone();
+                    let mut slot = sh.web_drop.lock().unwrap();
+                    if slot.as_ref().is_some_and(|s| s.info().token == my_tok) {
+                        slot.take();
+                    }
+                    drop(slot);
+                    sh.emit(Event::WebDropStopped {
+                        reason: "expired".into(),
+                    });
+                }
+                crate::webdrop::WebDropEvent::Stopped => {
+                    sh.emit(Event::WebDropStopped {
+                        reason: "stopped".into(),
+                    });
+                }
+            }),
+        )?;
+        let info = srv.info();
+        *token_slot.lock().unwrap() = info.token.clone();
+        *self.shared.web_drop.lock().unwrap() = Some(srv);
+        self.shared.emit(Event::WebDropStarted(info.clone()));
+        Ok(info)
+    }
+    pub fn stop_web_drop(&self) {
+        if let Some(srv) = self.shared.web_drop.lock().unwrap().take() {
+            srv.stop();
+        }
+    }
+    pub fn web_drop_info(&self) -> Option<crate::webdrop::WebDropInfo> {
+        self.shared
+            .web_drop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.info())
+    }
     pub fn remove_trusted(&self, device_id: &str) {
         match self.shared.store.remove(device_id) {
             Ok(_) => self.shared.emit_trusted(),
@@ -918,6 +1028,9 @@ impl ServiceHandle {
         }
         if let Some(h) = self.shared.mdns_browse_handle.lock().unwrap().take() {
             h.abort();
+        }
+        if let Some(srv) = self.shared.web_drop.lock().unwrap().take() {
+            srv.stop();
         }
         // Stop the mDNS daemon thread so it doesn't outlive the service.
         if let Some(daemon) = self.shared.mdns.lock().unwrap().take() {
@@ -1013,6 +1126,8 @@ impl Service {
             abort_handles: Mutex::new(Vec::new()),
             mdns: Mutex::new(None),
             mdns_browse_handle: Mutex::new(None),
+            rt: tokio::runtime::Handle::current(),
+            web_drop: Mutex::new(None),
         });
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
         let handle = ServiceHandle {
@@ -1496,6 +1611,7 @@ async fn session<S>(
             control: Some(ctrl),
             resume_key: Some(resume_key),
             resume_min_bytes: shared.config.resume_min_bytes,
+            file_id_base: transfer_id.saturating_sub(1) << 32,
         },
     )
     .await;
@@ -4702,5 +4818,86 @@ mod tests {
 
         a.handle.shutdown();
         b.handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn service_web_drop_start_download_upload_and_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut a = start_node("Alice", false).await;
+        let src_dir = tempfile::tempdir().unwrap();
+        let shared = src_dir.path().join("notes.txt");
+        std::fs::write(&shared, b"guest-download-data").unwrap();
+
+        let info = a.handle.start_web_drop(vec![shared], true).unwrap();
+        assert_eq!(info.files_count, 1);
+        assert!(a.handle.web_drop_info().is_some());
+        loop {
+            if matches!(a.rx.recv().await, Some(Event::WebDropStarted(_))) {
+                break;
+            }
+        }
+
+        // Download file 0 over loopback.
+        let mut s = tokio::net::TcpStream::connect(info.addr).await.unwrap();
+        let req = format!("GET /s/{}/file/0 HTTP/1.1\r\nHost: x\r\n\r\n", info.token);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut dl = Vec::new();
+        s.read_to_end(&mut dl).await.unwrap();
+        assert!(String::from_utf8_lossy(&dl).ends_with("guest-download-data"));
+        loop {
+            if matches!(
+                a.rx.recv().await,
+                Some(Event::WebDropActivity {
+                    direction: Direction::Outgoing,
+                    bytes: 19,
+                    ..
+                })
+            ) {
+                break;
+            }
+        }
+
+        // Upload a file back.
+        let mut u = tokio::net::TcpStream::connect(info.addr).await.unwrap();
+        let body = b"from-browser";
+        let ureq = format!(
+            "POST /s/{}/upload HTTP/1.1\r\nHost: x\r\nX-File-Name: browser.txt\r\nContent-Length: {}\r\n\r\n",
+            info.token,
+            body.len()
+        );
+        u.write_all(ureq.as_bytes()).await.unwrap();
+        u.write_all(body).await.unwrap();
+        u.flush().await.unwrap();
+        let mut uresp = Vec::new();
+        u.read_to_end(&mut uresp).await.unwrap();
+        assert!(String::from_utf8_lossy(&uresp).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            std::fs::read(a.downloads().join("browser.txt")).unwrap(),
+            b"from-browser"
+        );
+        loop {
+            if matches!(
+                a.rx.recv().await,
+                Some(Event::WebDropActivity {
+                    direction: Direction::Incoming,
+                    bytes: 12,
+                    ..
+                })
+            ) {
+                break;
+            }
+        }
+
+        a.handle.stop_web_drop();
+        assert!(a.handle.web_drop_info().is_none());
+        loop {
+            if matches!(
+                a.rx.recv().await,
+                Some(Event::WebDropStopped { ref reason }) if reason == "stopped"
+            ) {
+                break;
+            }
+        }
+        a.handle.shutdown();
     }
 }

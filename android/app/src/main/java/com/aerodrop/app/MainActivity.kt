@@ -76,6 +76,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -164,6 +166,8 @@ fun MainScreen(controller: AerodropController) {
 
     var pendingDevice by rememberSaveable { mutableStateOf<String?>(null) }
     var showPairSheet by remember { mutableStateOf(false) }
+    var showWebDropSheet by remember { mutableStateOf(false) }
+    var webDropAllowUpload by remember { mutableStateOf(true) }
     var manualUri by remember { mutableStateOf("") }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf("") }
@@ -210,6 +214,14 @@ fun MainScreen(controller: AerodropController) {
             controller.sendUrisAsync(target, uris)
         }
         pendingDevice = null
+    }
+
+    val pickWebDropFiles = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            controller.startWebDropAsync(uris, webDropAllowUpload)
+        }
     }
 
     val notifPermission = rememberLauncherForActivityResult(
@@ -374,6 +386,24 @@ fun MainScreen(controller: AerodropController) {
                         color = pal.textPrimary,
                         modifier = Modifier.size(18.dp),
                     )
+                }
+
+                // Guest Web Drop Button
+                OutlinedButton(
+                    onClick = { showWebDropSheet = true },
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.webDrop != null) pal.accent else pal.borderSubtle,
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (state.webDrop != null) pal.accentSoft else pal.surface,
+                        contentColor = if (state.webDrop != null) pal.cyan else pal.textPrimary,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    Text("Web", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
 
                 // Pair Pill CTA
@@ -904,6 +934,187 @@ fun MainScreen(controller: AerodropController) {
             }
 
             Spacer(Modifier.height(12.dp))
+        }
+    }
+
+    // Guest Web Drop Bottom Sheet
+    if (showWebDropSheet) {
+        val wd = state.webDrop
+        ModalBottomSheet(
+            onDismissRequest = { showWebDropSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = pal.elevated,
+            contentColor = pal.textPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Guest Web Drop",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = pal.textPrimary,
+                )
+                if (wd == null) {
+                    Text(
+                        "Share files or receive uploads from any browser on your Wi-Fi without installing aerodrop.",
+                        fontSize = 13.sp,
+                        color = pal.textSecondary,
+                    )
+                    Surface(
+                        color = pal.subtle,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "Allow guest uploads & text",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = pal.textPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = webDropAllowUpload,
+                                onCheckedChange = { webDropAllowUpload = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = pal.accent,
+                                    uncheckedTrackColor = pal.track,
+                                ),
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { pickWebDropFiles.launch(arrayOf("*/*")) },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Pick files & start")
+                    }
+                    OutlinedButton(
+                        onClick = { controller.startWebDropAsync(emptyList(), webDropAllowUpload) },
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Receive-only (start now)", color = pal.textPrimary)
+                    }
+                } else {
+                    val qrW = wd.qrWidth.toInt()
+                    val mods = wd.qrModules
+                    if (qrW > 0 && mods.size >= qrW * qrW) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                color = Color.White,
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                Canvas(
+                                    modifier = Modifier
+                                        .padding(14.dp)
+                                        .size(188.dp),
+                                ) {
+                                    val cellW = size.width / qrW.toFloat()
+                                    val cellH = size.height / qrW.toFloat()
+                                    for (y in 0 until qrW) {
+                                        for (x in 0 until qrW) {
+                                            if (mods[y * qrW + x].toInt() != 0) {
+                                                drawRect(
+                                                    color = Color.Black,
+                                                    topLeft = Offset(x * cellW, y * cellH),
+                                                    size = Size(cellW + 0.5f, cellH + 0.5f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Surface(
+                        color = pal.subtle,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, pal.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                wd.url,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = pal.textPrimary,
+                            )
+                            Text(
+                                if (wd.filesCount > 0u) {
+                                    "${wd.filesCount} file(s) · ${fmtBytes(wd.totalBytes)} · 15 min idle timeout"
+                                } else {
+                                    "Receive-only · 15 min idle timeout"
+                                },
+                                fontSize = 11.sp,
+                                color = pal.textMuted,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("Guest Web Drop", wd.url))
+                                context.toast("Copied link")
+                            },
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, pal.borderSubtle),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Copy link", color = pal.textPrimary, fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, wd.url)
+                                }
+                                context.startActivity(Intent.createChooser(share, "Share Guest Web Drop link"))
+                            },
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, pal.borderSubtle),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Share link", color = pal.textPrimary, fontSize = 12.sp)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            controller.stopWebDrop()
+                            showWebDropSheet = false
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.danger, contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Stop sharing")
+                    }
+                }
+            }
         }
     }
 

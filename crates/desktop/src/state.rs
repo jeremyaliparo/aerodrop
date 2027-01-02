@@ -1,6 +1,7 @@
 use crate::history::{self, HistoryDirection, HistoryKind, PersistedHistoryEntry, MAX_HISTORY_ENTRIES};
 use aerodrop_core::protocol::Entry;
 use aerodrop_core::service::{Direction, Event, PairingQrInfo, PeerInfo, TrustedInfo};
+use aerodrop_core::WebDropInfo;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -197,6 +198,7 @@ pub struct AppState {
     pub trusted: Vec<TrustedInfo>,
     pub peers: Vec<PeerInfo>,
     pub qr: Option<PairingQrInfo>,
+    pub web_drop: Option<WebDropInfo>,
     pub offer: Option<OfferInfo>,
     pub pending_offers: VecDeque<OfferInfo>,
     pub text_offer: Option<TextOfferInfo>,
@@ -678,6 +680,50 @@ impl AppState {
                     );
                 }
             }
+            Event::WebDropStarted(info) => {
+                self.web_drop = Some(info);
+            }
+            Event::WebDropStopped { reason } => {
+                self.web_drop = None;
+                if reason == "expired" {
+                    self.toast_with_kind(
+                        "Guest Web Drop expired after idle timeout".to_string(),
+                        ToastKind::Info,
+                        now,
+                    );
+                }
+            }
+            Event::WebDropActivity {
+                direction,
+                name,
+                bytes,
+                peer_ip,
+            } => {
+                let peer = format!("Web Guest ({peer_ip})");
+                self.push_history(PersistedHistoryEntry {
+                    direction: HistoryDirection::from(direction),
+                    kind: HistoryKind::Files,
+                    target: peer.clone(),
+                    target_device_id: None,
+                    files: vec![name.clone()],
+                    source_paths: Vec::new(),
+                    bytes,
+                    text: None,
+                    avg_mbps: None,
+                    ok: true,
+                    message: String::new(),
+                    timestamp_secs: history::now_unix_secs(),
+                });
+                let verb = match direction {
+                    Direction::Incoming => "received from",
+                    Direction::Outgoing => "downloaded by",
+                };
+                self.toast_with_kind(
+                    format!("{name} {verb} {peer}"),
+                    ToastKind::Success,
+                    now,
+                );
+            }
             Event::Error(msg) => self.toast_with_kind(msg, ToastKind::Error, now),
         }
     }
@@ -1070,5 +1116,45 @@ mod tests {
             "Devices refreshed · 0 of 1 online"
         );
         assert_eq!(s.toast_kind, Some(ToastKind::Info));
+    }
+
+    #[test]
+    fn web_drop_events_update_state_and_history() {
+        let mut s = AppState::new();
+        let t0 = Instant::now();
+        let info = WebDropInfo {
+            url: "http://127.0.0.1:12345/s/abcd/".into(),
+            addr: "127.0.0.1:12345".parse().unwrap(),
+            token: "abcd".into(),
+            files_count: 1,
+            total_bytes: 128,
+            allow_upload: true,
+            expires_at_secs: 9999,
+        };
+        s.apply_event(Event::WebDropStarted(info), t0);
+        assert!(s.web_drop.is_some());
+
+        s.apply_event(
+            Event::WebDropActivity {
+                direction: Direction::Incoming,
+                name: "guest.png".into(),
+                bytes: 512,
+                peer_ip: "192.168.1.99".into(),
+            },
+            t0,
+        );
+        assert_eq!(s.history.len(), 1);
+        assert!(s.history_dirty);
+        assert_eq!(s.history[0].target, "Web Guest (192.168.1.99)");
+        assert_eq!(s.history[0].files, vec!["guest.png"]);
+
+        s.apply_event(
+            Event::WebDropStopped {
+                reason: "expired".into(),
+            },
+            t0,
+        );
+        assert!(s.web_drop.is_none());
+        assert!(s.toast.as_ref().unwrap().0.contains("expired"));
     }
 }

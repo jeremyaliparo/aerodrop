@@ -119,6 +119,10 @@ pub struct AeroApp {
     window_hidden: bool,
     force_quit: Arc<AtomicBool>,
     qr_open: bool,
+    web_drop_open: bool,
+    web_drop_qr_image: Option<Arc<Image>>,
+    web_drop_url_cached: String,
+    web_drop_allow_upload: bool,
     rename_open: bool,
     rename_draft: String,
     rename_error: Option<String>,
@@ -311,6 +315,18 @@ impl AeroApp {
                                     preview,
                                 ));
                             }
+                            Event::WebDropActivity {
+                                direction,
+                                name,
+                                peer_ip,
+                                ..
+                            } => {
+                                let title = match direction {
+                                    Direction::Incoming => format!("Web upload from {peer_ip}"),
+                                    Direction::Outgoing => format!("Web download by {peer_ip}"),
+                                };
+                                pending_notifs.push((title, name.clone()));
+                            }
                             _ => {}
                         }
                         this.state.apply_event(ev, now);
@@ -479,6 +495,10 @@ impl AeroApp {
             window_hidden: start_hidden,
             force_quit,
             qr_open: false,
+            web_drop_open: false,
+            web_drop_qr_image: None,
+            web_drop_url_cached: String::new(),
+            web_drop_allow_upload: true,
             rename_open: false,
             rename_draft: String::new(),
             rename_error: None,
@@ -978,6 +998,55 @@ impl AeroApp {
         }
     }
 
+    fn ensure_web_drop_qr_image(&mut self) {
+        let Some(wd) = &self.state.web_drop else {
+            return;
+        };
+        if wd.url == self.web_drop_url_cached && self.web_drop_qr_image.is_some() {
+            return;
+        }
+        let Ok(code) = qrcode::QrCode::with_error_correction_level(
+            wd.url.as_bytes(),
+            qrcode::EcLevel::H,
+        ) else {
+            return;
+        };
+        let rendered = code
+            .render::<image::Luma<u8>>()
+            .module_dimensions(8, 8)
+            .build();
+        let dyn_img = image::DynamicImage::ImageLuma8(rendered);
+        let mut bytes = Vec::new();
+        if dyn_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .is_ok()
+        {
+            self.web_drop_qr_image = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+            self.web_drop_url_cached = wd.url.clone();
+        }
+    }
+
+    fn start_or_restart_web_drop(&mut self, cx: &mut Context<Self>) {
+        let Some(h) = &self.handle else {
+            self.show_toast("Service still starting…", ToastKind::Warning, cx);
+            return;
+        };
+        let paths: Vec<PathBuf> = self.state.queue.iter().map(|q| q.path.clone()).collect();
+        match h.start_web_drop(paths, self.web_drop_allow_upload) {
+            Ok(info) => {
+                self.state.web_drop = Some(info);
+                self.ensure_web_drop_qr_image();
+                cx.notify();
+            }
+            Err(e) => {
+                self.show_toast(format!("Web Drop failed: {e:#}"), ToastKind::Error, cx);
+            }
+        }
+    }
+
     fn save_device_name(&mut self, cx: &mut Context<Self>) {
         let draft = self.rename_draft.trim().to_string();
         if draft.is_empty() {
@@ -1406,6 +1475,9 @@ impl AeroApp {
                 } else if self.settings_open {
                     self.settings_open = false;
                     cx.notify();
+                } else if self.web_drop_open {
+                    self.web_drop_open = false;
+                    cx.notify();
                 } else if self.qr_open {
                     self.qr_open = false;
                     cx.notify();
@@ -1470,6 +1542,7 @@ fn secondary_btn(id: impl Into<gpui::ElementId>, pal: Palette) -> gpui::Stateful
 impl Render for AeroApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_qr_image();
+        self.ensure_web_drop_qr_image();
         let pal = self.palette(window);
 
         let mut root = div()
@@ -1681,6 +1754,11 @@ impl Render for AeroApp {
             root = root.child(self.qr_popover(pal, cx));
         }
 
+        // Temporary Guest Web Drop QR modal overlay.
+        if self.web_drop_open {
+            root = root.child(self.web_drop_modal(pal, cx));
+        }
+
         // Rename own device modal overlay.
         if self.rename_open {
             root = root.child(self.rename_modal(pal, cx));
@@ -1864,6 +1942,39 @@ impl AeroApp {
                 .h_full(),
         )
         // Action pills
+        .child({
+            let active = self.state.web_drop.is_some();
+            secondary_btn("tb-web-drop", pal)
+                .px_2p5()
+                .py(px(4.))
+                .text_xs()
+                .when(active, |el| {
+                    el.bg(pal.accent_soft)
+                        .border_color(pal.accent_primary)
+                        .text_color(pal.accent_cyan)
+                })
+                .child(
+                    svg()
+                        .data(icons::ICON_GLOBE)
+                        .size(px(13.))
+                        .text_color(if active {
+                            pal.accent_cyan
+                        } else {
+                            pal.text_primary
+                        }),
+                )
+                .when(active, |el| {
+                    el.child(div().size(px(6.)).rounded_full().bg(pal.status_online))
+                })
+                .child("Web Drop")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.web_drop_open = true;
+                    if this.state.web_drop.is_none() {
+                        this.start_or_restart_web_drop(cx);
+                    }
+                    cx.notify();
+                }))
+        })
         .child(
             secondary_btn("tb-pair", pal)
                 .px_2p5()
@@ -3413,6 +3524,284 @@ impl AeroApp {
                 .overflow_y_scroll()
                 .child(col),
         )
+    }
+
+    fn web_drop_modal(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let info = self.state.web_drop.clone();
+        let url_text = info
+            .as_ref()
+            .map(|w| w.url.clone())
+            .unwrap_or_else(|| "Not running".to_string());
+        let url_to_copy = info.as_ref().map(|w| w.url.clone());
+        let summary = match &info {
+            Some(w) if w.files_count > 0 => format!(
+                "Sharing {} file(s) ({}) · 15 min idle timeout",
+                w.files_count,
+                fmt_bytes(w.total_bytes)
+            ),
+            Some(_) => "Receive-only session · 15 min idle timeout".to_string(),
+            None => "Start a temporary LAN link for any browser.".to_string(),
+        };
+        let queue_len = self.state.queue.len();
+        let allow_upload = self.web_drop_allow_upload;
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(380.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child("Guest Web Drop"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.text_muted)
+                                            .child("Share via browser with no app install"),
+                                    ),
+                            )
+                            .child(
+                                secondary_btn("wd-close", pal)
+                                    .px_2()
+                                    .py(px(4.))
+                                    .child(
+                                        svg()
+                                            .data(icons::ICON_X)
+                                            .size(px(13.))
+                                            .text_color(pal.text_primary),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.web_drop_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .p_3()
+                            .rounded_2xl()
+                            .bg(rgb(0xFFFFFF))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(match &self.web_drop_qr_image {
+                                Some(im) if info.is_some() => {
+                                    img(im.clone()).size(px(176.)).into_any_element()
+                                }
+                                _ => div()
+                                    .size(px(176.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(0x475569))
+                                    .child("Starting Web Drop…")
+                                    .into_any_element(),
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .size(px(34.))
+                                    .rounded_lg()
+                                    .bg(rgb(0xFFFFFF))
+                                    .p_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(img(self.brand_image.clone()).size(px(26.)).rounded(px(6.))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_primary)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(url_text),
+                            )
+                            .child(div().text_xs().text_color(pal.text_muted).child(summary)),
+                    )
+                    .child(
+                        div()
+                            .id("wd-allow-upload")
+                            .w_full()
+                            .cursor_pointer()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .bg(pal.bg_subtle)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_primary)
+                                    .child("Allow guest uploads & text"),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(32.))
+                                    .h(px(18.))
+                                    .rounded_full()
+                                    .bg(if allow_upload {
+                                        pal.accent_primary
+                                    } else {
+                                        pal.track
+                                    })
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(2.))
+                                            .left(px(if allow_upload { 16. } else { 2. }))
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .bg(rgb(0xFFFFFF)),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.web_drop_allow_upload = !this.web_drop_allow_upload;
+                                this.start_or_restart_web_drop(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                secondary_btn("wd-copy", pal)
+                                    .flex_1()
+                                    .justify_center()
+                                    .text_xs()
+                                    .child(
+                                        svg()
+                                            .data(icons::ICON_COPY)
+                                            .size(px(13.))
+                                            .text_color(pal.text_primary),
+                                    )
+                                    .child("Copy link")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(u) = &url_to_copy {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                u.clone(),
+                                            ));
+                                            this.show_toast(
+                                                "Copied Guest Web Drop link",
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(
+                                secondary_btn("wd-refresh", pal)
+                                    .flex_1()
+                                    .justify_center()
+                                    .text_xs()
+                                    .child(if queue_len > 0 {
+                                        format!("Sync queue ({queue_len})")
+                                    } else {
+                                        "Restart link".to_string()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_or_restart_web_drop(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("wd-stop")
+                                    .flex_1()
+                                    .cursor_pointer()
+                                    .rounded_lg()
+                                    .bg(pal.status_danger_soft)
+                                    .px_3()
+                                    .py(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.status_danger)
+                                    .child("Stop sharing")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(h) = &this.handle {
+                                            h.stop_web_drop();
+                                        }
+                                        this.state.web_drop = None;
+                                        this.web_drop_open = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                primary_btn("wd-hide", pal)
+                                    .flex_1()
+                                    .justify_center()
+                                    .text_xs()
+                                    .child("Hide")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.web_drop_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn qr_popover(&mut self, pal: Palette, cx: &mut Context<Self>) -> Div {

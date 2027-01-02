@@ -172,6 +172,7 @@ dependencies = [
  "aerodrop-core",
  "hex",
  "libc",
+ "qrcode",
  "tempfile",
  "thiserror 2.0.30",
  "tokio",

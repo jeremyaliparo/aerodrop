@@ -763,6 +763,7 @@ const BLOCK_DONE: u8 = 2;
 struct SinkManager {
     lazy: bool,
     discard: bool,
+    file_id_base: u64,
     target: Option<Arc<dyn crate::target::ReceiveTarget>>,
     entries: Vec<Entry>,
     sanitized: Vec<String>,
@@ -809,7 +810,7 @@ impl SinkManager {
             .ok_or_else(|| anyhow::anyhow!("missing receive target"))?;
         let size = self.entries[file_index].size;
         let rel = self.sanitized[file_index].clone();
-        let file_id = file_index as u64;
+        let file_id = self.file_id_base | (file_index as u64);
         let sink = tokio::task::spawn_blocking(move || -> Result<Arc<dyn BlockSink>> {
             let sink = t
                 .open(file_id, &rel, size)
@@ -1047,6 +1048,7 @@ pub struct DataPhaseOpts {
     pub control: Option<Arc<TransferControl>>,
     pub resume_key: Option<String>,
     pub resume_min_bytes: u64,
+    pub file_id_base: u64,
 }
 
 fn abort_opened(target: &Option<Arc<dyn crate::target::ReceiveTarget>>, opened: &[u64]) {
@@ -1102,6 +1104,11 @@ where
         } else {
             None
         };
+    let effective_file_id_base = if resume_session.is_some() {
+        0
+    } else {
+        opts.file_id_base
+    };
     let target: Option<Arc<dyn crate::target::ReceiveTarget>> = if discard {
         None
     } else if let Some(rs) = &resume_session {
@@ -1184,7 +1191,7 @@ where
                 eager_sinks.push(None);
             } else {
                 let t = target.as_ref().expect("target present when not discarding");
-                let file_id = idx as u64;
+                let file_id = effective_file_id_base | (idx as u64);
                 let sink = t
                     .open(file_id, rel, e.size)
                     .map_err(|err| anyhow::anyhow!("open {rel}: {err}"))?;
@@ -1256,11 +1263,12 @@ where
     }
 
     let opened_flags: Vec<AtomicBool> = (0..entries.len())
-        .map(|i| AtomicBool::new(eager_opened.contains(&(i as u64))))
+        .map(|i| AtomicBool::new(eager_opened.contains(&(effective_file_id_base | (i as u64)))))
         .collect();
     let sink_mgr = Arc::new(SinkManager {
         lazy,
         discard,
+        file_id_base: effective_file_id_base,
         target: target.clone(),
         entries: entries.to_vec(),
         sanitized: sanitized.to_vec(),

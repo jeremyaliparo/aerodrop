@@ -12,6 +12,7 @@ pub mod transfer;
 pub mod trust;
 #[cfg(feature = "updater")]
 pub mod update;
+pub mod webdrop;
 
 pub use pairing::PairingQr;
 pub use protocol::{
@@ -24,6 +25,7 @@ pub use service::{
     ServiceConfig, ServiceHandle, TrustedInfo, DEFAULT_MAX_CONCURRENT_INCOMING, DEFAULT_PORT,
 };
 pub use resume::DEFAULT_RESUME_MIN_BYTES;
+pub use webdrop::{collect_web_drop_files, WebDropFile, WebDropInfo, WebDropSource};
 pub use target::{DirTarget, ReceiveTarget};
 pub use transfer::{
     connect_and_send, pair, HelloParams, PairedInfo, ProgressFn, SendOutcome, TransferControl,

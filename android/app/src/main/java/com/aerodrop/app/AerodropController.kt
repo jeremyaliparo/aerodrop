@@ -42,6 +42,7 @@ import uniffi.aerodrop_ffi.FfiSendItem
 import uniffi.aerodrop_ffi.FfiService
 import uniffi.aerodrop_ffi.FfiServiceConfig
 import uniffi.aerodrop_ffi.FfiTrustedInfo
+import uniffi.aerodrop_ffi.FfiWebDropInfo
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -144,6 +145,7 @@ data class UiState(
     val pendingOffers: List<UiOffer> = emptyList(),
     val textOffer: UiTextOffer? = null,
     val qr: FfiPairingQr? = null,
+    val webDrop: FfiWebDropInfo? = null,
     val toast: String? = null,
     val toastAt: Long = 0L,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -750,6 +752,7 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 peers = emptyList(),
                 onlineIds = emptySet(),
                 offer = null,
+                webDrop = null,
                 refreshingPeers = false,
             )
         }
@@ -939,6 +942,75 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
             toast("Send failed: ${e.message}")
             return false
         }
+    }
+
+    fun startWebDropAsync(uris: List<Uri> = emptyList(), allowUpload: Boolean = true) {
+        val svc = service ?: run { toast("Starting…"); return }
+        updateScope.launch {
+            val items = mutableListOf<FfiSendItem>()
+            val detached = mutableListOf<Int>()
+            var handedOff = false
+            try {
+                val resolver = appContext.contentResolver
+                for (uri in uris) {
+                    var name: String? = null
+                    var querySize: Long? = null
+                    resolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                        null, null, null,
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (ni >= 0) name = c.getString(ni)
+                            val si = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (si >= 0 && !c.isNull(si)) querySize = c.getLong(si)
+                        }
+                    }
+                    val displayName = sanitizeSendDisplayName(name ?: uri.lastPathSegment ?: "file")
+                    val pfd = resolver.openFileDescriptor(uri, "r")
+                        ?: throw IllegalArgumentException("cannot open $displayName")
+                    val statSize = pfd.statSize
+                    val size = when {
+                        querySize != null && querySize >= 0L -> querySize
+                        statSize >= 0L -> statSize
+                        else -> {
+                            pfd.close()
+                            throw IllegalArgumentException("unavailable file size: $displayName")
+                        }
+                    }
+                    val fd = pfd.detachFd()
+                    detached.add(fd)
+                    items.add(FfiSendItem(name = displayName, size = size.toULong(), fd = fd))
+                }
+                if (allowUpload && !hasActiveTransfers()) {
+                    currentIncomingPeerName.set("Web Guest")
+                }
+                handedOff = true
+                val info = svc.startWebDrop(items, allowUpload)
+                _state.update { it.copy(webDrop = info) }
+            } catch (e: FfiException.Msg) {
+                if (!handedOff) {
+                    detached.forEach { fd ->
+                        runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                    }
+                }
+                toast("Web Drop failed: ${e.msg}")
+            } catch (e: Exception) {
+                if (!handedOff) {
+                    detached.forEach { fd ->
+                        runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                    }
+                }
+                toast("Web Drop failed: ${e.message}")
+            }
+        }
+    }
+
+    fun stopWebDrop() {
+        val svc = service ?: return
+        runCatching { svc.stopWebDrop() }
+        _state.update { it.copy(webDrop = null) }
     }
 
     private fun toast(msg: String) {
@@ -1138,6 +1210,41 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                         toastAt = now,
                     )
                 }
+                is FfiEvent.WebDropStarted -> s.copy(webDrop = event.info)
+                is FfiEvent.WebDropStopped -> {
+                    if (event.reason == "expired") {
+                        s.copy(
+                            webDrop = null,
+                            toast = "Guest Web Drop expired after idle timeout",
+                            toastAt = now,
+                        )
+                    } else {
+                        s.copy(webDrop = null)
+                    }
+                }
+                is FfiEvent.WebDropActivity -> {
+                    val incoming = event.direction == uniffi.aerodrop_ffi.FfiDirection.INCOMING
+                    val peer = "Web Guest (${event.peerIp})"
+                    val item = ActivityItem(
+                        incoming = incoming,
+                        target = peer,
+                        files = listOf(event.name),
+                        size = event.bytes,
+                        avgMbps = null,
+                        ok = true,
+                        cancelled = false,
+                        message = "",
+                        isText = false,
+                        textContent = null,
+                        timestampMs = now,
+                    )
+                    val verb = if (incoming) "received from" else "downloaded by"
+                    s.copy(
+                        recentActivity = (listOf(item) + s.recentActivity).take(HistoryStore.MAX_ITEMS),
+                        toast = "${event.name} $verb $peer",
+                        toastAt = now,
+                    )
+                }
                 is FfiEvent.Error -> s.copy(toast = event.message, toastAt = now)
             }
         }
@@ -1220,6 +1327,15 @@ class AerodropController(private val appContext: Context) : FfiEventListener, Ff
                 if (!stillActive) {
                     pushIdleNotification(after)
                 }
+            }
+            is FfiEvent.WebDropStarted -> {
+                if (after.webDrop?.allowUpload == true && !hasActiveTransfers()) {
+                    currentIncomingPeerName.set("Web Guest")
+                }
+            }
+            is FfiEvent.WebDropStopped -> {}
+            is FfiEvent.WebDropActivity -> {
+                persistHistoryAsync(after.recentActivity)
             }
             is FfiEvent.Error -> {}
         }

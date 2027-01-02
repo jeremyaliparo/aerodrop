@@ -65,7 +65,9 @@
 
         <activity
             android:name=".QrScanActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:theme="@style/Theme.Aerodrop.Scanner" />
 
         <service
             android:name=".TransferService"

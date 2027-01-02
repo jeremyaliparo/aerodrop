@@ -9,8 +9,9 @@
 [![Release](https://img.shields.io/github/v/release/jeremyaliparo/aerodrop?style=flat-square&color=1f6feb)](https://github.com/jeremyaliparo/aerodrop/releases)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android%208%2B-30363d?style=flat-square)
 ![Protocol](https://img.shields.io/badge/protocol-Hyper--Drop%20v4%20%C2%B7%20TLS%201.3-0969da?style=flat-square)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 
-[Quick Start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [Building](#building-from-source) · [Benchmark](#benchmark-cli) · [Releases](#releases)
+[Quick Start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [Building](#building-from-source) · [Benchmark](#benchmark-cli) · [Releases](#releases) · [License](#license)
 
 </div>
 
@@ -140,3 +141,7 @@ Release builds ([`.github/workflows/release.yml`](.github/workflows/release.yml)
 - **Build speed & size optimizations:** Published releases default to `--profile dist` (thin LTO, 1 CGU; uncheck `use_dist_profile` on `workflow_dispatch` for faster `--release`), `CARGO_INCREMENTAL=0`, Windows Defender exclusions + `/DEBUG:NONE` on MSVC, `clang` + `mold` on Linux, `Swatinem/rust-cache@v2` with shared keys, and cached Android SDK/NDK components.
 - **Custom runners:** Set optional repository variables `LINUX_RUNNER` and/or `WINDOWS_RUNNER` (or pass them via `workflow_dispatch`) without editing the workflow YAML.
 - **Android release signing:** Set optional repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` to sign release APKs with your keystore (falls back to debug signing when unset). A persistent keystore is required for Android in-place auto-updates across releases.
+
+## License
+
+`aerodrop` is licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`).

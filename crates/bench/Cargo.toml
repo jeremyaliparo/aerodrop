@@ -2,6 +2,7 @@
 name = "aerodrop-bench"
 version.workspace = true
 edition = "2021"
+license.workspace = true
 
 [[bin]]
 name = "aero-bench"

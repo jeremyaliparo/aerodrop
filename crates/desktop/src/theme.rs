@@ -45,7 +45,7 @@ impl ThemeMode {
     }
 }
 
-fn default_auto_check_updates() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -53,10 +53,14 @@ fn default_auto_check_updates() -> bool {
 pub struct UiPrefs {
     #[serde(default)]
     pub theme: ThemeMode,
-    #[serde(default = "default_auto_check_updates")]
+    #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
     pub last_update_check_secs: u64,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
 }
 
 impl Default for UiPrefs {
@@ -65,6 +69,8 @@ impl Default for UiPrefs {
             theme: ThemeMode::default(),
             auto_check_updates: true,
             last_update_check_secs: 0,
+            close_to_tray: true,
+            desktop_notifications: true,
         }
     }
 }
@@ -219,18 +225,24 @@ mod tests {
             theme: ThemeMode::Dark,
             auto_check_updates: false,
             last_update_check_secs: 1_700_000_000,
+            close_to_tray: false,
+            desktop_notifications: false,
         };
         prefs.save(td.path());
         let loaded = UiPrefs::load(td.path());
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.last_update_check_secs, 1_700_000_000);
+        assert!(!loaded.close_to_tray);
+        assert!(!loaded.desktop_notifications);
 
-        // Legacy prefs file without updater fields defaults auto_check_updates to true.
+        // Legacy prefs file without updater or tray fields defaults opt-out booleans to true.
         std::fs::write(UiPrefs::path(td.path()), r#"{"theme":"light"}"#).unwrap();
         let legacy = UiPrefs::load(td.path());
         assert_eq!(legacy.theme, ThemeMode::Light);
         assert!(legacy.auto_check_updates);
         assert_eq!(legacy.last_update_check_secs, 0);
+        assert!(legacy.close_to_tray);
+        assert!(legacy.desktop_notifications);
     }
 }

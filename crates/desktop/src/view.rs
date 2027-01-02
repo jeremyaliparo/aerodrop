@@ -1,7 +1,11 @@
 use crate::icons;
+use crate::ipc::{IpcCommand, IpcServer};
 use crate::motion;
+use crate::notifications;
+use crate::os_integration::{self, InstanceMutex};
 use crate::state::{summarize_files, AppState, FileKind, OfferInfo, ToastKind};
 use crate::theme::{Palette, ThemeMode, UiPrefs};
+use crate::tray::{self, TrayAction, TrayController};
 use crate::widgets;
 use aerodrop_core::service::{Direction, Event, ServiceHandle};
 use aerodrop_core::update::{
@@ -103,6 +107,14 @@ pub struct AeroApp {
     prefs: UiPrefs,
     update_state: UpdateUiState,
     update_modal_open: bool,
+    settings_open: bool,
+    autostart_enabled: bool,
+    context_menu_enabled: bool,
+    tray: Option<TrayController>,
+    ipc_server: Arc<Mutex<Option<IpcServer>>>,
+    instance_mutex: Arc<Mutex<Option<InstanceMutex>>>,
+    window_hidden: bool,
+    force_quit: Arc<AtomicBool>,
     qr_open: bool,
     rename_open: bool,
     rename_draft: String,
@@ -128,7 +140,14 @@ impl AeroApp {
         downloads: PathBuf,
         print_pairing_uri: bool,
         demo_queue: Vec<PathBuf>,
+        initial_send_paths: Vec<PathBuf>,
+        start_hidden: bool,
         prefs: UiPrefs,
+        tray: Option<TrayController>,
+        tray_rx: Option<mpsc::UnboundedReceiver<TrayAction>>,
+        ipc_server: Arc<Mutex<Option<IpcServer>>>,
+        ipc_rx: Option<mpsc::UnboundedReceiver<IpcCommand>>,
+        instance_mutex: Arc<Mutex<Option<InstanceMutex>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -137,6 +156,36 @@ impl AeroApp {
         if has_demo_queue {
             state.add_paths(demo_queue);
         }
+
+        let has_tray = tray.is_some();
+        let force_quit = Arc::new(AtomicBool::new(false));
+        let force_quit_close = force_quit.clone();
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if force_quit_close.load(Ordering::Acquire) || !has_tray {
+                cx.quit();
+                return true;
+            }
+            let hide = weak_close
+                .update(cx, |this, _| {
+                    if this.prefs.close_to_tray && this.tray.is_some() {
+                        this.window_hidden = true;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if hide {
+                tray::hide_window(window);
+                false
+            } else {
+                cx.quit();
+                true
+            }
+        });
+
+        let win_handle = window.window_handle();
 
         let brand_image = Arc::new(Image::from_bytes(
             ImageFormat::Png,
@@ -199,13 +248,51 @@ impl AeroApp {
                     let had_toast_exp = this.state.toast.as_ref().map(|(_, exp)| *exp);
                     let had_offer = this.state.offer.is_some();
                     let mut saw_refresh = false;
+                    let mut pending_notifs: Vec<(String, String)> = Vec::new();
                     for ev in batch {
                         if matches!(ev, Event::PeersRefreshed) {
                             saw_refresh = true;
                         }
+                        match &ev {
+                            Event::Offer {
+                                from_name,
+                                entries,
+                                total_bytes,
+                                ..
+                            } => {
+                                pending_notifs.push((
+                                    format!("Incoming from {from_name}"),
+                                    format!("{} item(s) ({})", entries.len(), fmt_bytes(*total_bytes)),
+                                ));
+                            }
+                            Event::Finished {
+                                direction: Direction::Incoming,
+                                ok: true,
+                                target,
+                                files,
+                                ..
+                            } => {
+                                pending_notifs.push((
+                                    format!("Received from {target}"),
+                                    summarize_files(files),
+                                ));
+                            }
+                            _ => {}
+                        }
                         this.state.apply_event(ev, now);
                     }
                     this.state.tick(now);
+
+                    if !pending_notifs.is_empty() && this.prefs.desktop_notifications {
+                        let win_active = win_handle
+                            .update(cx, |_, window, _| window.is_window_active())
+                            .unwrap_or(false);
+                        if this.window_hidden || !win_active {
+                            for (title, body) in pending_notifs {
+                                notifications::notify_async(title, body);
+                            }
+                        }
+                    }
 
                     let cur_toast_exp = this.state.toast.as_ref().map(|(_, exp)| *exp);
                     if cur_toast_exp.is_some() && (cur_toast_exp != had_toast_exp || saw_refresh) {
@@ -259,6 +346,72 @@ impl AeroApp {
             }
         }
 
+        // Reactive system tray menu & click loop (0% idle CPU).
+        if let Some(mut tray_rx) = tray_rx {
+            cx.spawn(async move |this, cx| {
+                while let Some(action) = tray_rx.recv().await {
+                    let res = this.update(cx, |this, cx| match action {
+                        TrayAction::Open => {
+                            this.window_hidden = false;
+                            let _ = win_handle.update(cx, |_, window, _| {
+                                tray::show_and_focus_window(window);
+                            });
+                            cx.notify();
+                        }
+                        TrayAction::OpenDownloads => {
+                            open_folder(&this.downloads);
+                        }
+                        TrayAction::Quit => {
+                            this.force_quit.store(true, Ordering::Release);
+                            let _ = this.tray.take();
+                            cx.quit();
+                        }
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Reactive single-instance IPC command loop (0% idle CPU).
+        if let Some(mut ipc_rx) = ipc_rx {
+            cx.spawn(async move |this, cx| {
+                while let Some(cmd) = ipc_rx.recv().await {
+                    let res = this.update(cx, |this, cx| {
+                        this.window_hidden = false;
+                        let _ = win_handle.update(cx, |_, window, _| {
+                            tray::show_and_focus_window(window);
+                        });
+                        if let IpcCommand::SendPaths(paths) = cmd {
+                            if !paths.is_empty() {
+                                this.queue_paths_async(paths, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Queue any initial --send paths after construction completes.
+        if !initial_send_paths.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.queue_paths_async(initial_send_paths, cx);
+                });
+            })
+            .detach();
+        }
+
+        let autostart_enabled = os_integration::is_autostart_enabled();
+        let context_menu_enabled = os_integration::is_context_menu_enabled();
+
         let default_device_name = device_name.clone();
         Self {
             state,
@@ -277,6 +430,14 @@ impl AeroApp {
             prefs,
             update_state: UpdateUiState::Idle,
             update_modal_open: false,
+            settings_open: false,
+            autostart_enabled,
+            context_menu_enabled,
+            tray,
+            ipc_server,
+            instance_mutex,
+            window_hidden: start_hidden,
+            force_quit,
             qr_open: false,
             rename_open: false,
             rename_draft: String::new(),
@@ -500,25 +661,35 @@ impl AeroApp {
                 }
             };
 
-            let handle_to_stop = this
+            let (handle_to_stop, ipc_to_stop, mutex_to_drop) = this
                 .update(cx, |this, cx| {
                     this.update_state = UpdateUiState::Installing {
                         version: installed.version.to_string(),
                     };
+                    this.force_quit.store(true, Ordering::Release);
+                    let _ = this.tray.take();
                     cx.notify();
                     let h = this.handle.take();
                     if let Ok(mut slot) = this.handle_slot.lock() {
                         *slot = None;
                     }
-                    h
+                    let ipc = this.ipc_server.lock().ok().and_then(|mut g| g.take());
+                    let mtx = this.instance_mutex.lock().ok().and_then(|mut g| g.take());
+                    (h, ipc, mtx)
                 })
                 .ok()
-                .flatten();
+                .unwrap_or((None, None, None));
 
             let exe_path = installed.exe_path.clone();
+            let installed_ver = installed.version.to_string();
             let relaunch_res = cx
                 .background_executor()
                 .spawn(async move {
+                    os_integration::sync_installed_display_version(&installed_ver);
+                    if let Some(srv) = ipc_to_stop {
+                        srv.stop();
+                    }
+                    drop(mutex_to_drop);
                     if let Some(h) = handle_to_stop {
                         h.shutdown_and_wait(Duration::from_secs(2));
                     }
@@ -877,6 +1048,9 @@ impl AeroApp {
                         self.update_modal_open = false;
                         cx.notify();
                     }
+                } else if self.settings_open {
+                    self.settings_open = false;
+                    cx.notify();
                 } else if self.qr_open {
                     self.qr_open = false;
                     cx.notify();
@@ -1157,6 +1331,11 @@ impl Render for AeroApp {
             root = root.child(self.rename_modal(pal, cx));
         }
 
+        // Settings modal overlay.
+        if self.settings_open {
+            root = root.child(self.settings_modal(pal, cx));
+        }
+
         // App updater modal overlay.
         if self.update_modal_open {
             root = root.child(self.update_modal(pal, cx));
@@ -1352,6 +1531,24 @@ impl AeroApp {
                 .child("Downloads")
                 .on_click(cx.listener(move |_, _, _, _| {
                     open_folder(&downloads_path);
+                })),
+        )
+        .child(
+            secondary_btn("tb-settings", pal)
+                .px_2()
+                .py(px(4.))
+                .text_xs()
+                .child(
+                    svg()
+                        .data(icons::ICON_SETTINGS)
+                        .size(px(13.))
+                        .text_color(pal.text_primary),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.autostart_enabled = os_integration::is_autostart_enabled();
+                    this.context_menu_enabled = os_integration::is_context_menu_enabled();
+                    this.settings_open = true;
+                    cx.notify();
                 })),
         )
         // Native-feeling Windows 11 caption controls (Min / Max / Close with Snap Layouts)
@@ -2914,6 +3111,240 @@ impl AeroApp {
                                                 this.save_device_name(cx);
                                             })),
                                     ),
+                            ),
+                    ),
+            )
+    }
+
+    fn settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let toggle_row = |id: &'static str, title: &'static str, subtitle: &'static str, on: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .rounded_xl()
+                .border_1()
+                .border_color(pal.border_subtle)
+                .bg(pal.bg_subtle)
+                .hover(move |s| s.border_color(pal.border_strong))
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(pal.text_muted).child(subtitle)),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(if on {
+                            pal.status_online_soft
+                        } else {
+                            pal.track
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if on {
+                            pal.status_online
+                        } else {
+                            pal.text_muted
+                        })
+                        .child(if on { "On" } else { "Off" }),
+                )
+        };
+
+        let tray_sub = if self.tray.is_some() {
+            "Keep receiving files in the background after closing the window."
+        } else {
+            "System tray is unavailable on this desktop session."
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(440.))
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.bg_elevated)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .pb_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.text_muted)
+                                    .child("Background behavior, desktop integration, and updates."),
+                            ),
+                    )
+                    .child(
+                        toggle_row(
+                            "set-close-tray",
+                            "Close button hides to system tray",
+                            tray_sub,
+                            self.prefs.close_to_tray && self.tray.is_some(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.prefs.close_to_tray = !this.prefs.close_to_tray;
+                            this.prefs.save(&this.config_dir);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "set-notifications",
+                            "Desktop notifications",
+                            "Show alerts for incoming offers and completed transfers when unfocused.",
+                            self.prefs.desktop_notifications,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.prefs.desktop_notifications = !this.prefs.desktop_notifications;
+                            this.prefs.save(&this.config_dir);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "set-autostart",
+                            "Start at login",
+                            "Launch minimized to the system tray when you sign in.",
+                            self.autostart_enabled,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let target = !this.autostart_enabled;
+                            match os_integration::set_autostart_enabled(target) {
+                                Ok(()) => {
+                                    this.autostart_enabled = target;
+                                    this.show_toast(
+                                        if target {
+                                            "Start at login enabled"
+                                        } else {
+                                            "Start at login disabled"
+                                        },
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                }
+                                Err(e) => {
+                                    this.show_toast(
+                                        format!("Could not update startup setting: {e}"),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "set-context-menu",
+                            "Right-click \"Send with aerodrop\"",
+                            "Add a file manager context menu entry for quick sending.",
+                            self.context_menu_enabled,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let target = !this.context_menu_enabled;
+                            match os_integration::set_context_menu_enabled(target) {
+                                Ok(()) => {
+                                    this.context_menu_enabled = target;
+                                    this.show_toast(
+                                        if target {
+                                            "Right-click menu enabled"
+                                        } else {
+                                            "Right-click menu removed"
+                                        },
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                }
+                                Err(e) => {
+                                    this.show_toast(
+                                        format!("Could not update context menu: {e}"),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        toggle_row(
+                            "set-auto-update",
+                            "Auto-check for updates on startup",
+                            "Turn off for strictly LAN-only use.",
+                            self.prefs.auto_check_updates,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_auto_check_updates(cx);
+                        })),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                secondary_btn("set-check-updates", pal)
+                                    .px_3()
+                                    .py(px(5.))
+                                    .text_xs()
+                                    .child("Check for updates")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        this.update_modal_open = true;
+                                        this.check_for_updates_manual(cx);
+                                    })),
+                            )
+                            .child(
+                                primary_btn("set-close", pal)
+                                    .px_3p5()
+                                    .py(px(5.))
+                                    .text_xs()
+                                    .child("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
                             ),
                     ),
             )

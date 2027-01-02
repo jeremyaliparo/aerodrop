@@ -19,13 +19,13 @@
 - **Hyper-Drop v4 protocol:** Stripes large transfers across **24 parallel TCP streams** (`1 MiB` blocks), uses a single-connection **inline fast-path** for transfers `≤ 2 MiB`, applies **adaptive per-block LZ4 compression** (with extension fast-skip and entropy probing), and remains backward-compatible with v3 peers.
 - **Security & integrity:** Enforces **TLS 1.3** (`rustls` + `ring`) with per-device self-signed certificates, **QR-code pairing** with SHA-256 fingerprint pinning and token rotation, **per-block BLAKE3** verification before committing files, cross-platform path sanitization, and never-overwrite naming (`file (1).ext`).
 - **Native clients, shared Rust core:** A single `aerodrop-core` engine powers a GPU-accelerated **Windows & Linux** desktop app (GPUI) and a native **Android** Jetpack Compose app bridged via UniFFI 0.33.
-- **LAN-first workflow:** Zero-config **mDNS discovery** (`_aerodrop._tcp`) with last-known-address fallback, on-demand device refresh with TLS-pinned reachability checks, drag-and-drop / clipboard paste / folder transfers on desktop, **Android Share Sheet** sending and foreground transfer notifications, per-device auto-accept, custom device names, light/dark themes, and clean cancellation with no leftover partial files.
+- **LAN-first workflow:** Zero-config **mDNS discovery** (`_aerodrop._tcp`) with last-known-address fallback, on-demand device refresh with TLS-pinned reachability checks, drag-and-drop / clipboard paste / folder transfers on desktop, **single-instance forwarding** (`--send <paths...>`, `--minimized`), **system tray & background receive**, native OS notifications, optional **start-at-login**, right-click **"Send with aerodrop"** integration, **Android Share Sheet** sending and foreground transfer notifications, per-device auto-accept, custom device names, light/dark themes, and clean cancellation with no leftover partial files.
 - **Built-in updates:** Desktop (Windows and Linux) and Android check GitHub Releases in the background over HTTPS (throttled to every 12 hours, with an opt-out toggle for strictly LAN-only use), verify every download against `SHA256SUMS-vX.Y.Z.txt`, and prompt before installing without interrupting active transfers. `aero-bench` supports manual updates via `aero-bench update` (`--check` to check only).
 
 ## Quick Start
 
 1. **Download** the binaries for your devices from [GitHub Releases](https://github.com/jeremyaliparo/aerodrop/releases) (optional checksums in `SHA256SUMS-vX.Y.Z.txt`):
-   - **Windows (`x86_64`):** `aerodrop-windows-vX.Y.Z.exe`
+   - **Windows (`x86_64`):** `aerodrop-setup-windows-vX.Y.Z.exe` (official per-user installer with optional tray autostart and right-click menu) or portable `aerodrop-windows-vX.Y.Z.exe`
    - **Linux (`x86_64`):** `aerodrop-linux-vX.Y.Z` (`chmod +x` before running)
    - **Android 8.0+ (`arm64-v8a`):** `aerodrop-android-vX.Y.Z.apk`
 2. **Launch desktop:** Run `aerodrop` on Windows or Linux and allow local network access on **TCP port `47820`** (plus **UDP `5353`** for mDNS discovery).
@@ -129,7 +129,7 @@ Release builds ([`.github/workflows/release.yml`](.github/workflows/release.yml)
 
 | Platform | Assets (version-suffixed with `vX.Y.Z`) |
 | --- | --- |
-| Windows (`x86_64`) | `aerodrop-windows-vX.Y.Z.exe`, `aero-bench-windows-vX.Y.Z.exe` |
+| Windows (`x86_64`) | `aerodrop-setup-windows-vX.Y.Z.exe`, `aerodrop-windows-vX.Y.Z.exe`, `aero-bench-windows-vX.Y.Z.exe` |
 | Linux (`x86_64`) | `aerodrop-linux-vX.Y.Z`, `aero-bench-linux-vX.Y.Z` |
 | Android (`arm64-v8a`) | `aerodrop-android-vX.Y.Z.apk` |
 | Checksums | `SHA256SUMS-vX.Y.Z.txt` |
